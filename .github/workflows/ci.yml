@@ -29,6 +29,7 @@ jobs:
           path: .rattle
           sparse-checkout: |
             antt
+            rattle/antt
             rattle/logic
 
       - name: Cache AnTT binary
