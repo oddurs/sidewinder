@@ -4,19 +4,17 @@
 
 from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.chacha20_avx2.specs.Kernel6x use
-    double_round_6x_code, load_row0_14_code, quarter_step_6x_code, setup_masks_6x_code
+    double_round_6x_code, half_round_6x_code, load_row0_14_code, setup_masks_6x_code
 from Rattle.chacha20_avx2.specs.RoundLemmas use
     HasRows, by8, col_at, diag_rot_words, qr_vec_lanes, row1_word, row2_word, row3_word,
-    shuf_left1, shuf_right1, shuf_swap2, step_pure
+    shuf_left1, shuf_right1, shuf_swap2, step_pure, v_add, v_rotl, v_shufb, v_xor
 from Rattle.chacha20_avx2.specs.StoreLemmas use row0_val
 from Rattle.chacha20_avx2.specs.VectorLemmas use rot16_val, rot8_val
 from Rattle.chacha20_spec.specs.ChaCha20 use Words, column_round, double_round, quarter_round
 from RattleAssembly.Machine use Instruction
-from RattleAssembly.Mnemonics use
-    vpshufd, ymm1, ymm10, ymm11, ymm2, ymm3, ymm5, ymm6, ymm7, ymm9
 from RattleAssembly.Proofs.Running use Block, Contents, Job
 from RattleAssembly.State use Registers, joined, lane
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, ◌++◌
 from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- Closed evaluation of mask setup (`ymm12 = rot16_val`, `ymm13 = rot8_val`).
@@ -39,52 +37,97 @@ pub block_load_row0_14 : (it : Job) (rest : List Instruction) (s : Registers) (c
     → Block it (load_row0_14_code ++ rest) s c
 block_load_row0_14 _ _ _ _ next = next
 
-pub column_round_6x_ok : (s : Registers) (aL aH bL bH cL cH : Words)
+-- Pure vector-level output of one quarter-round on 4 vectors `(r0, r1, r2, r3)` with rotate masks.
+abbrev qr_out_rows : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ × ℕ
+qr_out_rows r0 r1 r2 r3 m16 m8 =
+    let a1v = v_add r0 r1 in
+    let d1v = v_shufb (v_xor r3 a1v) m16 in
+    let c1v = v_add r2 d1v in
+    let b1v = v_rotl (v_xor r1 c1v) 12 20 in
+    let a2v = v_add a1v b1v in
+    let d2v = v_shufb (v_xor d1v a2v) m8 in
+    let c2v = v_add c1v d2v in
+    let b2v = v_rotl (v_xor b1v c2v) 7 25 in
+    (a2v, b2v, c2v, d2v)
+
+-- Helper: prove `HasRows` on the unshuffled quarter-round output of any 4 vectors.
+pair_qr_ok : (r0 r1 r2 r3 m16v m8v : ℕ) (sL sH : Words)
+    → m16v ≡ rot16_val
+    → m8v ≡ rot8_val
+    → HasRows r0 r1 r2 r3 sL sH
+    → let q = qr_out_rows r0 r1 r2 r3 m16v m8v in
+      HasRows q.0 q.1 q.2 q.3 (column_round sL) (column_round sH)
+pair_qr_ok r0 r1 r2 r3 m16v m8v sL sH m16 m8 rows =
+    let step = λ (k : ℕ) (hk : k < 8).
+      col_at sL sH _ _ _ _ k hk
+        (qr_vec_lanes r0 r1 r2 r3 m16v m8v k hk m16 m8
+          ∙ (λ i. quarter_round (rows.h0 k hk i) (rows.h1 k hk i) (rows.h2 k hk i) (rows.h3 k hk i))) in
+    record {
+      h0 = λ k hk. (step k hk).0;
+      h1 = λ k hk. (step k hk).1;
+      h2 = λ k hk. (step k hk).2;
+      h3 = λ k hk. (step k hk).3;
+    }
+
+-- First half-round: column round + forward diagonal shuffle (`0x39, 0x4e, 0x93`) across all 3 pairs.
+pub col_shuf_6x_ok : (s : Registers) (aL aH bL bH cL cH : Words)
     → s.vector 12 ≡ rot16_val
     → s.vector 13 ≡ rot8_val
     → HasRows (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) aL aH
     → HasRows (s.vector 4) (s.vector 5) (s.vector 6) (s.vector 7) bL bH
     → HasRows (s.vector 8) (s.vector 9) (s.vector 10) (s.vector 11) cL cH
-    → let s' = step_pure quarter_step_6x_code s in
+    → let s' = step_pure (half_round_6x_code 0x39 0x4e 0x93) s in
       HasRows (s'.vector 0) (s'.vector 1) (s'.vector 2) (s'.vector 3)
-        (column_round aL) (column_round aH)
+        (diag_rot_words (column_round aL)) (diag_rot_words (column_round aH))
       × HasRows (s'.vector 4) (s'.vector 5) (s'.vector 6) (s'.vector 7)
-          (column_round bL) (column_round bH)
+          (diag_rot_words (column_round bL)) (diag_rot_words (column_round bH))
       × HasRows (s'.vector 8) (s'.vector 9) (s'.vector 10) (s'.vector 11)
-          (column_round cL) (column_round cH)
-column_round_6x_ok s aL aH bL bH cL cH m16 m8 rowsA rowsB rowsC =
-    let stepA = λ (k : ℕ) (hk : k < 8).
-      col_at aL aH _ _ _ _ k hk
-        (qr_vec_lanes (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3)
-            (s.vector 12) (s.vector 13) k hk m16 m8
-          ∙ (λ i. quarter_round (rowsA.h0 k hk i) (rowsA.h1 k hk i) (rowsA.h2 k hk i) (rowsA.h3 k hk i))) in
-    let stepB = λ (k : ℕ) (hk : k < 8).
-      col_at bL bH _ _ _ _ k hk
-        (qr_vec_lanes (s.vector 4) (s.vector 5) (s.vector 6) (s.vector 7)
-            (s.vector 12) (s.vector 13) k hk m16 m8
-          ∙ (λ i. quarter_round (rowsB.h0 k hk i) (rowsB.h1 k hk i) (rowsB.h2 k hk i) (rowsB.h3 k hk i))) in
-    let stepC = λ (k : ℕ) (hk : k < 8).
-      col_at cL cH _ _ _ _ k hk
-        (qr_vec_lanes (s.vector 8) (s.vector 9) (s.vector 10) (s.vector 11)
-            (s.vector 12) (s.vector 13) k hk m16 m8
-          ∙ (λ i. quarter_round (rowsC.h0 k hk i) (rowsC.h1 k hk i) (rowsC.h2 k hk i) (rowsC.h3 k hk i))) in
+          (diag_rot_words (column_round cL)) (diag_rot_words (column_round cH))
+col_shuf_6x_ok s aL aH bL bH cL cH m16 m8 rowsA rowsB rowsC =
+    let qA = pair_qr_ok (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) (s.vector 12) (s.vector 13) aL aH m16 m8 rowsA in
+    let qB = pair_qr_ok (s.vector 4) (s.vector 5) (s.vector 6) (s.vector 7) (s.vector 12) (s.vector 13) bL bH m16 m8 rowsB in
+    let qC = pair_qr_ok (s.vector 8) (s.vector 9) (s.vector 10) (s.vector 11) (s.vector 12) (s.vector 13) cL cH m16 m8 rowsC in
+    let caL = column_round aL in
+    let caH = column_round aH in
+    let cbL = column_round bL in
+    let cbH = column_round bH in
+    let ccL = column_round cL in
+    let ccH = column_round cH in
+    let pa1 = shuf_left1 (row1_word caL) (row1_word caH) qA.h1 in
+    let pa2 = shuf_swap2 (row2_word caL) (row2_word caH) qA.h2 in
+    let pa3 = shuf_right1 (row3_word caL) (row3_word caH) qA.h3 in
+    let pb1 = shuf_left1 (row1_word cbL) (row1_word cbH) qB.h1 in
+    let pb2 = shuf_swap2 (row2_word cbL) (row2_word cbH) qB.h2 in
+    let pb3 = shuf_right1 (row3_word cbL) (row3_word cbH) qB.h3 in
+    let pc1 = shuf_left1 (row1_word ccL) (row1_word ccH) qC.h1 in
+    let pc2 = shuf_swap2 (row2_word ccL) (row2_word ccH) qC.h2 in
+    let pc3 = shuf_right1 (row3_word ccL) (row3_word ccH) qC.h3 in
     (record {
-       h0 = λ k hk. (stepA k hk).0;
-       h1 = λ k hk. (stepA k hk).1;
-       h2 = λ k hk. (stepA k hk).2;
-       h3 = λ k hk. (stepA k hk).3;
+       h0 = qA.h0;
+       h1 = by8 (pa1 0 omega) (pa1 1 omega) (pa1 2 omega) (pa1 3 omega)
+         (pa1 4 omega) (pa1 5 omega) (pa1 6 omega) (pa1 7 omega);
+       h2 = by8 (pa2 0 omega) (pa2 1 omega) (pa2 2 omega) (pa2 3 omega)
+         (pa2 4 omega) (pa2 5 omega) (pa2 6 omega) (pa2 7 omega);
+       h3 = by8 (pa3 0 omega) (pa3 1 omega) (pa3 2 omega) (pa3 3 omega)
+         (pa3 4 omega) (pa3 5 omega) (pa3 6 omega) (pa3 7 omega);
      },
      record {
-       h0 = λ k hk. (stepB k hk).0;
-       h1 = λ k hk. (stepB k hk).1;
-       h2 = λ k hk. (stepB k hk).2;
-       h3 = λ k hk. (stepB k hk).3;
+       h0 = qB.h0;
+       h1 = by8 (pb1 0 omega) (pb1 1 omega) (pb1 2 omega) (pb1 3 omega)
+         (pb1 4 omega) (pb1 5 omega) (pb1 6 omega) (pb1 7 omega);
+       h2 = by8 (pb2 0 omega) (pb2 1 omega) (pb2 2 omega) (pb2 3 omega)
+         (pb2 4 omega) (pb2 5 omega) (pb2 6 omega) (pb2 7 omega);
+       h3 = by8 (pb3 0 omega) (pb3 1 omega) (pb3 2 omega) (pb3 3 omega)
+         (pb3 4 omega) (pb3 5 omega) (pb3 6 omega) (pb3 7 omega);
      },
      record {
-       h0 = λ k hk. (stepC k hk).0;
-       h1 = λ k hk. (stepC k hk).1;
-       h2 = λ k hk. (stepC k hk).2;
-       h3 = λ k hk. (stepC k hk).3;
+       h0 = qC.h0;
+       h1 = by8 (pc1 0 omega) (pc1 1 omega) (pc1 2 omega) (pc1 3 omega)
+         (pc1 4 omega) (pc1 5 omega) (pc1 6 omega) (pc1 7 omega);
+       h2 = by8 (pc2 0 omega) (pc2 1 omega) (pc2 2 omega) (pc2 3 omega)
+         (pc2 4 omega) (pc2 5 omega) (pc2 6 omega) (pc2 7 omega);
+       h3 = by8 (pc3 0 omega) (pc3 1 omega) (pc3 2 omega) (pc3 3 omega)
+         (pc3 4 omega) (pc3 5 omega) (pc3 6 omega) (pc3 7 omega);
      })
 
 -- Full 6-block double-round theorem on registers!
@@ -106,125 +149,54 @@ pub double_round_6x_ok : (s : Registers) (aL aH bL bH cL cH : Words)
       × (s'.vector 12 ≡ s.vector 12)
       × (s'.vector 13 ≡ s.vector 13)
 double_round_6x_ok s aL aH bL bH cL cH m16 m8 rowsA rowsB rowsC =
-    let s1 = step_pure quarter_step_6x_code s in
-    let col1 = column_round_6x_ok s aL aH bL bH cL cH m16 m8 rowsA rowsB rowsC in
-    let caL = column_round aL in
-    let caH = column_round aH in
-    let cbL = column_round bL in
-    let cbH = column_round bH in
-    let ccL = column_round cL in
-    let ccH = column_round cH in
-    let shuf_code : List Instruction =
-      [ vpshufd ymm1 ymm1 0x39
-      , vpshufd ymm5 ymm5 0x39
-      , vpshufd ymm9 ymm9 0x39
-      , vpshufd ymm2 ymm2 0x4e
-      , vpshufd ymm6 ymm6 0x4e
-      , vpshufd ymm10 ymm10 0x4e
-      , vpshufd ymm3 ymm3 0x93
-      , vpshufd ymm7 ymm7 0x93
-      , vpshufd ymm11 ymm11 0x93
-      ] in
-    let s2 = step_pure shuf_code s1 in
-    let pa1 = shuf_left1 (row1_word caL) (row1_word caH) col1.0.h1 in
-    let pa2 = shuf_swap2 (row2_word caL) (row2_word caH) col1.0.h2 in
-    let pa3 = shuf_right1 (row3_word caL) (row3_word caH) col1.0.h3 in
-    let pb1 = shuf_left1 (row1_word cbL) (row1_word cbH) col1.1.h1 in
-    let pb2 = shuf_swap2 (row2_word cbL) (row2_word cbH) col1.1.h2 in
-    let pb3 = shuf_right1 (row3_word cbL) (row3_word cbH) col1.1.h3 in
-    let pc1 = shuf_left1 (row1_word ccL) (row1_word ccH) col1.2.h1 in
-    let pc2 = shuf_swap2 (row2_word ccL) (row2_word ccH) col1.2.h2 in
-    let pc3 = shuf_right1 (row3_word ccL) (row3_word ccH) col1.2.h3 in
-    let rows2A : HasRows (s2.vector 0) (s2.vector 1) (s2.vector 2) (s2.vector 3)
-          (diag_rot_words caL) (diag_rot_words caH) = record {
-      h0 = col1.0.h0;
-      h1 = by8 (pa1 0 omega) (pa1 1 omega) (pa1 2 omega) (pa1 3 omega)
-        (pa1 4 omega) (pa1 5 omega) (pa1 6 omega) (pa1 7 omega);
-      h2 = by8 (pa2 0 omega) (pa2 1 omega) (pa2 2 omega) (pa2 3 omega)
-        (pa2 4 omega) (pa2 5 omega) (pa2 6 omega) (pa2 7 omega);
-      h3 = by8 (pa3 0 omega) (pa3 1 omega) (pa3 2 omega) (pa3 3 omega)
-        (pa3 4 omega) (pa3 5 omega) (pa3 6 omega) (pa3 7 omega);
-    } in
-    let rows2B : HasRows (s2.vector 4) (s2.vector 5) (s2.vector 6) (s2.vector 7)
-          (diag_rot_words cbL) (diag_rot_words cbH) = record {
-      h0 = col1.1.h0;
-      h1 = by8 (pb1 0 omega) (pb1 1 omega) (pb1 2 omega) (pb1 3 omega)
-        (pb1 4 omega) (pb1 5 omega) (pb1 6 omega) (pb1 7 omega);
-      h2 = by8 (pb2 0 omega) (pb2 1 omega) (pb2 2 omega) (pb2 3 omega)
-        (pb2 4 omega) (pb2 5 omega) (pb2 6 omega) (pb2 7 omega);
-      h3 = by8 (pb3 0 omega) (pb3 1 omega) (pb3 2 omega) (pb3 3 omega)
-        (pb3 4 omega) (pb3 5 omega) (pb3 6 omega) (pb3 7 omega);
-    } in
-    let rows2C : HasRows (s2.vector 8) (s2.vector 9) (s2.vector 10) (s2.vector 11)
-          (diag_rot_words ccL) (diag_rot_words ccH) = record {
-      h0 = col1.2.h0;
-      h1 = by8 (pc1 0 omega) (pc1 1 omega) (pc1 2 omega) (pc1 3 omega)
-        (pc1 4 omega) (pc1 5 omega) (pc1 6 omega) (pc1 7 omega);
-      h2 = by8 (pc2 0 omega) (pc2 1 omega) (pc2 2 omega) (pc2 3 omega)
-        (pc2 4 omega) (pc2 5 omega) (pc2 6 omega) (pc2 7 omega);
-      h3 = by8 (pc3 0 omega) (pc3 1 omega) (pc3 2 omega) (pc3 3 omega)
-        (pc3 4 omega) (pc3 5 omega) (pc3 6 omega) (pc3 7 omega);
-    } in
-    let s3 = step_pure quarter_step_6x_code s2 in
-    let col3 = column_round_6x_ok s2 _ _ _ _ _ _ m16 m8 rows2A rows2B rows2C in
-    let daL = column_round (diag_rot_words caL) in
-    let daH = column_round (diag_rot_words caH) in
-    let dbL = column_round (diag_rot_words cbL) in
-    let dbH = column_round (diag_rot_words cbH) in
-    let dcL = column_round (diag_rot_words ccL) in
-    let dcH = column_round (diag_rot_words ccH) in
-    let unshuf_code : List Instruction =
-      [ vpshufd ymm1 ymm1 0x93
-      , vpshufd ymm5 ymm5 0x93
-      , vpshufd ymm9 ymm9 0x93
-      , vpshufd ymm2 ymm2 0x4e
-      , vpshufd ymm6 ymm6 0x4e
-      , vpshufd ymm10 ymm10 0x4e
-      , vpshufd ymm3 ymm3 0x39
-      , vpshufd ymm7 ymm7 0x39
-      , vpshufd ymm11 ymm11 0x39
-      ] in
-    let s4 = step_pure unshuf_code s3 in
-    let qa1 = shuf_right1 (row1_word daL) (row1_word daH) col3.0.h1 in
-    let qa2 = shuf_swap2 (row2_word daL) (row2_word daH) col3.0.h2 in
-    let qa3 = shuf_left1 (row3_word daL) (row3_word daH) col3.0.h3 in
-    let qb1 = shuf_right1 (row1_word dbL) (row1_word dbH) col3.1.h1 in
-    let qb2 = shuf_swap2 (row2_word dbL) (row2_word dbH) col3.1.h2 in
-    let qb3 = shuf_left1 (row3_word dbL) (row3_word dbH) col3.1.h3 in
-    let qc1 = shuf_right1 (row1_word dcL) (row1_word dcH) col3.2.h1 in
-    let qc2 = shuf_swap2 (row2_word dcL) (row2_word dcH) col3.2.h2 in
-    let qc3 = shuf_left1 (row3_word dcL) (row3_word dcH) col3.2.h3 in
-    let rows4A : HasRows (s4.vector 0) (s4.vector 1) (s4.vector 2) (s4.vector 3)
-          (double_round aL) (double_round aH) = record {
-      h0 = col3.0.h0;
-      h1 = by8 (qa1 0 omega) (qa1 1 omega) (qa1 2 omega) (qa1 3 omega)
-        (qa1 4 omega) (qa1 5 omega) (qa1 6 omega) (qa1 7 omega);
-      h2 = by8 (qa2 0 omega) (qa2 1 omega) (qa2 2 omega) (qa2 3 omega)
-        (qa2 4 omega) (qa2 5 omega) (qa2 6 omega) (qa2 7 omega);
-      h3 = by8 (qa3 0 omega) (qa3 1 omega) (qa3 2 omega) (qa3 3 omega)
-        (qa3 4 omega) (qa3 5 omega) (qa3 6 omega) (qa3 7 omega);
-    } in
-    let rows4B : HasRows (s4.vector 4) (s4.vector 5) (s4.vector 6) (s4.vector 7)
-          (double_round bL) (double_round bH) = record {
-      h0 = col3.1.h0;
-      h1 = by8 (qb1 0 omega) (qb1 1 omega) (qb1 2 omega) (qb1 3 omega)
-        (qb1 4 omega) (qb1 5 omega) (qb1 6 omega) (qb1 7 omega);
-      h2 = by8 (qb2 0 omega) (qb2 1 omega) (qb2 2 omega) (qb2 3 omega)
-        (qb2 4 omega) (qb2 5 omega) (qb2 6 omega) (qb2 7 omega);
-      h3 = by8 (qb3 0 omega) (qb3 1 omega) (qb3 2 omega) (qb3 3 omega)
-        (qb3 4 omega) (qb3 5 omega) (qb3 6 omega) (qb3 7 omega);
-    } in
-    let rows4C : HasRows (s4.vector 8) (s4.vector 9) (s4.vector 10) (s4.vector 11)
-          (double_round cL) (double_round cH) = record {
-      h0 = col3.2.h0;
-      h1 = by8 (qc1 0 omega) (qc1 1 omega) (qc1 2 omega) (qc1 3 omega)
-        (qc1 4 omega) (qc1 5 omega) (qc1 6 omega) (qc1 7 omega);
-      h2 = by8 (qc2 0 omega) (qc2 1 omega) (qc2 2 omega) (qc2 3 omega)
-        (qc2 4 omega) (qc2 5 omega) (qc2 6 omega) (qc2 7 omega);
-      h3 = by8 (qc3 0 omega) (qc3 1 omega) (qc3 2 omega) (qc3 3 omega)
-        (qc3 4 omega) (qc3 5 omega) (qc3 6 omega) (qc3 7 omega);
-    } in
-    (rows4A, rows4B, rows4C, refl, refl, refl, refl)
+    let s1 = step_pure (half_round_6x_code 0x39 0x4e 0x93) s in
+    let h1 = col_shuf_6x_ok s aL aH bL bH cL cH m16 m8 rowsA rowsB rowsC in
+    let qA = pair_qr_ok (s1.vector 0) (s1.vector 1) (s1.vector 2) (s1.vector 3) (s1.vector 12) (s1.vector 13) _ _ m16 m8 h1.0 in
+    let qB = pair_qr_ok (s1.vector 4) (s1.vector 5) (s1.vector 6) (s1.vector 7) (s1.vector 12) (s1.vector 13) _ _ m16 m8 h1.1 in
+    let qC = pair_qr_ok (s1.vector 8) (s1.vector 9) (s1.vector 10) (s1.vector 11) (s1.vector 12) (s1.vector 13) _ _ m16 m8 h1.2 in
+    let daL = column_round (diag_rot_words (column_round aL)) in
+    let daH = column_round (diag_rot_words (column_round aH)) in
+    let dbL = column_round (diag_rot_words (column_round bL)) in
+    let dbH = column_round (diag_rot_words (column_round bH)) in
+    let dcL = column_round (diag_rot_words (column_round cL)) in
+    let dcH = column_round (diag_rot_words (column_round cH)) in
+    let qa1 = shuf_right1 (row1_word daL) (row1_word daH) qA.h1 in
+    let qa2 = shuf_swap2 (row2_word daL) (row2_word daH) qA.h2 in
+    let qa3 = shuf_left1 (row3_word daL) (row3_word daH) qA.h3 in
+    let qb1 = shuf_right1 (row1_word dbL) (row1_word dbH) qB.h1 in
+    let qb2 = shuf_swap2 (row2_word dbL) (row2_word dbH) qB.h2 in
+    let qb3 = shuf_left1 (row3_word dbL) (row3_word dbH) qB.h3 in
+    let qc1 = shuf_right1 (row1_word dcL) (row1_word dcH) qC.h1 in
+    let qc2 = shuf_swap2 (row2_word dcL) (row2_word dcH) qC.h2 in
+    let qc3 = shuf_left1 (row3_word dcL) (row3_word dcH) qC.h3 in
+    (record {
+       h0 = qA.h0;
+       h1 = by8 (qa1 0 omega) (qa1 1 omega) (qa1 2 omega) (qa1 3 omega)
+         (qa1 4 omega) (qa1 5 omega) (qa1 6 omega) (qa1 7 omega);
+       h2 = by8 (qa2 0 omega) (qa2 1 omega) (qa2 2 omega) (qa2 3 omega)
+         (qa2 4 omega) (qa2 5 omega) (qa2 6 omega) (qa2 7 omega);
+       h3 = by8 (qa3 0 omega) (qa3 1 omega) (qa3 2 omega) (qa3 3 omega)
+         (qa3 4 omega) (qa3 5 omega) (qa3 6 omega) (qa3 7 omega);
+     },
+     record {
+       h0 = qB.h0;
+       h1 = by8 (qb1 0 omega) (qb1 1 omega) (qb1 2 omega) (qb1 3 omega)
+         (qb1 4 omega) (qb1 5 omega) (qb1 6 omega) (qb1 7 omega);
+       h2 = by8 (qb2 0 omega) (qb2 1 omega) (qb2 2 omega) (qb2 3 omega)
+         (qb2 4 omega) (qb2 5 omega) (qb2 6 omega) (qb2 7 omega);
+       h3 = by8 (qb3 0 omega) (qb3 1 omega) (qb3 2 omega) (qb3 3 omega)
+         (qb3 4 omega) (qb3 5 omega) (qb3 6 omega) (qb3 7 omega);
+     },
+     record {
+       h0 = qC.h0;
+       h1 = by8 (qc1 0 omega) (qc1 1 omega) (qc1 2 omega) (qc1 3 omega)
+         (qc1 4 omega) (qc1 5 omega) (qc1 6 omega) (qc1 7 omega);
+       h2 = by8 (qc2 0 omega) (qc2 1 omega) (qc2 2 omega) (qc2 3 omega)
+         (qc2 4 omega) (qc2 5 omega) (qc2 6 omega) (qc2 7 omega);
+       h3 = by8 (qc3 0 omega) (qc3 1 omega) (qc3 2 omega) (qc3 3 omega)
+         (qc3 4 omega) (qc3 5 omega) (qc3 6 omega) (qc3 7 omega);
+     },
+     refl, refl, refl, refl)
 
 -- Connecting `step_pure` to `Block` for `double_round_6x_code`.
 pub block_double_round_6x : (it : Job) (rest : List Instruction) (s : Registers) (c : Contents)
