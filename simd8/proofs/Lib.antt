@@ -3,35 +3,32 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_simd8.crate.needs use
-    chacha20_8blocks-returns-goal, chacha20_8blocks_words-returns-goal,
-    chacha20_xor-chunks-preserved-goal, chacha20_xor-returns-goal,
-    chacha20_xor-xor512-preserved-goal, quarter_round_x8-returns-goal, rotl12_x8-returns-goal,
-    rotl16_x8-returns-goal, rotl7_x8-returns-goal, rotl8_x8-returns-goal
-from Rattle.chacha20_simd8.specs use Words8, lane_words
-from Rattle.chacha20_spec.specs.BitLaws use
-    shl_or_shr_12, shl_or_shr_16, shl_or_shr_7, shl_or_shr_8
+    chacha20_8blocks-returns-goal, chacha20_xor-chunks-preserved-goal, chacha20_xor-returns-goal,
+    quarter_round_x8-returns-goal, rotl12_x8-returns-goal, rotl16_x8-returns-goal,
+    rotl7_x8-returns-goal, rotl8_x8-returns-goal, run_rounds8-returns-goal,
+    xor_block_half-returns-goal, xor_half_8x-returns-clause-untouched-goal,
+    xor_half_8x-returns-clause-updated-goal, xor_state8-returns-goal
+from Rattle.chacha20_simd8.specs use Words8, lane_words, pick4, pick8
+from Rattle.chacha20_spec.specs.BitLaws use shl_or_shr_16, shl_or_shr_8
 from Rattle.chacha20_spec.specs.ChaCha20 use
     IsChaCha20Xor, Words, add_words, chacha20_block, chacha20_block_words, init_state,
     keystream_byte, little_endian, quarter_round, rotl32, rounds, u32_add, words_to_bytes
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, lanes
 from Rattle.core.specs.Sequences.Slice use LendsBetween
+from native.Bits use bit_xor-zero, bit_xor_comm
 from native.Decide use dec_lt
 from native.List use
-    drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append,
-    get_or-append_right, get_or-drop, get_or-replicate, get_or-set-ne, get_or-set_same,
-    get_or-take, length, length-append, length-drop, length-set, length-take_of_le, lengths,
-    replicate, set, take
-from std.List use List, [], zip_with, ◌++◌, ◌∷◌
-from std.Logic use inl, inr
-from std.Option use some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+    drop, elements, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-replicate,
+    get_or-take, length, length-append, length-drop, length-take_of_le, lengths, replicate, take
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic =
-    (auto, with_elements, elements, lengths, lanes, get_or-zip_with,
-      shl_or_shr_16, shl_or_shr_12, shl_or_shr_8, shl_or_shr_7)
+    (auto, with_elements, elements, lengths, lanes, get_or-zip_with, shl_or_shr_16, shl_or_shr_8)
 
--- ## Shared lane and list helpers
+-- ## Shared lane and slice helpers
 
 lane_zip : (f : ℕ → ℕ → ℕ) (a b r : List ℕ) (k : ℕ)
     → r ≡ zip_with f a b → length a ≡ 8 → length b ≡ 8 → k < 8
@@ -40,14 +37,76 @@ lane_zip f a b r k hr ha hb hk =
     ap (λ l. get_or l k 0) hr
     ∙ get_or-zip_with f a b k 0 0 0 (omega only (ha, hk)) (omega only (hb, hk))
 
+lane_zip32 : (f : ℕ → ℕ → ℕ) (a b r : List ℕ) (k : ℕ)
+    → r ≡ zip_with f a b → length a ≡ 32 → length b ≡ 32 → k < 32
+    → get_or r k 0 ≡ f (get_or a k 0) (get_or b k 0)
+lane_zip32 f a b r k hr ha hb hk =
+    ap (λ l. get_or l k 0) hr
+    ∙ get_or-zip_with f a b k 0 0 0 (omega only (ha, hk)) (omega only (hb, hk))
+
 lane_splat : (v : ℕ) (r : List ℕ) (k : ℕ)
     → r ≡ replicate 8 v → k < 8 → get_or r k 0 ≡ v
 lane_splat v r k hr hk = ap (λ l. get_or l k 0) hr ∙ get_or-replicate v 0 8 hk
 
-elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
-elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+lends_get_inside : {cur next po pn : List ℕ} {start end n idx : ℕ}
+    → LendsBetween (record { old = cur; new = next }) start end (record { old = po; new = pn })
+    → length cur ≡ n → start ≤ end → end ≤ n → length pn ≡ length po
+    → start ≤ idx → idx < end
+    → (get_or next idx 0 ≡ get_or pn (idx - start) 0)
+      × (get_or po (idx - start) 0 ≡ get_or cur idx 0)
+lends_get_inside {cur} {next} {po} {pn} {start} {end} {n} {idx}
+    h_lends len_cur h_le h_end len_pn h_lo h_hi =
+    let pref = take start (take end cur) in
+    let len_te : length (take end cur) ≡ end =
+        length-take_of_le end cur (omega only (len_cur, h_end)) in
+    let len_ts : length pref ≡ start =
+        length-take_of_le start (take end cur) (omega only (len_te, h_le)) in
+    let len_po : length po ≡ end - start =
+        ap length h_lends.0 ∙ length-drop start (take end cur) ∙ ap (λ m. m - start) len_te in
+    let len_left : length (pref ++ pn) ≡ end =
+        length-append pref pn ∙ omega only (len_ts, len_pn, len_po, h_le) in
+    ( ap (λ l. get_or l idx 0) h_lends.1
+      ∙ get_or-append (pref ++ pn) (drop end cur) 0 idx (omega only (h_hi, len_left))
+      ∙ get_or-append_right pref pn 0 idx (omega only (h_lo, len_ts))
+      ∙ ap (λ m. get_or pn m 0) (omega only len_ts)
+    , ap (λ l. get_or l (idx - start) 0) h_lends.0
+      ∙ get_or-drop start (take end cur) (idx - start) 0
+      ∙ ap (λ m. get_or (take end cur) m 0) (omega only h_lo)
+      ∙ get_or-take end cur idx 0 h_hi
+    )
 
--- ## SIMD rotate helpers
+lends_get_outside : {cur next po pn : List ℕ} {start end n idx : ℕ}
+    → LendsBetween (record { old = cur; new = next }) start end (record { old = po; new = pn })
+    → length cur ≡ n → start ≤ end → end ≤ n → length pn ≡ length po
+    → (idx < start ⊎ end ≤ idx)
+    → get_or next idx 0 ≡ get_or cur idx 0
+lends_get_outside {cur} {next} {po} {pn} {start} {end} {n} {idx}
+    h_lends len_cur h_le h_end len_pn disj =
+    let pref = take start (take end cur) in
+    let len_te : length (take end cur) ≡ end =
+        length-take_of_le end cur (omega only (len_cur, h_end)) in
+    let len_ts : length pref ≡ start =
+        length-take_of_le start (take end cur) (omega only (len_te, h_le)) in
+    let len_po : length po ≡ end - start =
+        ap length h_lends.0 ∙ length-drop start (take end cur) ∙ ap (λ m. m - start) len_te in
+    let len_left : length (pref ++ pn) ≡ end =
+        length-append pref pn ∙ omega only (len_ts, len_pn, len_po, h_le) in
+    elim disj [
+      | inl before ↦
+          ap (λ l. get_or l idx 0) h_lends.1
+          ∙ get_or-append (pref ++ pn) (drop end cur) 0 idx (omega only (before, h_le, len_left))
+          ∙ get_or-append pref pn 0 idx (omega only (before, len_ts))
+          ∙ get_or-take start (take end cur) idx 0 before
+          ∙ get_or-take end cur idx 0 (omega only (before, h_le))
+      | inr after ↦
+          ap (λ l. get_or l idx 0) h_lends.1
+          ∙ get_or-append_right (pref ++ pn) (drop end cur) 0 idx (omega only (after, len_left))
+          ∙ ap (λ m. get_or (drop end cur) m 0) (omega only len_left)
+          ∙ get_or-drop end cur (idx - end) 0
+          ∙ ap (λ m. get_or cur m 0) (omega only after)
+    ]
+
+-- ## SIMD rotate and quarter-round proofs
 
 pub rotl16_x8-returns {𝓁} : rotl16_x8-returns-goal {𝓁}
 rotl16_x8-returns known k hk =
@@ -80,10 +139,10 @@ rotl12_x8-returns known k hk =
         lane_zip _ known.args.x known.splat-2.result known.shr.result k
           known.shr.ensures.value known.ranges.x-length known.splat-2.range-length hk
         ∙ ap (λ y. xk / 2 ^ (y % 32)) s2 in
-    lane_zip bit_or known.shl.result known.shr.result known.bitor.result k
-      known.bitor.ensures.value known.shl.range-length known.shr.range-length hk
-    ∙ (λ t. bit_or (shl_eq t) (shr_eq t))
-    ∙ shl_or_shr_12 xk (known.ranges.x-lanes k hk)
+    lane_zip u32_add known.shl.result known.shr.result known.add.result k
+      known.add.ensures.value known.shl.range-length known.shr.range-length hk
+    ∙ (λ t. u32_add (shl_eq t) (shr_eq t))
+    ∙ omega
 
 pub rotl8_x8-returns {𝓁} : rotl8_x8-returns-goal {𝓁}
 rotl8_x8-returns known k hk =
@@ -116,12 +175,10 @@ rotl7_x8-returns known k hk =
         lane_zip _ known.args.x known.splat-2.result known.shr.result k
           known.shr.ensures.value known.ranges.x-length known.splat-2.range-length hk
         ∙ ap (λ y. xk / 2 ^ (y % 32)) s2 in
-    lane_zip bit_or known.shl.result known.shr.result known.bitor.result k
-      known.bitor.ensures.value known.shl.range-length known.shr.range-length hk
-    ∙ (λ t. bit_or (shl_eq t) (shr_eq t))
-    ∙ shl_or_shr_7 xk (known.ranges.x-lanes k hk)
-
--- ## Quarter round
+    lane_zip u32_add known.shl.result known.shr.result known.add.result k
+      known.add.ensures.value known.shl.range-length known.shr.range-length hk
+    ∙ (λ t. u32_add (shl_eq t) (shr_eq t))
+    ∙ omega
 
 pub quarter_round_x8-returns {𝓁} : quarter_round_x8-returns-goal {𝓁}
 quarter_round_x8-returns known k hk =
@@ -178,89 +235,13 @@ quarter_round_x8-returns known k hk =
         known.rotl7_x8-b.ensures.value k hk ∙ ap (λ x. rotl32 x 7) hbx2 in
     λ t. (ha2 t, hb2 t, hc2 t, hd2 t)
 
--- ## 8-block words
+-- ## 10-round loop and feed-forward addition
 
-get_or_counter8 : (c c0 c1 c2 c3 c4 c5 c6 c7 k : ℕ)
-    → c0 ≡ (c + 0) % 2 ^ 32 → c1 ≡ (c + 1) % 2 ^ 32 → c2 ≡ (c + 2) % 2 ^ 32
-    → c3 ≡ (c + 3) % 2 ^ 32 → c4 ≡ (c + 4) % 2 ^ 32 → c5 ≡ (c + 5) % 2 ^ 32
-    → c6 ≡ (c + 6) % 2 ^ 32 → c7 ≡ (c + 7) % 2 ^ 32
-    → k < 8
-    → get_or [ c0, c1, c2, c3, c4, c5, c6, c7 ] k 0 ≡ ((c + k) % 2 ^ 32) % 2 ^ 32
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 zero e0 _ _ _ _ _ _ _ _ = omega only e0
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc zero) _ e1 _ _ _ _ _ _ _ = omega only e1
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc (suc zero)) _ _ e2 _ _ _ _ _ _ = omega only e2
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc (suc (suc zero))) _ _ _ e3 _ _ _ _ _ = omega only e3
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc (suc (suc (suc zero)))) _ _ _ _ e4 _ _ _ _ = omega only e4
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc (suc (suc (suc (suc zero))))) _ _ _ _ _ e5 _ _ _ = omega only e5
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc (suc (suc (suc (suc (suc zero)))))) _ _ _ _ _ _ e6 _ _ = omega only e6
-get_or_counter8 c c0 c1 c2 c3 c4 c5 c6 c7 (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ _ _ _ _ e7 _ = omega only e7
-get_or_counter8 _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ _ _ _ _ _ _ _ hk =
-    absurd (omega only hk)
-
-pub chacha20_8blocks_words-returns {𝓁} : chacha20_8blocks_words-returns-goal {𝓁}
-chacha20_8blocks_words-returns known k hk =
-    let key = known.args.key.now in
-    let ctr = known.args.counter in
-    let nonce = known.args.nonce.now in
-    let ctr_k = (ctr + k) % 2 ^ 32 in
-    let base_eq : record {
-          w0 = known.fields_of-base.w0; w1 = known.fields_of-base.w1;
-          w2 = known.fields_of-base.w2; w3 = known.fields_of-base.w3;
-          w4 = known.fields_of-base.w4; w5 = known.fields_of-base.w5;
-          w6 = known.fields_of-base.w6; w7 = known.fields_of-base.w7;
-          w8 = known.fields_of-base.w8; w9 = known.fields_of-base.w9;
-          w10 = known.fields_of-base.w10; w11 = known.fields_of-base.w11;
-          w12 = known.fields_of-base.w12; w13 = known.fields_of-base.w13;
-          w14 = known.fields_of-base.w14; w15 = known.fields_of-base.w15;
-        } ≡ init_state key ctr nonce =
-        sym known.fields_of-base.is ∙ known.init_state-base.ensures.value in
-    let w12_eq : get_or known.from_array.result k 0 ≡ ctr_k % 2 ^ 32 =
-        ap (λ l. get_or l k 0) known.from_array.ensures.value
-        ∙ get_or_counter8 ctr ctr
-            known.wrapping_add.result known.wrapping_add-2.result known.wrapping_add-3.result
-            known.wrapping_add-4.result known.wrapping_add-5.result known.wrapping_add-6.result
-            known.wrapping_add-7.result k
-            (omega only known.ranges.counter)
-            (omega only (known.wrapping_add.ensures.low_bits, known.wrapping_add.range))
-            (omega only (known.wrapping_add-2.ensures.low_bits, known.wrapping_add-2.range))
-            (omega only (known.wrapping_add-3.ensures.low_bits, known.wrapping_add-3.range))
-            (omega only (known.wrapping_add-4.ensures.low_bits, known.wrapping_add-4.range))
-            (omega only (known.wrapping_add-5.ensures.low_bits, known.wrapping_add-5.range))
-            (omega only (known.wrapping_add-6.ensures.low_bits, known.wrapping_add-6.range))
-            (omega only (known.wrapping_add-7.ensures.low_bits, known.wrapping_add-7.range))
-            hk in
-    let init_rec : Words8 = record {
-          v0 = known.splat.result; v1 = known.splat-2.result;
-          v2 = known.splat-3.result; v3 = known.splat-4.result;
-          v4 = known.splat-5.result; v5 = known.splat-6.result;
-          v6 = known.splat-7.result; v7 = known.splat-8.result;
-          v8 = known.splat-9.result; v9 = known.splat-10.result;
-          v10 = known.splat-11.result; v11 = known.splat-12.result;
-          v12 = known.from_array.result; v13 = known.splat-13.result;
-          v14 = known.splat-14.result; v15 = known.splat-15.result;
-        } in
-    let init_k : lane_words init_rec k ≡ init_state key ctr_k nonce =
-        λ t. record {
-          w0 = (lane_splat _ _ k known.splat.ensures.value hk ∙ ap (λ w. w.w0) base_eq) t;
-          w1 = (lane_splat _ _ k known.splat-2.ensures.value hk ∙ ap (λ w. w.w1) base_eq) t;
-          w2 = (lane_splat _ _ k known.splat-3.ensures.value hk ∙ ap (λ w. w.w2) base_eq) t;
-          w3 = (lane_splat _ _ k known.splat-4.ensures.value hk ∙ ap (λ w. w.w3) base_eq) t;
-          w4 = (lane_splat _ _ k known.splat-5.ensures.value hk ∙ ap (λ w. w.w4) base_eq) t;
-          w5 = (lane_splat _ _ k known.splat-6.ensures.value hk ∙ ap (λ w. w.w5) base_eq) t;
-          w6 = (lane_splat _ _ k known.splat-7.ensures.value hk ∙ ap (λ w. w.w6) base_eq) t;
-          w7 = (lane_splat _ _ k known.splat-8.ensures.value hk ∙ ap (λ w. w.w7) base_eq) t;
-          w8 = (lane_splat _ _ k known.splat-9.ensures.value hk ∙ ap (λ w. w.w8) base_eq) t;
-          w9 = (lane_splat _ _ k known.splat-10.ensures.value hk ∙ ap (λ w. w.w9) base_eq) t;
-          w10 = (lane_splat _ _ k known.splat-11.ensures.value hk ∙ ap (λ w. w.w10) base_eq) t;
-          w11 = (lane_splat _ _ k known.splat-12.ensures.value hk ∙ ap (λ w. w.w11) base_eq) t;
-          w12 = w12_eq t;
-          w13 = (lane_splat _ _ k known.splat-13.ensures.value hk ∙ ap (λ w. w.w13) base_eq) t;
-          w14 = (lane_splat _ _ k known.splat-14.ensures.value hk ∙ ap (λ w. w.w14) base_eq) t;
-          w15 = (lane_splat _ _ k known.splat-15.ensures.value hk ∙ ap (λ w. w.w15) base_eq) t;
-        } in
+pub run_rounds8-returns {𝓁} : run_rounds8-returns-goal {𝓁}
+run_rounds8-returns known k hk =
     let done : 0 ≡ 10 - known.rounds.r =
         omega only (known.rounds.invariant.0, known.rounds-test.is) in
-    let s_k : lane_words known.rounds.s k ≡ rounds 10 (lane_words init_rec k) =
+    let s_k : lane_words known.rounds.s k ≡ rounds 10 (lane_words known.args.init k) =
         ap (λ n. rounds n (lane_words known.rounds.s k)) done ∙ known.rounds.invariant.1 k hk in
     let fs_eq : lane_words (record {
           v0 = known.fields_of-s.v0; v1 = known.fields_of-s.v1;
@@ -282,57 +263,500 @@ chacha20_8blocks_words-returns known k hk =
           v10 = known.fields_of-init.v10; v11 = known.fields_of-init.v11;
           v12 = known.fields_of-init.v12; v13 = known.fields_of-init.v13;
           v14 = known.fields_of-init.v14; v15 = known.fields_of-init.v15;
-        }) k ≡ lane_words init_rec k =
+        }) k ≡ lane_words known.args.init k =
         ap (λ st. lane_words st k) (sym known.fields_of-init.is) in
-    let add_eq : lane_words (record {
-          v0 = known.add.result; v1 = known.add-2.result;
-          v2 = known.add-3.result; v3 = known.add-4.result;
-          v4 = known.add-5.result; v5 = known.add-6.result;
-          v6 = known.add-7.result; v7 = known.add-8.result;
-          v8 = known.add-9.result; v9 = known.add-10.result;
-          v10 = known.add-11.result; v11 = known.add-12.result;
-          v12 = known.add-13.result; v13 = known.add-14.result;
-          v14 = known.add-15.result; v15 = known.add-16.result;
-        }) k ≡ add_words (lane_words known.rounds.s k) (lane_words init_rec k) =
-        (λ t. record {
-          w0 = lane_zip u32_add _ _ _ k known.add.ensures.value
-            known.ranges-fields_of-s.s-v0-length known.ranges-fields_of-init.init-v0-length hk t;
-          w1 = lane_zip u32_add _ _ _ k known.add-2.ensures.value
-            known.ranges-fields_of-s.s-v1-length known.ranges-fields_of-init.init-v1-length hk t;
-          w2 = lane_zip u32_add _ _ _ k known.add-3.ensures.value
-            known.ranges-fields_of-s.s-v2-length known.ranges-fields_of-init.init-v2-length hk t;
-          w3 = lane_zip u32_add _ _ _ k known.add-4.ensures.value
-            known.ranges-fields_of-s.s-v3-length known.ranges-fields_of-init.init-v3-length hk t;
-          w4 = lane_zip u32_add _ _ _ k known.add-5.ensures.value
-            known.ranges-fields_of-s.s-v4-length known.ranges-fields_of-init.init-v4-length hk t;
-          w5 = lane_zip u32_add _ _ _ k known.add-6.ensures.value
-            known.ranges-fields_of-s.s-v5-length known.ranges-fields_of-init.init-v5-length hk t;
-          w6 = lane_zip u32_add _ _ _ k known.add-7.ensures.value
-            known.ranges-fields_of-s.s-v6-length known.ranges-fields_of-init.init-v6-length hk t;
-          w7 = lane_zip u32_add _ _ _ k known.add-8.ensures.value
-            known.ranges-fields_of-s.s-v7-length known.ranges-fields_of-init.init-v7-length hk t;
-          w8 = lane_zip u32_add _ _ _ k known.add-9.ensures.value
-            known.ranges-fields_of-s.s-v8-length known.ranges-fields_of-init.init-v8-length hk t;
-          w9 = lane_zip u32_add _ _ _ k known.add-10.ensures.value
-            known.ranges-fields_of-s.s-v9-length known.ranges-fields_of-init.init-v9-length hk t;
-          w10 = lane_zip u32_add _ _ _ k known.add-11.ensures.value
-            known.ranges-fields_of-s.s-v10-length known.ranges-fields_of-init.init-v10-length hk t;
-          w11 = lane_zip u32_add _ _ _ k known.add-12.ensures.value
-            known.ranges-fields_of-s.s-v11-length known.ranges-fields_of-init.init-v11-length hk t;
-          w12 = lane_zip u32_add _ _ _ k known.add-13.ensures.value
-            known.ranges-fields_of-s.s-v12-length known.ranges-fields_of-init.init-v12-length hk t;
-          w13 = lane_zip u32_add _ _ _ k known.add-14.ensures.value
-            known.ranges-fields_of-s.s-v13-length known.ranges-fields_of-init.init-v13-length hk t;
-          w14 = lane_zip u32_add _ _ _ k known.add-15.ensures.value
-            known.ranges-fields_of-s.s-v14-length known.ranges-fields_of-init.init-v14-length hk t;
-          w15 = lane_zip u32_add _ _ _ k known.add-16.ensures.value
-            known.ranges-fields_of-s.s-v15-length known.ranges-fields_of-init.init-v15-length hk t;
-        }) ∙ (λ t. add_words (fs_eq t) (fi_eq t)) in
-    add_eq
-    ∙ ap (λ x. add_words x (lane_words init_rec k)) s_k
-    ∙ ap (λ w. add_words (rounds 10 w) w) init_k
+    (λ t. record {
+      w0 = lane_zip u32_add _ _ _ k known.add.ensures.value
+        known.ranges-fields_of-s.s-v0-length known.ranges-fields_of-init.init-v0-length hk t;
+      w1 = lane_zip u32_add _ _ _ k known.add-2.ensures.value
+        known.ranges-fields_of-s.s-v1-length known.ranges-fields_of-init.init-v1-length hk t;
+      w2 = lane_zip u32_add _ _ _ k known.add-3.ensures.value
+        known.ranges-fields_of-s.s-v2-length known.ranges-fields_of-init.init-v2-length hk t;
+      w3 = lane_zip u32_add _ _ _ k known.add-4.ensures.value
+        known.ranges-fields_of-s.s-v3-length known.ranges-fields_of-init.init-v3-length hk t;
+      w4 = lane_zip u32_add _ _ _ k known.add-5.ensures.value
+        known.ranges-fields_of-s.s-v4-length known.ranges-fields_of-init.init-v4-length hk t;
+      w5 = lane_zip u32_add _ _ _ k known.add-6.ensures.value
+        known.ranges-fields_of-s.s-v5-length known.ranges-fields_of-init.init-v5-length hk t;
+      w6 = lane_zip u32_add _ _ _ k known.add-7.ensures.value
+        known.ranges-fields_of-s.s-v6-length known.ranges-fields_of-init.init-v6-length hk t;
+      w7 = lane_zip u32_add _ _ _ k known.add-8.ensures.value
+        known.ranges-fields_of-s.s-v7-length known.ranges-fields_of-init.init-v7-length hk t;
+      w8 = lane_zip u32_add _ _ _ k known.add-9.ensures.value
+        known.ranges-fields_of-s.s-v8-length known.ranges-fields_of-init.init-v8-length hk t;
+      w9 = lane_zip u32_add _ _ _ k known.add-10.ensures.value
+        known.ranges-fields_of-s.s-v9-length known.ranges-fields_of-init.init-v9-length hk t;
+      w10 = lane_zip u32_add _ _ _ k known.add-11.ensures.value
+        known.ranges-fields_of-s.s-v10-length known.ranges-fields_of-init.init-v10-length hk t;
+      w11 = lane_zip u32_add _ _ _ k known.add-12.ensures.value
+        known.ranges-fields_of-s.s-v11-length known.ranges-fields_of-init.init-v11-length hk t;
+      w12 = lane_zip u32_add _ _ _ k known.add-13.ensures.value
+        known.ranges-fields_of-s.s-v12-length known.ranges-fields_of-init.init-v12-length hk t;
+      w13 = lane_zip u32_add _ _ _ k known.add-14.ensures.value
+        known.ranges-fields_of-s.s-v13-length known.ranges-fields_of-init.init-v13-length hk t;
+      w14 = lane_zip u32_add _ _ _ k known.add-15.ensures.value
+        known.ranges-fields_of-s.s-v14-length known.ranges-fields_of-init.init-v14-length hk t;
+      w15 = lane_zip u32_add _ _ _ k known.add-16.ensures.value
+        known.ranges-fields_of-s.s-v15-length known.ranges-fields_of-init.init-v15-length hk t;
+    })
+    ∙ (λ t. add_words (fs_eq t) (fi_eq t))
+    ∙ ap (λ x. add_words x (lane_words known.args.init k)) s_k
 
--- ## 8-block serialization
+-- ## 32-byte half-block XOR and 4x4 vectorized transpose
+
+pub xor_block_half-returns {𝓁} : xor_block_half-returns-goal {𝓁}
+xor_block_half-returns known i hi =
+    let ks = known.to_le_bytes-ks.result in
+    let pt = known.from_slice-pt.result in
+    let w = i / 4 in
+    let b = i % 4 in
+    let ks_i : get_or ks i 0 ≡ get_or (little_endian 4 (get_or known.args.words w 0)) b 0 =
+        ap (λ idx. get_or ks idx 0) (omega only hi)
+        ∙ sym (get_or-drop (4 * w) ks b 0)
+        ∙ sym (get_or-take 4 (drop (4 * w) ks) b 0 (omega only hi))
+        ∙ ap (λ l. get_or l b 0) (known.to_le_bytes-ks.ensures.value w (omega only hi)) in
+    let pt_i : get_or pt i 0 ≡ get_or known.args.dst.old i 0 =
+        ap (λ l. get_or l i 0) known.from_slice-pt.ensures.value
+        ∙ get_or-take 32 known.args.dst.old i 0 hi in
+    ap (λ l. get_or l i 0) (known.end-dst ∙ known.copy_to_slice.ensures.value)
+    ∙ get_or-append known.bitxor.result (drop 32 known.args.dst.old) 0 i
+        (omega only (hi, known.bitxor.range-length))
+    ∙ lane_zip32 bit_xor pt ks known.bitxor.result i known.bitxor.ensures.value
+        known.from_slice-pt.range-length known.to_le_bytes-ks.range-length hi
+    ∙ (λ t. bit_xor (pt_i t) (ks_i t))
+
+shuffle_lo_lane : (p q : List ℕ) (r0 r1 r2 r3 r4 r5 r6 r7 : List ℕ) (blk w : ℕ)
+    → length p ≡ 8 → length q ≡ 8
+    → ((j : ℕ) → j < 4 → get_or p j 0 ≡ get_or (pick4 r0 r1 r2 r3 j) blk 0)
+    → ((j : ℕ) → j < 4 → get_or q j 0 ≡ get_or (pick4 r4 r5 r6 r7 j) blk 0)
+    → w < 8
+    → get_or (map (λ idx. get_or (p ++ q) idx 0) [ 0, 1, 2, 3, 8, 9, 10, 11 ]) w 0
+      ≡ get_or (pick8 r0 r1 r2 r3 r4 r5 r6 r7 w) blk 0
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ zero hp _ fp _ _ =
+    get_or-append p q 0 0 (omega only hp) ∙ fp 0 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc zero) hp _ fp _ _ =
+    get_or-append p q 0 1 (omega only hp) ∙ fp 1 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc (suc zero)) hp _ fp _ _ =
+    get_or-append p q 0 2 (omega only hp) ∙ fp 2 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc zero))) hp _ fp _ _ =
+    get_or-append p q 0 3 (omega only hp) ∙ fp 3 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc zero)))) hp _ _ fq _ =
+    get_or-append_right p q 0 8 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 0 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) hp _ _ fq _ =
+    get_or-append_right p q 0 9 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 1 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) hp _ _ fq _ =
+    get_or-append_right p q 0 10 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 2 (omega only)
+shuffle_lo_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) hp _ _ fq _ =
+    get_or-append_right p q 0 11 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 3 (omega only)
+shuffle_lo_lane _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ _ _ _ hw =
+    absurd (omega only hw)
+
+shuffle_hi_lane : (p q : List ℕ) (r0 r1 r2 r3 r4 r5 r6 r7 : List ℕ) (blk w : ℕ)
+    → length p ≡ 8 → length q ≡ 8
+    → ((j : ℕ) → j < 4 → get_or p (j + 4) 0 ≡ get_or (pick4 r0 r1 r2 r3 j) blk 0)
+    → ((j : ℕ) → j < 4 → get_or q (j + 4) 0 ≡ get_or (pick4 r4 r5 r6 r7 j) blk 0)
+    → w < 8
+    → get_or (map (λ idx. get_or (p ++ q) idx 0) [ 4, 5, 6, 7, 12, 13, 14, 15 ]) w 0
+      ≡ get_or (pick8 r0 r1 r2 r3 r4 r5 r6 r7 w) blk 0
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ zero hp _ fp _ _ =
+    get_or-append p q 0 4 (omega only hp) ∙ fp 0 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc zero) hp _ fp _ _ =
+    get_or-append p q 0 5 (omega only hp) ∙ fp 1 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc (suc zero)) hp _ fp _ _ =
+    get_or-append p q 0 6 (omega only hp) ∙ fp 2 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc zero))) hp _ fp _ _ =
+    get_or-append p q 0 7 (omega only hp) ∙ fp 3 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc zero)))) hp _ _ fq _ =
+    get_or-append_right p q 0 12 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 0 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) hp _ _ fq _ =
+    get_or-append_right p q 0 13 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 1 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) hp _ _ fq _ =
+    get_or-append_right p q 0 14 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 2 (omega only)
+shuffle_hi_lane p q _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) hp _ _ fq _ =
+    get_or-append_right p q 0 15 (omega only hp) ∙ ap (λ n. get_or q n 0) (omega only hp) ∙ fq 3 (omega only)
+shuffle_hi_lane _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ _ _ _ hw =
+    absurd (omega only hw)
+
+pub xor_half_8x-returns-clause-untouched {𝓁} : xor_half_8x-returns-clause-untouched-goal {𝓁}
+xor_half_8x-returns-clause-untouched known k hk j hj =
+    let ho = known.args.half_off in
+    let idx = k * 64 + (32 - ho) + j in
+    let len0 = known.requires.0 in
+    let len1 = known.borrow-index.length ∙ len0 in
+    let len2 = known.borrow-index-2.length ∙ len1 in
+    let len3 = known.borrow-index-3.length ∙ len2 in
+    let len4 = known.borrow-index-4.length ∙ len3 in
+    let len5 = known.borrow-index-5.length ∙ len4 in
+    let len6 = known.borrow-index-6.length ∙ len5 in
+    let len7 = known.borrow-index-7.length ∙ len6 in
+    let ho_bound : ho ≤ 32 =
+        elim known.requires.1 [ | inl e ↦ omega only e | inr e ↦ omega only e ] in
+    let disj : (blk lo hi : ℕ) → lo ≡ blk * 64 + ho → hi ≡ lo + 32 → (idx < lo) ⊎ (hi ≤ idx) =
+        λ blk lo hi hlo hhi.
+        elim (dec_lt idx lo) [
+          | yes lt ↦ inl lt
+          | no ge ↦ inr (elim known.requires.1 [
+              | inl e ↦ omega only (ge, e, hk, hj, hlo, hhi)
+              | inr e ↦ omega only (ge, e, hk, hj, hlo, hhi)
+            ])
+        ] in
+    let l1 : LendsBetween (record { old = known.args.dst.old; new = known.borrow-index.new })
+          ho (ho + 32) (record { old = known.index.result.old; new = known.borrow.new }) =
+        (known.index.ensures.value.0,
+          known.index.ensures.value.1
+          ∙ ap (λ p. (take ho (take (ho + 32) known.args.dst.old) ++ p)
+                      ++ drop (ho + 32) known.args.dst.old) known.end-value) in
+    let l2 : LendsBetween (record { old = known.borrow-index.new; new = known.borrow-index-2.new })
+          (256 + ho) (288 + ho) (record { old = known.index-2.result.old; new = known.borrow-2.new }) =
+        (known.index-2.ensures.value.0,
+          known.index-2.ensures.value.1
+          ∙ ap (λ p. (take (256 + ho) (take (288 + ho) known.borrow-index.new) ++ p)
+                      ++ drop (288 + ho) known.borrow-index.new) known.end-value-2) in
+    let l3 : LendsBetween (record { old = known.borrow-index-2.new; new = known.borrow-index-3.new })
+          (64 + ho) (96 + ho) (record { old = known.index-3.result.old; new = known.borrow-3.new }) =
+        (known.index-3.ensures.value.0,
+          known.index-3.ensures.value.1
+          ∙ ap (λ p. (take (64 + ho) (take (96 + ho) known.borrow-index-2.new) ++ p)
+                      ++ drop (96 + ho) known.borrow-index-2.new) known.end-value-3) in
+    let l4 : LendsBetween (record { old = known.borrow-index-3.new; new = known.borrow-index-4.new })
+          (320 + ho) (352 + ho) (record { old = known.index-4.result.old; new = known.borrow-4.new }) =
+        (known.index-4.ensures.value.0,
+          known.index-4.ensures.value.1
+          ∙ ap (λ p. (take (320 + ho) (take (352 + ho) known.borrow-index-3.new) ++ p)
+                      ++ drop (352 + ho) known.borrow-index-3.new) known.end-value-4) in
+    let l5 : LendsBetween (record { old = known.borrow-index-4.new; new = known.borrow-index-5.new })
+          (128 + ho) (160 + ho) (record { old = known.index-5.result.old; new = known.borrow-5.new }) =
+        (known.index-5.ensures.value.0,
+          known.index-5.ensures.value.1
+          ∙ ap (λ p. (take (128 + ho) (take (160 + ho) known.borrow-index-4.new) ++ p)
+                      ++ drop (160 + ho) known.borrow-index-4.new) known.end-value-5) in
+    let l6 : LendsBetween (record { old = known.borrow-index-5.new; new = known.borrow-index-6.new })
+          (384 + ho) (416 + ho) (record { old = known.index-6.result.old; new = known.borrow-6.new }) =
+        (known.index-6.ensures.value.0,
+          known.index-6.ensures.value.1
+          ∙ ap (λ p. (take (384 + ho) (take (416 + ho) known.borrow-index-5.new) ++ p)
+                      ++ drop (416 + ho) known.borrow-index-5.new) known.end-value-6) in
+    let l7 : LendsBetween (record { old = known.borrow-index-6.new; new = known.borrow-index-7.new })
+          (192 + ho) (224 + ho) (record { old = known.index-7.result.old; new = known.borrow-7.new }) =
+        (known.index-7.ensures.value.0,
+          known.index-7.ensures.value.1
+          ∙ ap (λ p. (take (192 + ho) (take (224 + ho) known.borrow-index-6.new) ++ p)
+                      ++ drop (224 + ho) known.borrow-index-6.new) known.end-value-7) in
+    let l8 : LendsBetween (record { old = known.borrow-index-7.new; new = known.borrow-index-8.new })
+          (448 + ho) (480 + ho) (record { old = known.index-8.result.old; new = known.borrow-8.new }) =
+        (known.index-8.ensures.value.0,
+          known.index-8.ensures.value.1
+          ∙ ap (λ p. (take (448 + ho) (take (480 + ho) known.borrow-index-7.new) ++ p)
+                      ++ drop (480 + ho) known.borrow-index-7.new) known.end-value-8) in
+    ap (λ l. get_or l idx 0) known.end-dst
+    ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length
+        (disj 7 (448 + ho) (480 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length
+        (disj 3 (192 + ho) (224 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length
+        (disj 6 (384 + ho) (416 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length
+        (disj 2 (128 + ho) (160 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length
+        (disj 5 (320 + ho) (352 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length
+        (disj 1 (64 + ho) (96 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length
+        (disj 4 (256 + ho) (288 + ho) (omega only) (omega only))
+    ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length
+        (disj 0 ho (ho + 32) (omega only) (omega only))
+
+pub xor_half_8x-returns-clause-updated {𝓁} : xor_half_8x-returns-clause-updated-goal {𝓁}
+xor_half_8x-returns-clause-updated known k hk j hj =
+    let ho = known.args.half_off in
+    let idx = k * 64 + ho + j in
+    let len0 = known.requires.0 in
+    let len1 = known.borrow-index.length ∙ len0 in
+    let len2 = known.borrow-index-2.length ∙ len1 in
+    let len3 = known.borrow-index-3.length ∙ len2 in
+    let len4 = known.borrow-index-4.length ∙ len3 in
+    let len5 = known.borrow-index-5.length ∙ len4 in
+    let len6 = known.borrow-index-6.length ∙ len5 in
+    let len7 = known.borrow-index-7.length ∙ len6 in
+    let ho_bound : ho ≤ 32 =
+        elim known.requires.1 [ | inl e ↦ omega only e | inr e ↦ omega only e ] in
+    let p_ens = known.transpose_quarter-p04.ensures.value in
+    let q_ens = known.transpose_quarter-q04.ensures.value in
+    let l1 : LendsBetween (record { old = known.args.dst.old; new = known.borrow-index.new })
+          ho (ho + 32) (record { old = known.index.result.old; new = known.borrow.new }) =
+        (known.index.ensures.value.0,
+          known.index.ensures.value.1
+          ∙ ap (λ p. (take ho (take (ho + 32) known.args.dst.old) ++ p)
+                      ++ drop (ho + 32) known.args.dst.old) known.end-value) in
+    let l2 : LendsBetween (record { old = known.borrow-index.new; new = known.borrow-index-2.new })
+          (256 + ho) (288 + ho) (record { old = known.index-2.result.old; new = known.borrow-2.new }) =
+        (known.index-2.ensures.value.0,
+          known.index-2.ensures.value.1
+          ∙ ap (λ p. (take (256 + ho) (take (288 + ho) known.borrow-index.new) ++ p)
+                      ++ drop (288 + ho) known.borrow-index.new) known.end-value-2) in
+    let l3 : LendsBetween (record { old = known.borrow-index-2.new; new = known.borrow-index-3.new })
+          (64 + ho) (96 + ho) (record { old = known.index-3.result.old; new = known.borrow-3.new }) =
+        (known.index-3.ensures.value.0,
+          known.index-3.ensures.value.1
+          ∙ ap (λ p. (take (64 + ho) (take (96 + ho) known.borrow-index-2.new) ++ p)
+                      ++ drop (96 + ho) known.borrow-index-2.new) known.end-value-3) in
+    let l4 : LendsBetween (record { old = known.borrow-index-3.new; new = known.borrow-index-4.new })
+          (320 + ho) (352 + ho) (record { old = known.index-4.result.old; new = known.borrow-4.new }) =
+        (known.index-4.ensures.value.0,
+          known.index-4.ensures.value.1
+          ∙ ap (λ p. (take (320 + ho) (take (352 + ho) known.borrow-index-3.new) ++ p)
+                      ++ drop (352 + ho) known.borrow-index-3.new) known.end-value-4) in
+    let l5 : LendsBetween (record { old = known.borrow-index-4.new; new = known.borrow-index-5.new })
+          (128 + ho) (160 + ho) (record { old = known.index-5.result.old; new = known.borrow-5.new }) =
+        (known.index-5.ensures.value.0,
+          known.index-5.ensures.value.1
+          ∙ ap (λ p. (take (128 + ho) (take (160 + ho) known.borrow-index-4.new) ++ p)
+                      ++ drop (160 + ho) known.borrow-index-4.new) known.end-value-5) in
+    let l6 : LendsBetween (record { old = known.borrow-index-5.new; new = known.borrow-index-6.new })
+          (384 + ho) (416 + ho) (record { old = known.index-6.result.old; new = known.borrow-6.new }) =
+        (known.index-6.ensures.value.0,
+          known.index-6.ensures.value.1
+          ∙ ap (λ p. (take (384 + ho) (take (416 + ho) known.borrow-index-5.new) ++ p)
+                      ++ drop (416 + ho) known.borrow-index-5.new) known.end-value-6) in
+    let l7 : LendsBetween (record { old = known.borrow-index-6.new; new = known.borrow-index-7.new })
+          (192 + ho) (224 + ho) (record { old = known.index-7.result.old; new = known.borrow-7.new }) =
+        (known.index-7.ensures.value.0,
+          known.index-7.ensures.value.1
+          ∙ ap (λ p. (take (192 + ho) (take (224 + ho) known.borrow-index-6.new) ++ p)
+                      ++ drop (224 + ho) known.borrow-index-6.new) known.end-value-7) in
+    let l8 : LendsBetween (record { old = known.borrow-index-7.new; new = known.borrow-index-8.new })
+          (448 + ho) (480 + ho) (record { old = known.index-8.result.old; new = known.borrow-8.new }) =
+        (known.index-8.ensures.value.0,
+          known.index-8.ensures.value.1
+          ∙ ap (λ p. (take (448 + ho) (take (480 + ho) known.borrow-index-7.new) ++ p)
+                      ++ drop (480 + ho) known.borrow-index-7.new) known.end-value-8) in
+    let w = j / 4 in
+    let hw : w < 8 = omega only hj in
+    elim k as (λ k'. k' < 8 →
+        get_or known.args.dst.new (k' * 64 + ho + j) 0
+        ≡ bit_xor (get_or known.args.dst.old (k' * 64 + ho + j) 0)
+            (get_or (little_endian 4
+              (get_or (pick8 known.args.r0 known.args.r1 known.args.r2 known.args.r3
+                known.args.r4 known.args.r5 known.args.r6 known.args.r7 w) k' 0)) (j % 4) 0)) [
+      | zero ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l1 len0 (omega only) (omega only ho_bound) known.borrow.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b0.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 0 0 =
+              ap (λ l. get_or l w 0) known.b0.is
+              ∙ shuffle_lo_lane _ _ _ _ _ _ _ _ _ _ 0 w
+                  known.transpose_quarter-p04.range-field-0-length
+                  known.transpose_quarter-q04.range-field-0-length
+                  (λ m hm. let (e0, _, _, _, _, _, _, _) = p_ens m hm in e0)
+                  (λ m hm. let (e0, _, _, _, _, _, _, _) = q_ens m hm in e0) hw in
+          let j_eq : j ≡ (0 * 64 + ho + j) - ho = omega only in
+          ap (λ l. get_or l (0 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inl (omega only hj))
+          ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inl (omega only hj))
+          ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inl (omega only hj))
+          ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inl (omega only hj))
+          ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inl (omega only hj))
+          ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inl (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow.new m 0) (sym j_eq)
+          ∙ known.xor_block_half.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index.result.old m 0) j_eq ∙ old_eq) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc zero ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b1.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 1 0 =
+              ap (λ l. get_or l w 0) known.b1.is
+              ∙ shuffle_lo_lane _ _ _ _ _ _ _ _ _ _ 1 w
+                  known.transpose_quarter-p04.range-field-1-length
+                  known.transpose_quarter-q04.range-field-1-length
+                  (λ m hm. let (_, _, e1, _, _, _, _, _) = p_ens m hm in e1)
+                  (λ m hm. let (_, _, e1, _, _, _, _, _) = q_ens m hm in e1) hw in
+          let prev =
+              lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inl (omega only hj))
+              ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (1 * 64 + ho + j) - (64 + ho) = omega only in
+          ap (λ l. get_or l (1 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inl (omega only hj))
+          ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inl (omega only hj))
+          ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inl (omega only hj))
+          ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inl (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-3.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-3.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-3.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc zero) ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b2.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 2 0 =
+              ap (λ l. get_or l w 0) known.b2.is
+              ∙ shuffle_lo_lane _ _ _ _ _ _ _ _ _ _ 2 w
+                  known.transpose_quarter-p04.range-field-2-length
+                  known.transpose_quarter-q04.range-field-2-length
+                  (λ m hm. let (_, _, _, _, e2, _, _, _) = p_ens m hm in e2)
+                  (λ m hm. let (_, _, _, _, e2, _, _, _) = q_ens m hm in e2) hw in
+          let prev =
+              lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inl (omega only hj))
+              ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inr (omega only hj))
+              ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inl (omega only hj))
+              ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (2 * 64 + ho + j) - (128 + ho) = omega only in
+          ap (λ l. get_or l (2 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inl (omega only hj))
+          ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inl (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-5.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-5.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-5.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc (suc zero)) ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b3.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 3 0 =
+              ap (λ l. get_or l w 0) known.b3.is
+              ∙ shuffle_lo_lane _ _ _ _ _ _ _ _ _ _ 3 w
+                  known.transpose_quarter-p04.range-field-3-length
+                  known.transpose_quarter-q04.range-field-3-length
+                  (λ m hm. let (_, _, _, _, _, _, e3, _) = p_ens m hm in e3)
+                  (λ m hm. let (_, _, _, _, _, _, e3, _) = q_ens m hm in e3) hw in
+          let prev =
+              lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inl (omega only hj))
+              ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inr (omega only hj))
+              ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inl (omega only hj))
+              ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inr (omega only hj))
+              ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inl (omega only hj))
+              ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (3 * 64 + ho + j) - (192 + ho) = omega only in
+          ap (λ l. get_or l (3 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-7.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-7.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-7.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc (suc (suc zero))) ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b4.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 4 0 =
+              ap (λ l. get_or l w 0) known.b4.is
+              ∙ shuffle_hi_lane _ _ _ _ _ _ _ _ _ _ 4 w
+                  known.transpose_quarter-p04.range-field-0-length
+                  known.transpose_quarter-q04.range-field-0-length
+                  (λ m hm. let (_, e4, _, _, _, _, _, _) = p_ens m hm in e4)
+                  (λ m hm. let (_, e4, _, _, _, _, _, _) = q_ens m hm in e4) hw in
+          let prev =
+              lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (4 * 64 + ho + j) - (256 + ho) = omega only in
+          ap (λ l. get_or l (4 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inr (omega only hj))
+          ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inl (omega only hj))
+          ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inr (omega only hj))
+          ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inl (omega only hj))
+          ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inr (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-2.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-2.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-2.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc (suc (suc (suc zero)))) ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b5.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 5 0 =
+              ap (λ l. get_or l w 0) known.b5.is
+              ∙ shuffle_hi_lane _ _ _ _ _ _ _ _ _ _ 5 w
+                  known.transpose_quarter-p04.range-field-1-length
+                  known.transpose_quarter-q04.range-field-1-length
+                  (λ m hm. let (_, _, _, e5, _, _, _, _) = p_ens m hm in e5)
+                  (λ m hm. let (_, _, _, e5, _, _, _, _) = q_ens m hm in e5) hw in
+          let prev =
+              lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inr (omega only hj))
+              ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inr (omega only hj))
+              ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (5 * 64 + ho + j) - (320 + ho) = omega only in
+          ap (λ l. get_or l (5 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inr (omega only hj))
+          ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inl (omega only hj))
+          ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inr (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-4.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-4.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-4.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc (suc (suc (suc (suc zero))))) ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b6.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 6 0 =
+              ap (λ l. get_or l w 0) known.b6.is
+              ∙ shuffle_hi_lane _ _ _ _ _ _ _ _ _ _ 6 w
+                  known.transpose_quarter-p04.range-field-2-length
+                  known.transpose_quarter-q04.range-field-2-length
+                  (λ m hm. let (_, _, _, _, _, e6, _, _) = p_ens m hm in e6)
+                  (λ m hm. let (_, _, _, _, _, e6, _, _) = q_ens m hm in e6) hw in
+          let prev =
+              lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inr (omega only hj))
+              ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inr (omega only hj))
+              ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inr (omega only hj))
+              ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inr (omega only hj))
+              ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (6 * 64 + ho + j) - (384 + ho) = omega only in
+          ap (λ l. get_or l (6 * 64 + ho + j) 0) known.end-dst
+          ∙ lends_get_outside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length (inl (omega only hj))
+          ∙ lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inr (omega only hj))
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-6.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-6.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-6.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc (suc (suc (suc (suc (suc zero)))))) ↦ λ _.
+          let (ins, old_eq) =
+              lends_get_inside l8 len7 (omega only) (omega only ho_bound) known.borrow-8.length
+                (omega only) (omega only hj) in
+          let bw : get_or known.b7.result w 0 ≡ get_or (pick8 _ _ _ _ _ _ _ _ w) 7 0 =
+              ap (λ l. get_or l w 0) known.b7.is
+              ∙ shuffle_hi_lane _ _ _ _ _ _ _ _ _ _ 7 w
+                  known.transpose_quarter-p04.range-field-3-length
+                  known.transpose_quarter-q04.range-field-3-length
+                  (λ m hm. let (_, _, _, _, _, _, _, e7) = p_ens m hm in e7)
+                  (λ m hm. let (_, _, _, _, _, _, _, e7) = q_ens m hm in e7) hw in
+          let prev =
+              lends_get_outside l7 len6 (omega only) (omega only ho_bound) known.borrow-7.length (inr (omega only hj))
+              ∙ lends_get_outside l6 len5 (omega only) (omega only ho_bound) known.borrow-6.length (inr (omega only hj))
+              ∙ lends_get_outside l5 len4 (omega only) (omega only ho_bound) known.borrow-5.length (inr (omega only hj))
+              ∙ lends_get_outside l4 len3 (omega only) (omega only ho_bound) known.borrow-4.length (inr (omega only hj))
+              ∙ lends_get_outside l3 len2 (omega only) (omega only ho_bound) known.borrow-3.length (inr (omega only hj))
+              ∙ lends_get_outside l2 len1 (omega only) (omega only ho_bound) known.borrow-2.length (inr (omega only hj))
+              ∙ lends_get_outside l1 len0 (omega only) (omega only ho_bound) known.borrow.length (inr (omega only hj)) in
+          let j_eq : j ≡ (7 * 64 + ho + j) - (448 + ho) = omega only in
+          ap (λ l. get_or l (7 * 64 + ho + j) 0) known.end-dst
+          ∙ ins
+          ∙ ap (λ m. get_or known.borrow-8.new m 0) (sym j_eq)
+          ∙ known.xor_block_half-8.ensures.value j hj
+          ∙ (λ t. bit_xor
+              ((ap (λ m. get_or known.index-8.result.old m 0) j_eq ∙ old_eq ∙ prev) t)
+              (get_or (little_endian 4 (bw t)) (j % 4) 0))
+      | suc (suc (suc (suc (suc (suc (suc (suc _))))))) ↦ λ h. absurd (omega only h)
+    ] hk
+
+-- ## Full 512-byte State8 XOR and 8-block keystream
 
 abbrev word_of : Words → ℕ → ℕ
 word_of w zero = w.w0
@@ -387,323 +811,227 @@ get_or_words_to_bytes w (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (
 get_or_words_to_bytes _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))))))) _ hm _ =
     absurd (omega only hm)
 
+pick8_lo_eq : (v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 : List ℕ) (k m : ℕ)
+    → m < 8
+    → get_or (pick8 v0 v1 v2 v3 v4 v5 v6 v7 m) k 0
+      ≡ word_of (lane_words (record {
+          v0 = v0; v1 = v1; v2 = v2; v3 = v3; v4 = v4; v5 = v5; v6 = v6; v7 = v7;
+          v8 = v8; v9 = v9; v10 = v10; v11 = v11; v12 = v12; v13 = v13; v14 = v14; v15 = v15;
+        }) k) m
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ zero _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc zero)) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc zero))) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc zero)))) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hm =
+    absurd (omega only hm)
+
+pick8_hi_eq : (v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 : List ℕ) (k m : ℕ)
+    → m < 8
+    → get_or (pick8 v8 v9 v10 v11 v12 v13 v14 v15 m) k 0
+      ≡ word_of (lane_words (record {
+          v0 = v0; v1 = v1; v2 = v2; v3 = v3; v4 = v4; v5 = v5; v6 = v6; v7 = v7;
+          v8 = v8; v9 = v9; v10 = v10; v11 = v11; v12 = v12; v13 = v13; v14 = v14; v15 = v15;
+        }) k) (m + 8)
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ zero _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc zero)) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc zero))) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc zero)))) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hm =
+    absurd (omega only hm)
+
+pub xor_state8-returns {𝓁} : xor_state8-returns-goal {𝓁}
+xor_state8-returns known i hi =
+    let k = i / 64 in
+    let r = i % 64 in
+    let hk : k < 8 = omega only hi in
+    let fs : Words8 = record {
+      v0 = known.fields_of-s.v0; v1 = known.fields_of-s.v1;
+      v2 = known.fields_of-s.v2; v3 = known.fields_of-s.v3;
+      v4 = known.fields_of-s.v4; v5 = known.fields_of-s.v5;
+      v6 = known.fields_of-s.v6; v7 = known.fields_of-s.v7;
+      v8 = known.fields_of-s.v8; v9 = known.fields_of-s.v9;
+      v10 = known.fields_of-s.v10; v11 = known.fields_of-s.v11;
+      v12 = known.fields_of-s.v12; v13 = known.fields_of-s.v13;
+      v14 = known.fields_of-s.v14; v15 = known.fields_of-s.v15;
+    } in
+    let lw_eq : lane_words fs k ≡ lane_words known.args.s k =
+        ap (λ st. lane_words st k) (sym known.fields_of-s.is) in
+    elim (dec_lt r 32) [
+      | yes lo ↦
+          let m = r / 4 in
+          let b = r % 4 in
+          let w_eq : get_or (pick8 known.fields_of-s.v0 known.fields_of-s.v1 known.fields_of-s.v2
+                known.fields_of-s.v3 known.fields_of-s.v4 known.fields_of-s.v5 known.fields_of-s.v6
+                known.fields_of-s.v7 m) k 0
+              ≡ word_of (lane_words known.args.s k) m =
+              pick8_lo_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ k m (omega only lo)
+              ∙ ap (λ w. word_of w m) lw_eq in
+          let rb_eq : m * 4 + b ≡ r = omega only lo in
+          let byte_eq : get_or (little_endian 4
+                (get_or (pick8 known.fields_of-s.v0 known.fields_of-s.v1 known.fields_of-s.v2
+                  known.fields_of-s.v3 known.fields_of-s.v4 known.fields_of-s.v5 known.fields_of-s.v6
+                  known.fields_of-s.v7 m) k 0)) b 0
+              ≡ get_or (words_to_bytes (lane_words known.args.s k)) r 0 =
+              ap (λ v. get_or (little_endian 4 v) b 0) w_eq
+              ∙ sym (get_or_words_to_bytes (lane_words known.args.s k) m b (omega only lo) (omega only lo))
+              ∙ ap (λ idx. get_or (words_to_bytes (lane_words known.args.s k)) idx 0) rb_eq in
+          let idx_eq : i ≡ k * 64 + 0 + r = omega only hi in
+          ap (λ l. get_or l i 0) known.end-dst
+          ∙ ap (λ idx. get_or known.borrow-xor_half_8x-2.new idx 0) idx_eq
+          ∙ known.xor_half_8x-2.ensures.untouched k hk r lo
+          ∙ known.xor_half_8x.ensures.updated k hk r lo
+          ∙ (λ t. bit_xor (get_or known.args.dst.old (sym idx_eq t) 0) (byte_eq t))
+      | no hi_half ↦
+          let j = r - 32 in
+          let hj : j < 32 = omega only (hi, hi_half) in
+          let m = j / 4 in
+          let b = j % 4 in
+          let w_eq : get_or (pick8 known.fields_of-s.v8 known.fields_of-s.v9 known.fields_of-s.v10
+                known.fields_of-s.v11 known.fields_of-s.v12 known.fields_of-s.v13 known.fields_of-s.v14
+                known.fields_of-s.v15 m) k 0
+              ≡ word_of (lane_words known.args.s k) (m + 8) =
+              pick8_hi_eq _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ k m (omega only hj)
+              ∙ ap (λ w. word_of w (m + 8)) lw_eq in
+          let rb_eq : (m + 8) * 4 + b ≡ r = omega only (hi, hi_half) in
+          let byte_eq : get_or (little_endian 4
+                (get_or (pick8 known.fields_of-s.v8 known.fields_of-s.v9 known.fields_of-s.v10
+                  known.fields_of-s.v11 known.fields_of-s.v12 known.fields_of-s.v13 known.fields_of-s.v14
+                  known.fields_of-s.v15 m) k 0)) b 0
+              ≡ get_or (words_to_bytes (lane_words known.args.s k)) r 0 =
+              ap (λ v. get_or (little_endian 4 v) b 0) w_eq
+              ∙ sym (get_or_words_to_bytes (lane_words known.args.s k) (m + 8) b (omega only hj) (omega only hj))
+              ∙ ap (λ idx. get_or (words_to_bytes (lane_words known.args.s k)) idx 0) rb_eq in
+          let idx_eq : i ≡ k * 64 + 32 + j = omega only (hi, hi_half) in
+          let old_eq : get_or known.borrow-xor_half_8x.new (k * 64 + 32 + j) 0
+              ≡ get_or known.args.dst.old i 0 =
+              known.xor_half_8x.ensures.untouched k hk j hj
+              ∙ ap (λ idx. get_or known.args.dst.old idx 0) (sym idx_eq) in
+          ap (λ l. get_or l i 0) known.end-dst
+          ∙ ap (λ idx. get_or known.borrow-xor_half_8x-2.new idx 0) idx_eq
+          ∙ known.xor_half_8x-2.ensures.updated k hk j hj
+          ∙ (λ t. bit_xor (old_eq t) (byte_eq t))
+    ]
+
 pub chacha20_8blocks-returns {𝓁} : chacha20_8blocks-returns-goal {𝓁}
 chacha20_8blocks-returns known i hi =
-    let key = known.args.key.now in
-    let ctr = known.args.counter in
-    let nonce = known.args.nonce.now in
-    let k = i / 64 in
-    let m = i % 64 / 4 in
-    let b = i % 4 in
-    let hk : k < 8 = omega only hi in
-    let hm : m < 16 = omega only hi in
-    let hb : b < 4 = omega only hi in
-    let target_w = chacha20_block_words key ((ctr + k) % 2 ^ 32) nonce in
-    let lane_eq : lane_words (record {
-          v0 = known.fields_of-s.v0; v1 = known.fields_of-s.v1;
-          v2 = known.fields_of-s.v2; v3 = known.fields_of-s.v3;
-          v4 = known.fields_of-s.v4; v5 = known.fields_of-s.v5;
-          v6 = known.fields_of-s.v6; v7 = known.fields_of-s.v7;
-          v8 = known.fields_of-s.v8; v9 = known.fields_of-s.v9;
-          v10 = known.fields_of-s.v10; v11 = known.fields_of-s.v11;
-          v12 = known.fields_of-s.v12; v13 = known.fields_of-s.v13;
-          v14 = known.fields_of-s.v14; v15 = known.fields_of-s.v15;
-        }) k ≡ target_w =
-        ap (λ st. lane_words st k) (sym known.fields_of-s.is)
-        ∙ known.chacha20_8blocks_words-s.ensures.value k hk in
-    let mod_eq : (w : ℕ) → w ≡ m → w * 4 + b ≡ i % 64 = λ _ e. omega only (hi, e) in
-    let go : (w : ℕ) → w ≡ m
-        → get_or known.borrow-write_word_lanes-16.new i 0 ≡ keystream_byte key ctr nonce i =
-        λ w hw. elim w as (λ w'. w' ≡ m →
-            get_or known.borrow-write_word_lanes-16.new i 0 ≡ keystream_byte key ctr nonce i) [
-          | zero ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-7.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-6.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-5.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-4.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-3.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-2.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w0) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 0 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 0 e)
-          | suc zero ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-7.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-6.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-5.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-4.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-3.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-2.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-2.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w1) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 1 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 1 e)
-          | suc (suc zero) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-7.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-6.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-5.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-4.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-3.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-3.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w2) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 2 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 2 e)
-          | suc (suc (suc zero)) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-7.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-6.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-5.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-4.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-4.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w3) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 3 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 3 e)
-          | suc (suc (suc (suc zero))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-7.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-6.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-5.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-5.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w4) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 4 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 4 e)
-          | suc (suc (suc (suc (suc zero)))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-7.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-6.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-6.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w5) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 5 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 5 e)
-          | suc (suc (suc (suc (suc (suc zero))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-8.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-7.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-7.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w6) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 6 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 6 e)
-          | suc (suc (suc (suc (suc (suc (suc zero)))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-9.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-8.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-8.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w7) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 7 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 7 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc zero))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-10.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-9.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-9.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w8) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 8 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 8 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-11.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-10.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-10.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w9) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 9 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 9 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-12.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-11.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-11.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w10) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 10 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 10 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-13.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-12.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-12.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w11) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 11 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 11 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-14.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-13.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-13.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w12) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 12 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 12 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ known.write_word_lanes-15.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-14.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-14.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w13) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 13 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 13 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) ↦ λ e.
-              known.write_word_lanes-16.ensures.untouched i hi (λ c. omega only (c, e))
-              ∙ ap (λ idx. get_or known.borrow-write_word_lanes-15.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-15.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w14) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 14 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 14 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) ↦ λ e.
-              ap (λ idx. get_or known.borrow-write_word_lanes-16.new idx 0) (omega only (hi, e))
-              ∙ known.write_word_lanes-16.ensures.value k hk b hb
-              ∙ ap (λ v. get_or (little_endian 4 v) b 0) (ap (λ x. x.w15) lane_eq)
-              ∙ sym (get_or_words_to_bytes target_w 15 b (omega only) hb)
-              ∙ ap (λ idx. get_or (words_to_bytes target_w) idx 0) (mod_eq 15 e)
-          | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))))))) ↦ λ e.
-              absurd (omega only (hm, e))
-        ] hw in
-    go m refl
+    let z : get_or (replicate 512 0) i 0 ≡ 0 = get_or-replicate 0 0 512 hi in
+    let w_eq : lane_words known.chacha20_8blocks_words-s.result (i / 64)
+        ≡ chacha20_block_words known.args.key.now ((known.args.counter + i / 64) % 2 ^ 32) known.args.nonce.now =
+        known.chacha20_8blocks_words-s.ensures.value (i / 64) (omega only hi) in
+    let rhs = get_or (words_to_bytes (lane_words known.chacha20_8blocks_words-s.result (i / 64))) (i % 64) 0 in
+    known.xor_state8.ensures.value i hi
+    ∙ ap (λ x. bit_xor x rhs) z
+    ∙ bit_xor_comm 0 rhs
+    ∙ bit_xor-zero rhs
+    ∙ ap (λ w. get_or (words_to_bytes w) (i % 64) 0) w_eq
 
--- ## SIMD8 chacha20_xor loop and tail stitch
-
-pub chacha20_xor-xor512-preserved {𝓁} : chacha20_xor-xor512-preserved-goal {𝓁}
-chacha20_xor-xor512-preserved known =
-    let off = known.chunks.offset in
-    let j = known.xor512.j in
-    let len = known.len-len.result in
-    let key = known.args.key.now in
-    let ctr = known.args.counter in
-    let nonce = known.args.nonce.now in
-    let old0 = known.args.data.old in
-    let cur = known.xor512.data in
-    let ks_v = known.element-ks.value in
-    let data_v = known.element-data.value in
-    let next_val = bit_xor data_v ks_v in
-    let (_, _, off_mod, bc_eq, _, _) = known.chunks.invariant in
-    let (clen, _, bdone, btodo) = known.xor512.invariant in
-    let pos_lt : off + j < length cur =
-        omega only (clen, known.len-len.ensures.value, known.chunks-test.is, known.xor512-test.is) in
-    let data_v_eq : data_v ≡ get_or old0 (off + j) 0 =
-        elem_eq_get_or cur (off + j) data_v known.element-data.is
-        ∙ btodo (off + j) (omega only) (omega only (known.chunks-test.is, known.xor512-test.is)) in
-    let ctr_eq : (known.chunks.block_counter + j / 64) % 2 ^ 32 ≡ (ctr + (off + j) / 64) % 2 ^ 32 =
-        omega only (bc_eq, off_mod) in
-    let mod_eq : j % 64 ≡ (off + j) % 64 = omega only off_mod in
-    let ks_v_eq : ks_v ≡ keystream_byte key ctr nonce (off + j) =
-        elem_eq_get_or known.chacha20_8blocks-ks.result j ks_v known.element-ks.is
-        ∙ known.chacha20_8blocks-ks.ensures.value j known.xor512-test.is
-        ∙ (λ t. get_or (chacha20_block key (ctr_eq t) nonce) (mod_eq t) 0) in
-    let at_pos : get_or (set cur (off + j) next_val) (off + j) 0
-        ≡ bit_xor (get_or old0 (off + j) 0) (keystream_byte key ctr nonce (off + j)) =
-        get_or-set_same cur (off + j) next_val 0 pos_lt
-        ∙ (λ t. bit_xor (data_v_eq t) (ks_v_eq t)) in
-    ( length-set cur (off + j) next_val ∙ clen
-    , omega only (known.xor512-test.is, known.j.is)
-    , λ i hi. elim (dec_lt i (off + j)) [
-        | yes earlier ↦
-            get_or-set-ne cur (off + j) i next_val 0 (λ e. omega only (e, earlier))
-            ∙ bdone i earlier
-        | no not_earlier ↦
-            let same : off + j ≡ i = omega only (hi, known.j.is, not_earlier) in
-            subst (λ idx. get_or (set cur (off + j) next_val) idx 0
-                ≡ bit_xor (get_or old0 idx 0) (keystream_byte key ctr nonce idx)) same at_pos
-      ]
-    , λ i lo hi.
-        get_or-set-ne cur (off + j) i next_val 0 (λ e. omega only (e, lo, known.j.is))
-        ∙ btodo i (omega only (lo, known.j.is)) hi
-    )
+-- ## Hoisted SIMD8 chacha20_xor loop and tail stitch
 
 pub chacha20_xor-chunks-preserved {𝓁} : chacha20_xor-chunks-preserved-goal {𝓁}
 chacha20_xor-chunks-preserved known =
+    let key = known.args.key.now in
+    let ctr = known.args.counter in
+    let nonce = known.args.nonce.now in
+    let orig = known.args.data.old in
+    let len = known.len-len.result in
+    let len_eq : len ≡ length orig = known.len-len.ensures.value in
     let off = known.chunks.offset in
-    let (_, _, off_mod, bc_eq, _, _) = known.chunks.invariant in
-    let (clen, j_le, bdone, btodo) = known.xor512.invariant in
-    let j_eq : known.xor512.j ≡ 512 = omega only (j_le, known.xor512-test.is) in
-    let off_next_eq : known.offset.result ≡ off + known.xor512.j =
-        omega only (known.offset.is, j_eq) in
-    let bc_next : known.wrapping_add-block_counter.result ≡ (known.chunks.block_counter + 8) % 2 ^ 32 =
+    let bc = known.chunks.block_counter in
+    let cur = known.chunks.data in
+    let next = known.borrow-index.new in
+    let (clen, off_le, off_mod, bc_eq, init_ok, cdone, ctodo) = known.chunks.invariant in
+    let bc_next : known.wrapping_add-block_counter.result ≡ (bc + 8) % 2 ^ 32 =
         omega only
           (known.wrapping_add-block_counter.ensures.low_bits,
             known.wrapping_add-block_counter.range) in
-    ( clen
+    let h_lends : LendsBetween (record { old = cur; new = next }) off (off + 512)
+          (record { old = known.index.result.old; new = known.borrow.new }) =
+        (known.index.ensures.value.0,
+          known.index.ensures.value.1
+          ∙ ap (λ p. (take off (take (off + 512) cur) ++ p) ++ drop (off + 512) cur) known.end-value) in
+    let next_len : length next ≡ length orig = known.borrow-index.length ∙ clen in
+    let init_next : (k : ℕ) → k < 8 →
+        lane_words (record {
+          v0 = known.fields_of-init.v0; v1 = known.fields_of-init.v1;
+          v2 = known.fields_of-init.v2; v3 = known.fields_of-init.v3;
+          v4 = known.fields_of-init.v4; v5 = known.fields_of-init.v5;
+          v6 = known.fields_of-init.v6; v7 = known.fields_of-init.v7;
+          v8 = known.fields_of-init.v8; v9 = known.fields_of-init.v9;
+          v10 = known.fields_of-init.v10; v11 = known.fields_of-init.v11;
+          v12 = known.add-v12.result; v13 = known.fields_of-init.v13;
+          v14 = known.fields_of-init.v14; v15 = known.fields_of-init.v15;
+        }) k
+        ≡ init_state key ((known.wrapping_add-block_counter.result + k) % 2 ^ 32) nonce =
+        λ k hk.
+          let prev_k = init_ok k hk in
+          let v12_k : get_or known.add-v12.result k 0
+              ≡ ((known.wrapping_add-block_counter.result + k) % 2 ^ 32) % 2 ^ 32 =
+              lane_zip u32_add known.chunks.init-v12 known.splat-inc8.result known.add-v12.result k
+                known.add-v12.ensures.value known.ranges-chunks.init-v12-length
+                known.splat-inc8.range-length hk
+              ∙ (λ t. u32_add (ap (λ w. w.w12) prev_k t)
+                  (lane_splat 8 known.splat-inc8.result k known.splat-inc8.ensures.value hk t))
+              ∙ omega only bc_next in
+          λ t. record {
+            w0 = ap (λ w. w.w0) prev_k t; w1 = ap (λ w. w.w1) prev_k t;
+            w2 = ap (λ w. w.w2) prev_k t; w3 = ap (λ w. w.w3) prev_k t;
+            w4 = ap (λ w. w.w4) prev_k t; w5 = ap (λ w. w.w5) prev_k t;
+            w6 = ap (λ w. w.w6) prev_k t; w7 = ap (λ w. w.w7) prev_k t;
+            w8 = ap (λ w. w.w8) prev_k t; w9 = ap (λ w. w.w9) prev_k t;
+            w10 = ap (λ w. w.w10) prev_k t; w11 = ap (λ w. w.w11) prev_k t;
+            w12 = v12_k t;
+            w13 = ap (λ w. w.w13) prev_k t; w14 = ap (λ w. w.w14) prev_k t;
+            w15 = ap (λ w. w.w15) prev_k t;
+          } in
+    ( next_len
     , omega only (known.offset.is, known.chunks-test.is)
     , omega only (off_mod, known.offset.is)
     , omega only (bc_next, bc_eq, off_mod, known.offset.is)
-    , λ i hi. bdone i (omega only (hi, off_next_eq))
-    , λ i lo hi. btodo i (omega only (lo, off_next_eq)) hi
+    , init_next
+    , λ i hi. elim (dec_lt i off) [
+        | yes before ↦
+            lends_get_outside h_lends clen (omega only)
+              (omega only (known.chunks-test.is, len_eq)) known.borrow.length (inl before)
+            ∙ cdone i before
+        | no from_off ↦
+            let j = i - off in
+            let hj : j < 512 = omega only (hi, known.offset.is, from_off) in
+            let (ins, old_eq) =
+                lends_get_inside h_lends clen (omega only)
+                  (omega only (known.chunks-test.is, len_eq)) known.borrow.length
+                  (omega only from_off) (omega only (hi, known.offset.is)) in
+            let blk = j / 64 in
+            let hblk : blk < 8 = omega only hj in
+            let s_blk : lane_words known.run_rounds8-s.result blk
+                ≡ chacha20_block_words key ((ctr + i / 64) % 2 ^ 32) nonce =
+                known.run_rounds8-s.ensures.value blk hblk
+                ∙ ap (λ w. add_words (rounds 10 w) w) (init_ok blk hblk)
+                ∙ ap (λ c. chacha20_block_words key c nonce) (omega only (bc_eq, off_mod, from_off)) in
+            let jmod : j % 64 ≡ i % 64 = omega only (off_mod, from_off) in
+            let ks_eq : get_or (words_to_bytes (lane_words known.run_rounds8-s.result blk)) (j % 64) 0
+                ≡ keystream_byte key ctr nonce i =
+                ap (λ w. get_or (words_to_bytes w) (j % 64) 0) s_blk
+                ∙ ap (λ m. get_or (chacha20_block key ((ctr + i / 64) % 2 ^ 32) nonce) m 0) jmod in
+            ins
+            ∙ known.xor_state8.ensures.value j hj
+            ∙ (λ t. bit_xor
+                ((old_eq ∙ ctodo i (omega only from_off)
+                    (omega only (hi, known.offset.is, known.chunks-test.is))) t)
+                (ks_eq t))
+      ]
+    , λ i lo hi.
+        lends_get_outside h_lends clen (omega only)
+          (omega only (known.chunks-test.is, len_eq)) known.borrow.length
+          (inr (omega only (lo, known.offset.is)))
+        ∙ ctodo i (omega only (lo, known.offset.is)) hi
     )
 
 pub chacha20_xor-returns {𝓁} : chacha20_xor-returns-goal {𝓁}
@@ -714,67 +1042,72 @@ chacha20_xor-returns known =
     let orig = known.args.data.old in
     let len = known.len-len.result in
     let len_eq : len ≡ length orig = known.len-len.ensures.value in
-    let off = known.chunks.offset in
-    let cur = known.chunks.data in
-    let (clen, off_le, off_mod, bc_eq, cdone, ctodo) = known.chunks.invariant in
+    let mid = known.if-len-ge512.data in
+    let off = known.if-len-ge512.offset in
+    let bc = known.if-len-ge512.block_counter in
+    let mid_inv :
+          (length mid ≡ length orig)
+          × (off ≤ len)
+          × (off % 64 ≡ 0)
+          × (bc ≡ (ctr + off / 64) % 2 ^ 32)
+          × ((i : ℕ) → i < off
+              → get_or mid i 0 ≡ bit_xor (get_or orig i 0) (keystream_byte key ctr nonce i))
+          × ((i : ℕ) → off ≤ i → i < len → get_or mid i 0 ≡ get_or orig i 0) =
+        elim known.if-len-ge512.branch [
+          | inl w ↦
+              let (clen, off_le, off_mod, bc_eq, _, cdone, ctodo) = w.chunks.invariant in
+              ( ap length w.data-is ∙ clen
+              , omega only (w.offset-is, off_le)
+              , omega only (w.offset-is, off_mod)
+              , omega only (w.block_counter-is, w.offset-is, bc_eq)
+              , λ i hi. ap (λ l. get_or l i 0) w.data-is ∙ cdone i (omega only (hi, w.offset-is))
+              , λ i lo hi. ap (λ l. get_or l i 0) w.data-is ∙ ctodo i (omega only (lo, w.offset-is)) hi
+              )
+          | inr w ↦
+              ( ap length w.data-is
+              , omega only w.offset-is
+              , omega only w.offset-is
+              , omega only (w.block_counter-is, w.offset-is, known.ranges.counter)
+              , λ i hi. absurd (omega only (hi, w.offset-is))
+              , λ i _ _. ap (λ l. get_or l i 0) w.data-is
+              )
+        ] in
+    let (clen, off_le, off_mod, bc_eq, cdone, ctodo) = mid_inv in
     let final_ok : IsChaCha20Xor key ctr nonce orig known.if-offset-len.data =
         elim known.if-offset-len.branch [
           | inl w ↦
-              let part_old = w.index.result.old in
-              let part_new = w.borrow.new in
               let next = known.if-offset-len.data in
-              let h_lends : LendsBetween (record { old = cur; new = next }) off len
-                  (record { old = part_old; new = part_new }) =
-                  (w.index.ensures.value.0,
-                    w.data-is ∙ w.index.ensures.value.1
-                    ∙ ap (λ p. (take off (take len cur) ++ p) ++ drop len cur) w.end-value) in
-              let prefix_part = take off (take len cur) in
-              let len_te : length (take len cur) ≡ len =
-                  length-take_of_le len cur (omega only (clen, len_eq)) in
-              let len_ts : length prefix_part ≡ off =
-                  length-take_of_le off (take len cur) (omega only (len_te, off_le)) in
-              let len_po : length part_old ≡ len - off =
-                  ap length h_lends.0 ∙ length-drop off (take len cur) ∙ ap (λ n. n - off) len_te in
-              let len_pn : length part_new ≡ len - off = w.chacha20_xor.ensures.value.0 ∙ len_po in
-              let len_left : length (prefix_part ++ part_new) ≡ len =
-                  length-append prefix_part part_new ∙ omega only (len_ts, len_pn, off_le) in
+              let h_lends : LendsBetween (record { old = mid; new = next }) off len
+                  (record { old = w.index-then-offset-len.result.old; new = w.borrow.new }) =
+                  (w.index-then-offset-len.ensures.value.0,
+                    w.data-is ∙ w.index-then-offset-len.ensures.value.1
+                    ∙ ap (λ p. (take off (take len mid) ++ p) ++ drop len mid) w.end-value) in
               let len_next : length next ≡ length orig =
-                  ap length h_lends.1
-                  ∙ length-append (prefix_part ++ part_new) (drop len cur)
-                  ∙ ap (λ n. n + length (drop len cur)) len_left
-                  ∙ ap (λ m. len + m) (length-drop len cur)
-                  ∙ omega only (clen, len_eq) in
+                  ap length w.data-is ∙ w.borrow-index-then-offset-len.length ∙ clen in
+              let len_po : length w.index-then-offset-len.result.old ≡ len - off =
+                  ap length w.index-then-offset-len.ensures.value.0
+                  ∙ length-drop off (take len mid)
+                  ∙ ap (λ n. n - off) (length-take_of_le len mid (omega only (clen, len_eq))) in
               ( len_next
               , λ i hi. elim (dec_lt i off) [
                   | yes before ↦
-                      ap (λ l. get_or l i 0) h_lends.1
-                      ∙ get_or-append (prefix_part ++ part_new) (drop len cur) 0 i
-                          (omega only (hi, len_eq, len_left))
-                      ∙ get_or-append prefix_part part_new 0 i (omega only (before, len_ts))
-                      ∙ get_or-take off (take len cur) i 0 before
-                      ∙ get_or-take len cur i 0 (omega only (hi, len_eq))
+                      lends_get_outside h_lends clen off_le (omega only len_eq) w.borrow.length (inl before)
                       ∙ cdone i before
                   | no from_off ↦
-                      let old_eq : get_or part_old (i - off) 0 ≡ get_or orig i 0 =
-                          ap (λ l. get_or l (i - off) 0) h_lends.0
-                          ∙ get_or-drop off (take len cur) (i - off) 0
-                          ∙ ap (λ k. get_or (take len cur) k 0) (omega only from_off)
-                          ∙ get_or-take len cur i 0 (omega only (hi, len_eq))
-                          ∙ ctodo i (omega only from_off) (omega only (hi, len_eq)) in
-                      let ctr_eq : (known.chunks.block_counter + (i - off) / 64) % 2 ^ 32
-                          ≡ (ctr + i / 64) % 2 ^ 32 =
+                      let (ins, old_eq) =
+                          lends_get_inside h_lends clen off_le (omega only len_eq) w.borrow.length
+                            (omega only from_off) (omega only (hi, len_eq)) in
+                      let ctr_eq : (bc + (i - off) / 64) % 2 ^ 32 ≡ (ctr + i / 64) % 2 ^ 32 =
                           omega only (bc_eq, off_mod, from_off) in
                       let mod_eq : (i - off) % 64 ≡ i % 64 = omega only (off_mod, from_off) in
-                      let ks_eq : keystream_byte key known.chunks.block_counter nonce (i - off)
+                      let ks_eq : keystream_byte key bc nonce (i - off)
                           ≡ keystream_byte key ctr nonce i =
                           λ t. get_or (chacha20_block key (ctr_eq t) nonce) (mod_eq t) 0 in
-                      ap (λ l. get_or l i 0) h_lends.1
-                      ∙ get_or-append (prefix_part ++ part_new) (drop len cur) 0 i
-                          (omega only (hi, len_eq, len_left))
-                      ∙ get_or-append_right prefix_part part_new 0 i (omega only (from_off, len_ts))
-                      ∙ ap (λ k. get_or part_new k 0) (omega only len_ts)
+                      ins
                       ∙ w.chacha20_xor.ensures.value.1 (i - off) (omega only (hi, len_eq, from_off, len_po))
-                      ∙ (λ t. bit_xor (old_eq t) (ks_eq t))
+                      ∙ (λ t. bit_xor
+                          ((old_eq ∙ ctodo i (omega only from_off) (omega only (hi, len_eq))) t)
+                          (ks_eq t))
                 ]
               )
           | inr w ↦

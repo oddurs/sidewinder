@@ -1,7 +1,7 @@
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use suc, zero, ℕ
 pub from Rattle.chacha20_spec.specs.ChaCha20 use
-    IsChaCha20Xor, Words, chacha20_block_words, double_round, keystream_byte, little_endian,
-    quarter_round, rotl32, rounds
+    IsChaCha20Xor, Words, add_words, chacha20_block, chacha20_block_words, double_round, init_state,
+    keystream_byte, little_endian, quarter_round, rotl32, rounds, words_to_bytes
 from native.List use get_or
 from std.List use List
 
@@ -42,3 +42,20 @@ lane_words s k = record {
   w14 = get_or s.v14 k 0;
   w15 = get_or s.v15 k 0;
 }
+
+abbrev pub pick4 : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → List ℕ
+pick4 r0 _ _ _ zero = r0
+pick4 _ r1 _ _ (suc zero) = r1
+pick4 _ _ r2 _ (suc (suc zero)) = r2
+pick4 _ _ _ r3 _ = r3
+
+abbrev pub pick8 :
+    List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → List ℕ
+pick8 r0 _ _ _ _ _ _ _ zero = r0
+pick8 _ r1 _ _ _ _ _ _ (suc zero) = r1
+pick8 _ _ r2 _ _ _ _ _ (suc (suc zero)) = r2
+pick8 _ _ _ r3 _ _ _ _ (suc (suc (suc zero))) = r3
+pick8 _ _ _ _ r4 _ _ _ (suc (suc (suc (suc zero)))) = r4
+pick8 _ _ _ _ _ r5 _ _ (suc (suc (suc (suc (suc zero))))) = r5
+pick8 _ _ _ _ _ _ r6 _ (suc (suc (suc (suc (suc (suc zero)))))) = r6
+pick8 _ _ _ _ _ _ _ r7 _ = r7

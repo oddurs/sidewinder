@@ -1,33 +1,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.chacha20_simd8.crate.given use
-    chacha20_8blocks_words-given, chacha20_xor-given, write_word_lanes-given
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_simd8.crate.given use chacha20_xor-given, run_rounds8-given
 from Rattle.chacha20_simd8.specs use lane_words
-from Rattle.chacha20_spec.specs.ChaCha20 use keystream_byte, little_endian, rounds
+from Rattle.chacha20_spec.specs.ChaCha20 use init_state, keystream_byte, rounds
 from native.List use get_or, length
-from std.Logic use ◌≢◌
 from std.Path use ◌≡◌
 
-abbrev pub chacha20_8blocks_words {𝓁} : chacha20_8blocks_words-given {𝓁, _}
-chacha20_8blocks_words = record {
+abbrev pub run_rounds8 {𝓁} : run_rounds8-given {𝓁, _}
+run_rounds8 = record {
   rounds = λ now.
       (now.r ≤ 10)
-      × ((k : ℕ) → k < 8 → rounds (10 - now.r) (lane_words now.s k) ≡ rounds 10 (lane_words now.init k));
+      × ((k : ℕ) → k < 8 → rounds (10 - now.r) (lane_words now.s k) ≡ rounds 10 (lane_words now.args.init k));
   rounds-measure = λ now. 10 - now.r;
-}
-
-abbrev pub write_word_lanes {𝓁} : write_word_lanes-given {𝓁, _}
-write_word_lanes = record {
-  lanes = λ now.
-      (now.k ≤ 8)
-      × ((m : ℕ) → m < now.k → (b : ℕ) → b < 4 →
-          get_or now.out.old (m * 64 + now.word_idx * 4 + b) 0
-          ≡ get_or (little_endian 4 (get_or now.vec m 0)) b 0)
-      × ((i : ℕ) → i < 512 → (i % 64 / 4 ≢ now.word_idx) →
-          get_or now.out.old i 0 ≡ get_or now.args.out.old i 0);
-  lanes-measure = λ now. 8 - now.k;
 }
 
 abbrev pub chacha20_xor {𝓁} : chacha20_xor-given {𝓁, _}
@@ -37,6 +23,9 @@ chacha20_xor = record {
       × (now.offset ≤ now.len)
       × (now.offset % 64 ≡ 0)
       × (now.block_counter ≡ (now.args.counter + now.offset / 64) % 2 ^ 32)
+      × ((k : ℕ) → k < 8 →
+          lane_words now.init k
+          ≡ init_state now.args.key.now ((now.block_counter + k) % 2 ^ 32) now.args.nonce.now)
       × ((i : ℕ) → i < now.offset
           → get_or now.data.old i 0
             ≡ bit_xor (get_or now.args.data.old i 0)
@@ -44,14 +33,4 @@ chacha20_xor = record {
       × ((i : ℕ) → now.offset ≤ i → i < now.len
           → get_or now.data.old i 0 ≡ get_or now.args.data.old i 0);
   chunks-measure = λ now. now.len - now.offset;
-  xor512 = λ now.
-      (length now.data.old ≡ length now.args.data.old)
-      × (now.j ≤ 512)
-      × ((i : ℕ) → i < now.offset + now.j
-          → get_or now.data.old i 0
-            ≡ bit_xor (get_or now.args.data.old i 0)
-                (keystream_byte now.args.key.now now.args.counter now.args.nonce.now i))
-      × ((i : ℕ) → now.offset + now.j ≤ i → i < now.len
-          → get_or now.data.old i 0 ≡ get_or now.args.data.old i 0);
-  xor512-measure = λ now. 512 - now.j;
 }
