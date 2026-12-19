@@ -20,7 +20,7 @@ from RattleAssembly.Machine use Instruction
 from RattleAssembly.Mnemonics use
     add, at, cmp, dec, eax, esi, imm, jae, jmp, jnz, label, machine_code, mov, or, r10, r10d,
     r11, r11d, r8, r9, r9d, rax, rcx, rdi, rdx, ret, shl, vextracti128, vinserti128, vmovd, vmovdqa,
-    vmovdqu, vmovq, vpaddd, vpord, vpshufb, vpshufd, vpslld, vpsrld, vpunpcklqdq, vpxord,
+    vmovdqu, vmovq, vpaddd, vpshufb, vpshufd, vpslld, vpsrld, vpunpcklqdq, vpxord,
     vzeroupper, xmm0, xmm1, xmm10, xmm11, xmm12, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9,
     ymm0, ymm1, ymm10, ymm11, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9
 from std.Bool use false, true
@@ -47,7 +47,7 @@ quarter_step_code =
     , vpxord ymm1 ymm1 ymm2
     , vpslld ymm8 ymm1 12
     , vpsrld ymm1 ymm1 20
-    , vpord ymm1 ymm1 ymm8
+    , vpaddd ymm1 ymm1 ymm8
     , vpaddd ymm0 ymm0 ymm1
     , vpxord ymm3 ymm3 ymm0
     , vpshufb ymm3 ymm3 ymm10
@@ -55,7 +55,7 @@ quarter_step_code =
     , vpxord ymm1 ymm1 ymm2
     , vpslld ymm8 ymm1 7
     , vpsrld ymm1 ymm1 25
-    , vpord ymm1 ymm1 ymm8
+    , vpaddd ymm1 ymm1 ymm8
     ]
 
 -- Full ChaCha20 double-round (column round + diagonal shuffle + diagonal round + unshuffle).

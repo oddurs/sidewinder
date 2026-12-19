@@ -18,7 +18,7 @@
 
 - Target ISA: `x86-64-v3` (AVX2, no AVX-512).
 - Both kernels (`Kernel.antt` 2-block / 128 B stride, `Kernel6x.antt` 6-block / 384 B stride) use zero stack spills, preserve all callee-saved registers, and use data-independent control flow.
-- Note on `RattleAssembly`: `vpxord` and `vpord` encode as `vxorps` and `vorps`. `Kernel6x` hides the float-int bypass latency on Zen 3 by interleaving three independent 2-block pairs across `ymm0..ymm11`, keeping rotate masks in `ymm12..ymm13` and scratch in `ymm14..ymm15`.
+- Note on `RattleAssembly`: `vpxord` and `vpord` encode as `vxorps` and `vorps`. Both `Kernel` and `Kernel6x` replace `vpord` with integer `vpaddd` for disjoint-bit shift rotations (`rotl12`, `rotl7`) to halve float-int bypass crossings on Zen 3, and `Kernel6x` staggers three independent 2-block pairs across `ymm0..ymm11` (keeping rotate masks in `ymm12..ymm13` and scratch in `ymm14..ymm15`) so FP2 shifts and `vpshufd` shuffles overlap with `vpaddd`/`vxorps`.
 - Every kernel tracked in `avx2/specs/` must carry a complete `RattleAssembly.Body.Implements` proof with zero holes. Do not commit unproved assembly kernels.
 
 ## Performance Changes

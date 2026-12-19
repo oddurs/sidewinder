@@ -1,14 +1,13 @@
 -- Lane-level algebraic lemmas connecting RattleAssembly AVX2 vector ops to ChaCha20 specs.
 
-from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
-from Rattle.chacha20_spec.specs.BitLaws use
-    shl_or_shr_12, shl_or_shr_7, vpshufb_rotl16, vpshufb_rotl8
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.chacha20_spec.specs.BitLaws use vpshufb_rotl16, vpshufb_rotl8
 from Rattle.chacha20_spec.specs.ChaCha20 use of_little_endian, rotl32, u32_add
 from RattleAssembly.Operands use left, right, shifted
 from RattleAssembly.Proofs.Lanes use joined-bytes, joined-lt, lane-joined, lane-lane, lane-lt
 from RattleAssembly.State use joined, lane, size32, size8
 from RattleAssembly.Vector use in_blocks, look_up, picked
-from native.Bits use bit_or_comm, bit_xor-lt-two-pow
+from native.Bits use bit_xor-lt-two-pow
 from native.Nat use mod-eq_of_lt
 from std.List use [], ◌∷◌
 from std.Path use refl, ◌∙◌, ◌≡◌
@@ -47,43 +46,33 @@ lane_vpshufd order a k hk =
     lane-joined size32 k 8 _ hk
     ∙ mod-eq_of_lt (lane-lt size32 (picked order k) a)
 
--- ## 2. vpslld + vpsrld + vpord for 12-bit and 7-bit rotates
+-- ## 2. vpslld + vpsrld + vpaddd for 12-bit and 7-bit rotates
+-- Because (x << k) and (x >> (32 - k)) occupy disjoint bit ranges, integer vpaddd equals bitwise OR
+-- with zero carries and avoids float-domain bypass crossings on x86-64.
 
 pub lane_rotl12 : (a k : ℕ) → k < 8
     → lane size32 k
         (joined size32 8 λ j.
-          bit_or
-            (lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) 20))
-            (lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) 12)))
+          lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) 20)
+          + lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) 12))
       ≡ rotl32 (lane size32 k a) 12
 lane_rotl12 a k hk =
-    let x = lane size32 k a in
-    let hx : x < 2 ^ 32 = lane-lt size32 k a in
+    let hx : lane size32 k a < 2 ^ 32 = lane-lt size32 k a in
     let lr = lane-joined size32 k 8 (λ i. shifted right size32 (lane size32 i a) 20) hk in
     let ll = lane-joined size32 k 8 (λ i. shifted left size32 (lane size32 i a) 12) hk in
-    let sr : x / 2 ^ 20 % 2 ^ 32 ≡ x / 2 ^ 20 = omega in
-    let sl : x * 2 ^ 12 % 2 ^ 32 % 2 ^ 32 ≡ x * 2 ^ 12 % 2 ^ 32 = omega in
-    let eq_or = bit_or_comm (x / 2 ^ 20) (x * 2 ^ 12 % 2 ^ 32) in
-    lane-joined size32 k 8 _ hk
-    ∙ rw (lr, ll, sr, sl, eq_or, shl_or_shr_12 x hx) omega
+    lane-joined size32 k 8 _ hk ∙ rw (lr, ll) omega
 
 pub lane_rotl7 : (a k : ℕ) → k < 8
     → lane size32 k
         (joined size32 8 λ j.
-          bit_or
-            (lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) 25))
-            (lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) 7)))
+          lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) 25)
+          + lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) 7))
       ≡ rotl32 (lane size32 k a) 7
 lane_rotl7 a k hk =
-    let x = lane size32 k a in
-    let hx : x < 2 ^ 32 = lane-lt size32 k a in
+    let hx : lane size32 k a < 2 ^ 32 = lane-lt size32 k a in
     let lr = lane-joined size32 k 8 (λ i. shifted right size32 (lane size32 i a) 25) hk in
     let ll = lane-joined size32 k 8 (λ i. shifted left size32 (lane size32 i a) 7) hk in
-    let sr : x / 2 ^ 25 % 2 ^ 32 ≡ x / 2 ^ 25 = omega in
-    let sl : x * 2 ^ 7 % 2 ^ 32 % 2 ^ 32 ≡ x * 2 ^ 7 % 2 ^ 32 = omega in
-    let eq_or = bit_or_comm (x / 2 ^ 25) (x * 2 ^ 7 % 2 ^ 32) in
-    lane-joined size32 k 8 _ hk
-    ∙ rw (lr, ll, sr, sl, eq_or, shl_or_shr_7 x hx) omega
+    lane-joined size32 k 8 _ hk ∙ rw (lr, ll) omega
 
 -- ## 3. vpshufb for 16-bit and 8-bit rotates
 

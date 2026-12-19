@@ -2,7 +2,7 @@
 -- simultaneously on both 128-bit lanes of ymm0..ymm3 without touching ymm4..ymm7, ymm9..ymm11,
 -- or any general register.
 
-from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from Rattle.chacha20_avx2.specs.Kernel use double_round_code, quarter_step_code
 from Rattle.chacha20_avx2.specs.VectorLemmas use
     lane_rotl12, lane_rotl7, lane_vpaddd, lane_vpshufb_rot16, lane_vpshufb_rot8, lane_vpshufd,
@@ -80,9 +80,8 @@ v_shufb a m = joined size8 32 (in_blocks look_up a m)
 abbrev pub v_rotl : ℕ → ℕ → ℕ → ℕ
 v_rotl a l r =
     joined size32 8 λ j.
-      bit_or
-        (lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) r))
-        (lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) l))
+      lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) r)
+      + lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) l)
 
 -- Reusable lane theorem for one SIMD quarter-round on any 4 vector registers and rotate masks.
 pub qr_vec_lanes : (r0 r1 r2 r3 m16v m8v k : ℕ)
