@@ -33,7 +33,7 @@ jobs:
 
       - name: Cache AnTT binary
         id: cache-antt
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .rattle/antt/target/release/antt
           key: antt-${{ runner.os }}-${{ env.RATTLE_SHA }}
