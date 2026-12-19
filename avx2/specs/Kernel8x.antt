@@ -2,13 +2,14 @@
 --
 -- Processes 512 bytes (8 blocks) per outer iteration using vertical 8-lane layout:
 --   ymm0..ymm15 : state words s[0..15], where u32 lane k (0..7) holds word w of block (counter + k).
---   stack frame : 776 bytes inside `RattleAssembly.Calls.frame` (1024 B), 16-byte aligned:
---     [rsp +   0]      : scratch spill (ymm0 during rotl12/rotl7; s4 during Q0 transpose)
---     [rsp +  32]      : vpshufb rot16 mask
---     [rsp +  64]      : vpshufb rot8 mask
---     [rsp +  96]      : counter increment [8, 8, 8, 8, 8, 8, 8, 8]
---     [rsp + 128..608] : broadcast initial state init[0..15] (init[12] holds [c, c+1, ..., c+7])
---     [rsp + 640]      : transpose scratch spill (s5 during Q0 transpose)
+--   stack frame : 712 bytes inside `RattleAssembly.Calls.frame` (1024 B), with 32-byte-aligned
+--     base pointer `rsi = ((rsp + 31) >> 5) << 5` eliminating cross-cache-line stack splits:
+--     [rsi +   0]      : scratch spill (ymm0 during rotl12/rotl7; s8 during lower-half transpose)
+--     [rsi +  32]      : vpshufb rot16 mask
+--     [rsi +  64]      : vpshufb rot8 mask
+--     [rsi +  96]      : counter increment [8, 8, 8, 8, 8, 8, 8, 8]
+--     [rsi + 128..608] : broadcast initial state init[0..15] (init[12] holds [c, c+1, ..., c+7])
+--     [rsi + 640]      : scratch spill (ymm1 during rotl12/rotl7; s9 during lower-half transpose)
 --
 -- ABI arguments:
 --   rdi = key (&[u8; 32]), esi = counter (u32), rdx = nonce (&[u8; 12]),
@@ -21,10 +22,10 @@ from RattleAssembly.Encoding use assemble, can_encode_all
 from RattleAssembly.Machine use Instruction
 from RattleAssembly.Mnemonics use
     add, at, cmp, dec, eax, esi, imm, jae, jmp, jnz, label, machine_code, mov, r10, r11, r8, r9,
-    rax, rcx, rdi, rdx, ret, rsp, sub, vextracti128, vinserti128, vmovd, vmovdqu, vmovq, vpaddd,
-    vpbroadcastd, vpshufb, vpslld, vpsrld, vpunpckhdq, vpunpckhqdq, vpunpckldq, vpunpcklqdq,
-    vpxord, vzeroupper, xmm0, xmm1, xmm2, xmm3, ymm0, ymm1, ymm10, ymm11, ymm12, ymm13, ymm14,
-    ymm15, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9
+    rax, rcx, rdi, rdx, ret, rsi, rsp, shl, shr, sub, vextracti128, vinserti128, vmovd, vmovdqu,
+    vmovq, vpaddd, vpbroadcastd, vpshufb, vpslld, vpsrld, vpunpckhdq, vpunpckhqdq, vpunpckldq,
+    vpunpcklqdq, vpxord, vzeroupper, xmm0, xmm1, xmm2, xmm3, ymm0, ymm1, ymm10, ymm11, ymm12,
+    ymm13, ymm14, ymm15, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9
 from RattleAssembly.Mnemonics.Places use vector
 from RattleAssembly.Vector use bits128, bits256
 from std.Bool use false, true
@@ -45,111 +46,72 @@ lbl8_done = 2
 abbrev pub slot_off : ℕ → ℕ
 slot_off slot = 32 * slot
 
--- Named sub-chunks of `half_round_8x_code` so proofs compose cleanly without repeating lists.
+-- Named sub-chunks of one quarter-round half-step (rot16+rot12 or rot8+rot7) across 4 QRs.
+-- Staggers QR2/3 ahead of QR0/1 and spills ymm0/ymm1 to [rsi + 0]/[rsi + 640] for parallel shifts.
 abbrev pub hr_c1 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-hr_c1 b0 d0 b1 d1 b2 b3 =
-    [ vpaddd ymm0 ymm0 (vector bits256 b0)
-    , vpaddd ymm1 ymm1 (vector bits256 b1)
-    , vpxord (vector bits256 d0) (vector bits256 d0) ymm0
-    , vpxord (vector bits256 d1) (vector bits256 d1) ymm1
-    , vpaddd ymm2 ymm2 (vector bits256 b2)
+hr_c1 b0 b1 b2 d2 b3 d3 =
+    [ vpaddd ymm2 ymm2 (vector bits256 b2)
     , vpaddd ymm3 ymm3 (vector bits256 b3)
+    , vpxord (vector bits256 d2) (vector bits256 d2) ymm2
+    , vpxord (vector bits256 d3) (vector bits256 d3) ymm3
+    , vpaddd ymm0 ymm0 (vector bits256 b0)
+    , vpaddd ymm1 ymm1 (vector bits256 b1)
     ]
 
 abbrev pub hr_c2 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-hr_c2 c0 d0 c1 d1 d2 d3 =
-    [ vpxord (vector bits256 d2) (vector bits256 d2) ymm2
-    , vpxord (vector bits256 d3) (vector bits256 d3) ymm3
-    , vpaddd (vector bits256 c0) (vector bits256 c0) (vector bits256 d0)
-    , vpaddd (vector bits256 c1) (vector bits256 c1) (vector bits256 d1)
-    ]
-
-abbrev pub hr_c3 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-hr_c3 b0 c0 b1 c1 b2 c2 d2 b3 c3 d3 =
-    [ vpxord (vector bits256 b0) (vector bits256 b0) (vector bits256 c0)
-    , vpxord (vector bits256 b1) (vector bits256 b1) (vector bits256 c1)
-    , vpaddd (vector bits256 c2) (vector bits256 c2) (vector bits256 d2)
-    , vpaddd (vector bits256 c3) (vector bits256 c3) (vector bits256 d3)
-    , vpslld ymm0 (vector bits256 b0) 12
-    , vpsrld (vector bits256 b0) (vector bits256 b0) 20
-    , vpxord (vector bits256 b2) (vector bits256 b2) (vector bits256 c2)
-    , vpxord (vector bits256 b3) (vector bits256 b3) (vector bits256 c3)
-    , vpaddd (vector bits256 b0) (vector bits256 b0) ymm0
-    , vpslld ymm0 (vector bits256 b1) 12
-    , vpsrld (vector bits256 b1) (vector bits256 b1) 20
-    , vpaddd (vector bits256 b1) (vector bits256 b1) ymm0
-    , vpslld ymm0 (vector bits256 b2) 12
-    , vpsrld (vector bits256 b2) (vector bits256 b2) 20
-    , vpaddd (vector bits256 b2) (vector bits256 b2) ymm0
-    , vpslld ymm0 (vector bits256 b3) 12
-    , vpsrld (vector bits256 b3) (vector bits256 b3) 20
-    , vpaddd (vector bits256 b3) (vector bits256 b3) ymm0
-    ]
-
-abbrev pub hr_c4 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-hr_c4 b0 b1 d1 b2 d2 b3 =
-    [ vpaddd ymm1 ymm1 (vector bits256 b1)
-    , vpaddd ymm2 ymm2 (vector bits256 b2)
+hr_c2 d0 d1 c2 d2 c3 d3 =
+    [ vpxord (vector bits256 d0) (vector bits256 d0) ymm0
     , vpxord (vector bits256 d1) (vector bits256 d1) ymm1
-    , vpxord (vector bits256 d2) (vector bits256 d2) ymm2
-    , vpaddd ymm3 ymm3 (vector bits256 b3)
-    , vpaddd ymm0 ymm0 (vector bits256 b0)
-    ]
-
-abbrev pub hr_c5 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-hr_c5 d0 c1 d1 c2 d2 d3 =
-    [ vpxord (vector bits256 d3) (vector bits256 d3) ymm3
-    , vpxord (vector bits256 d0) (vector bits256 d0) ymm0
-    , vpaddd (vector bits256 c1) (vector bits256 c1) (vector bits256 d1)
     , vpaddd (vector bits256 c2) (vector bits256 c2) (vector bits256 d2)
+    , vpaddd (vector bits256 c3) (vector bits256 c3) (vector bits256 d3)
     ]
 
-abbrev pub hr_c6 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-hr_c6 b0 c0 d0 b1 c1 b2 c2 b3 c3 d3 =
-    [ vpxord (vector bits256 b1) (vector bits256 b1) (vector bits256 c1)
-    , vpxord (vector bits256 b2) (vector bits256 b2) (vector bits256 c2)
-    , vpaddd (vector bits256 c3) (vector bits256 c3) (vector bits256 d3)
-    , vpaddd (vector bits256 c0) (vector bits256 c0) (vector bits256 d0)
-    , vpslld ymm0 (vector bits256 b1) 7
-    , vpsrld (vector bits256 b1) (vector bits256 b1) 25
+abbrev pub hr_c3 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+hr_c3 lsh rsh b0 c0 d0 b1 c1 d1 b2 c2 b3 c3 =
+    [ vpxord (vector bits256 b2) (vector bits256 b2) (vector bits256 c2)
     , vpxord (vector bits256 b3) (vector bits256 b3) (vector bits256 c3)
+    , vpaddd (vector bits256 c0) (vector bits256 c0) (vector bits256 d0)
+    , vpaddd (vector bits256 c1) (vector bits256 c1) (vector bits256 d1)
+    , vpslld ymm0 (vector bits256 b2) lsh
+    , vpsrld (vector bits256 b2) (vector bits256 b2) rsh
+    , vpslld ymm1 (vector bits256 b3) lsh
+    , vpsrld (vector bits256 b3) (vector bits256 b3) rsh
     , vpxord (vector bits256 b0) (vector bits256 b0) (vector bits256 c0)
-    , vpaddd (vector bits256 b1) (vector bits256 b1) ymm0
-    , vpslld ymm0 (vector bits256 b2) 7
-    , vpsrld (vector bits256 b2) (vector bits256 b2) 25
+    , vpxord (vector bits256 b1) (vector bits256 b1) (vector bits256 c1)
     , vpaddd (vector bits256 b2) (vector bits256 b2) ymm0
-    , vpslld ymm0 (vector bits256 b3) 7
-    , vpsrld (vector bits256 b3) (vector bits256 b3) 25
-    , vpaddd (vector bits256 b3) (vector bits256 b3) ymm0
-    , vpslld ymm0 (vector bits256 b0) 7
-    , vpsrld (vector bits256 b0) (vector bits256 b0) 25
+    , vpaddd (vector bits256 b3) (vector bits256 b3) ymm1
+    , vpslld ymm0 (vector bits256 b0) lsh
+    , vpsrld (vector bits256 b0) (vector bits256 b0) rsh
+    , vpslld ymm1 (vector bits256 b1) lsh
+    , vpsrld (vector bits256 b1) (vector bits256 b1) rsh
     , vpaddd (vector bits256 b0) (vector bits256 b0) ymm0
     ]
 
--- One vertical half-round across 4 quarter-rounds:
---   QR0 = (0, b0, c0, d0), QR1 = (1, b1, c1, d1), QR2 = (2, b2, c2, d2), QR3 = (3, b3, c3, d3).
--- Uses integer vpaddd for disjoint shift-rotates (rotl12, rotl7), reads vpshufb masks from
--- [rsp + 32] and [rsp + 64], and spills only ymm0 to [rsp + 0] as shift scratch.
--- Staggers QR0/1 against QR2/3 to overlap FP2 shifts/shuffles with FP0/1/3 adds and xors.
-abbrev pub half_round_8x_code :
-    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-half_round_8x_code b0 c0 d0 b1 c1 d1 b2 c2 d2 b3 c3 d3 =
+abbrev pub half_step_8x_code :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+half_step_8x_code mask_off lsh rsh b0 c0 d0 b1 c1 d1 b2 c2 d2 b3 c3 d3 =
     let vd0 = vector bits256 d0 in
     let vd1 = vector bits256 d1 in
     let vd2 = vector bits256 d2 in
     let vd3 = vector bits256 d3 in
-    hr_c1 b0 d0 b1 d1 b2 b3
-    ++ [ vpshufb vd0 vd0 (at rsp 32), vpshufb vd1 vd1 (at rsp 32) ]
-    ++ hr_c2 c0 d0 c1 d1 d2 d3
-    ++ [ vpshufb vd2 vd2 (at rsp 32), vpshufb vd3 vd3 (at rsp 32), vmovdqu (at rsp 0) ymm0 ]
-    ++ hr_c3 b0 c0 b1 c1 b2 c2 d2 b3 c3 d3
-    ++ [ vmovdqu ymm0 (at rsp 0) ]
-    ++ hr_c4 b0 b1 d1 b2 d2 b3
-    ++ [ vpshufb vd1 vd1 (at rsp 64), vpshufb vd2 vd2 (at rsp 64) ]
-    ++ hr_c5 d0 c1 d1 c2 d2 d3
-    ++ [ vpshufb vd3 vd3 (at rsp 64), vpshufb vd0 vd0 (at rsp 64), vmovdqu (at rsp 0) ymm0 ]
-    ++ hr_c6 b0 c0 d0 b1 c1 b2 c2 b3 c3 d3
-    ++ [ vmovdqu ymm0 (at rsp 0) ]
+    let vb1 = vector bits256 b1 in
+    hr_c1 b0 b1 b2 d2 b3 d3
+    ++ [ vpshufb vd2 vd2 (at rsi mask_off), vpshufb vd3 vd3 (at rsi mask_off) ]
+    ++ hr_c2 d0 d1 c2 d2 c3 d3
+    ++ [ vpshufb vd0 vd0 (at rsi mask_off), vpshufb vd1 vd1 (at rsi mask_off)
+       , vmovdqu (at rsi 0) ymm0, vmovdqu (at rsi 640) ymm1 ]
+    ++ hr_c3 lsh rsh b0 c0 d0 b1 c1 d1 b2 c2 b3 c3
+    ++ [ vmovdqu ymm0 (at rsi 0)
+       , vpaddd vb1 vb1 ymm1
+       , vmovdqu ymm1 (at rsi 640) ]
+
+-- One vertical half-round across 4 quarter-rounds:
+--   QR0 = (0, b0, c0, d0), QR1 = (1, b1, c1, d1), QR2 = (2, b2, c2, d2), QR3 = (3, b3, c3, d3).
+abbrev pub half_round_8x_code :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+half_round_8x_code b0 c0 d0 b1 c1 d1 b2 c2 d2 b3 c3 d3 =
+    half_step_8x_code 32 12 20 b0 c0 d0 b1 c1 d1 b2 c2 d2 b3 c3 d3
+    ++ half_step_8x_code 64 7 25 b0 c0 d0 b1 c1 d1 b2 c2 d2 b3 c3 d3
 
 abbrev pub col_round_8x_code : List Instruction
 col_round_8x_code = half_round_8x_code 4 8 12 5 9 13 6 10 14 7 11 15
@@ -160,67 +122,13 @@ diag_round_8x_code = half_round_8x_code 5 10 15 6 11 12 7 8 13 4 9 14
 abbrev pub double_round_8x_code : List Instruction
 double_round_8x_code = col_round_8x_code ++ diag_round_8x_code
 
--- Prologue: allocate 776-byte stack frame, populate masks, inc8, and init[0..15].
+-- Prologue: allocate 712-byte stack frame, build counter vector from esi before aligning rsi to
+-- 32 bytes inside the frame, and populate masks, inc8, and broadcast init[0..15].
 abbrev pub prologue_8x_code : List Instruction
 prologue_8x_code =
-    -- Allocate 776 bytes inside RattleAssembly.Calls.frame (keeps rsp 16-byte aligned).
-    [ sub rsp (imm 776)
-    -- Slot 1 ([rsp + 32]): rot16_val
-    , mov rax (imm 0x0504070601000302)
-    , vmovq xmm0 rax
-    , mov rax (imm 0x0d0c0f0e09080b0a)
-    , vmovq xmm1 rax
-    , vpunpcklqdq xmm0 xmm0 xmm1
-    , vinserti128 ymm0 ymm0 xmm0 1
-    , vmovdqu (at rsp 32) ymm0
-    -- Slot 2 ([rsp + 64]): rot8_val
-    , mov rax (imm 0x0605040702010003)
-    , vmovq xmm0 rax
-    , mov rax (imm 0x0e0d0c0f0a09080b)
-    , vmovq xmm1 rax
-    , vpunpcklqdq xmm0 xmm0 xmm1
-    , vinserti128 ymm0 ymm0 xmm0 1
-    , vmovdqu (at rsp 64) ymm0
-    -- Slot 3 ([rsp + 96]): inc8 = [8, 8, 8, 8, 8, 8, 8, 8]
-    , mov eax (imm 8)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsp 96) ymm0
-    -- Slots 4..7 ([rsp + 128..224]): ChaCha20 constants const0..const3
-    , mov eax (imm 0x61707865)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsp 128) ymm0
-    , mov eax (imm 0x3320646e)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsp 160) ymm0
-    , mov eax (imm 0x79622d32)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsp 192) ymm0
-    , mov eax (imm 0x6b206574)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsp 224) ymm0
-    -- Slots 8..15 ([rsp + 256..480]): key words 0..7 broadcast from [rdi + 4*w]
-    , vpbroadcastd ymm0 (at rdi 0)
-    , vmovdqu (at rsp 256) ymm0
-    , vpbroadcastd ymm0 (at rdi 4)
-    , vmovdqu (at rsp 288) ymm0
-    , vpbroadcastd ymm0 (at rdi 8)
-    , vmovdqu (at rsp 320) ymm0
-    , vpbroadcastd ymm0 (at rdi 12)
-    , vmovdqu (at rsp 352) ymm0
-    , vpbroadcastd ymm0 (at rdi 16)
-    , vmovdqu (at rsp 384) ymm0
-    , vpbroadcastd ymm0 (at rdi 20)
-    , vmovdqu (at rsp 416) ymm0
-    , vpbroadcastd ymm0 (at rdi 24)
-    , vmovdqu (at rsp 448) ymm0
-    , vpbroadcastd ymm0 (at rdi 28)
-    , vmovdqu (at rsp 480) ymm0
-    -- Slot 16 ([rsp + 512]): block counter vector [esi, esi+1, ..., esi+7] mod 2^32
+    -- Allocate 712 bytes inside RattleAssembly.Calls.frame (keeps rsp 16-byte aligned).
+    [ sub rsp (imm 712)
+    -- Build counter vector [esi, esi+1, ..., esi+7] mod 2^32 in ymm4 before overwriting rsi.
     , vmovd xmm0 esi
     , vpbroadcastd ymm0 xmm0
     , mov rax (imm 0x0000000100000000)
@@ -234,121 +142,195 @@ prologue_8x_code =
     , vmovq xmm3 rax
     , vpunpcklqdq xmm2 xmm2 xmm3
     , vinserti128 ymm1 ymm1 xmm2 1
-    , vpaddd ymm0 ymm0 ymm1
-    , vmovdqu (at rsp 512) ymm0
-    -- Slots 17..19 ([rsp + 544..608]): nonce words 0..2 broadcast from [rdx + 4*w]
+    , vpaddd ymm4 ymm0 ymm1
+    -- Compute 32-byte-aligned frame base rsi = ((rsp + 31) >> 5) << 5 inside [rsp .. rsp + 712).
+    , mov rsi rsp
+    , add rsi (imm 31)
+    , shr rsi 5
+    , shl rsi 5
+    -- Slot 16 ([rsi + 512]): block counter vector
+    , vmovdqu (at rsi 512) ymm4
+    -- Slot 1 ([rsi + 32]): rot16_val
+    , mov rax (imm 0x0504070601000302)
+    , vmovq xmm0 rax
+    , mov rax (imm 0x0d0c0f0e09080b0a)
+    , vmovq xmm1 rax
+    , vpunpcklqdq xmm0 xmm0 xmm1
+    , vinserti128 ymm0 ymm0 xmm0 1
+    , vmovdqu (at rsi 32) ymm0
+    -- Slot 2 ([rsi + 64]): rot8_val
+    , mov rax (imm 0x0605040702010003)
+    , vmovq xmm0 rax
+    , mov rax (imm 0x0e0d0c0f0a09080b)
+    , vmovq xmm1 rax
+    , vpunpcklqdq xmm0 xmm0 xmm1
+    , vinserti128 ymm0 ymm0 xmm0 1
+    , vmovdqu (at rsi 64) ymm0
+    -- Slot 3 ([rsi + 96]): inc8 = [8, 8, 8, 8, 8, 8, 8, 8]
+    , mov eax (imm 8)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 96) ymm0
+    -- Slots 4..7 ([rsi + 128..224]): ChaCha20 constants const0..const3
+    , mov eax (imm 0x61707865)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 128) ymm0
+    , mov eax (imm 0x3320646e)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 160) ymm0
+    , mov eax (imm 0x79622d32)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 192) ymm0
+    , mov eax (imm 0x6b206574)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 224) ymm0
+    -- Slots 8..15 ([rsi + 256..480]): key words 0..7 broadcast from [rdi + 4*w]
+    , vpbroadcastd ymm0 (at rdi 0)
+    , vmovdqu (at rsi 256) ymm0
+    , vpbroadcastd ymm0 (at rdi 4)
+    , vmovdqu (at rsi 288) ymm0
+    , vpbroadcastd ymm0 (at rdi 8)
+    , vmovdqu (at rsi 320) ymm0
+    , vpbroadcastd ymm0 (at rdi 12)
+    , vmovdqu (at rsi 352) ymm0
+    , vpbroadcastd ymm0 (at rdi 16)
+    , vmovdqu (at rsi 384) ymm0
+    , vpbroadcastd ymm0 (at rdi 20)
+    , vmovdqu (at rsi 416) ymm0
+    , vpbroadcastd ymm0 (at rdi 24)
+    , vmovdqu (at rsi 448) ymm0
+    , vpbroadcastd ymm0 (at rdi 28)
+    , vmovdqu (at rsi 480) ymm0
+    -- Slots 17..19 ([rsi + 544..608]): nonce words 0..2 broadcast from [rdx + 4*w]
     , vpbroadcastd ymm0 (at rdx 0)
-    , vmovdqu (at rsp 544) ymm0
+    , vmovdqu (at rsi 544) ymm0
     , vpbroadcastd ymm0 (at rdx 4)
-    , vmovdqu (at rsp 576) ymm0
+    , vmovdqu (at rsi 576) ymm0
     , vpbroadcastd ymm0 (at rdx 8)
-    , vmovdqu (at rsp 608) ymm0
+    , vmovdqu (at rsi 608) ymm0
     -- Byte offset r9 = 0
     , mov r9 (imm 0)
     ]
 
--- Load initial 16 vertical state vectors from [rsp + 128..608] into ymm0..ymm15.
+-- Load initial 16 vertical state vectors from [rsi + 128..608] into ymm0..ymm15.
 abbrev pub load_state_8x_code : List Instruction
 load_state_8x_code =
-    [ vmovdqu ymm0 (at rsp 128)
-    , vmovdqu ymm1 (at rsp 160)
-    , vmovdqu ymm2 (at rsp 192)
-    , vmovdqu ymm3 (at rsp 224)
-    , vmovdqu ymm4 (at rsp 256)
-    , vmovdqu ymm5 (at rsp 288)
-    , vmovdqu ymm6 (at rsp 320)
-    , vmovdqu ymm7 (at rsp 352)
-    , vmovdqu ymm8 (at rsp 384)
-    , vmovdqu ymm9 (at rsp 416)
-    , vmovdqu ymm10 (at rsp 448)
-    , vmovdqu ymm11 (at rsp 480)
-    , vmovdqu ymm12 (at rsp 512)
-    , vmovdqu ymm13 (at rsp 544)
-    , vmovdqu ymm14 (at rsp 576)
-    , vmovdqu ymm15 (at rsp 608)
+    [ vmovdqu ymm0 (at rsi 128)
+    , vmovdqu ymm1 (at rsi 160)
+    , vmovdqu ymm2 (at rsi 192)
+    , vmovdqu ymm3 (at rsi 224)
+    , vmovdqu ymm4 (at rsi 256)
+    , vmovdqu ymm5 (at rsi 288)
+    , vmovdqu ymm6 (at rsi 320)
+    , vmovdqu ymm7 (at rsi 352)
+    , vmovdqu ymm8 (at rsi 384)
+    , vmovdqu ymm9 (at rsi 416)
+    , vmovdqu ymm10 (at rsi 448)
+    , vmovdqu ymm11 (at rsi 480)
+    , vmovdqu ymm12 (at rsi 512)
+    , vmovdqu ymm13 (at rsi 544)
+    , vmovdqu ymm14 (at rsi 576)
+    , vmovdqu ymm15 (at rsi 608)
     ]
 
--- Add init[4*q..4*q+3], transpose 4x4 in-lane across all 8 blocks using 2 scratch regs (t0, t1),
--- XOR with plaintext at [r11 + 64*b + 16*q], and store 8 x 16 bytes.
--- Clobbers r0, r1, r2, r3, t0, t1 only.
-abbrev pub quarter_store_8x_code : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-quarter_store_8x_code q r0 r1 r2 r3 t0 t1 =
-    let off = 16 * q in
-    let base_slot = 128 + 128 * q in
-    let yr0 = vector bits256 r0 in
-    let yr1 = vector bits256 r1 in
-    let yr2 = vector bits256 r2 in
-    let yr3 = vector bits256 r3 in
+-- Join two 128-bit quarter pairs `(a = [B_lo_Q0 | B_hi_Q0], b = [B_lo_Q1 | B_hi_Q1])` into two
+-- full 256-bit block halves `[B_lo_Q0 | B_lo_Q1]` and `[B_hi_Q0 | B_hi_Q1]` using scratch (t0, t1),
+-- then XOR-store 32 bytes each at `[r11 + off_lo]` and `[r11 + off_hi]`.
+abbrev pub pair_join_xor32_code : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+pair_join_xor32_code a b t0 t1 off_lo off_hi =
+    let ya = vector bits256 a in
+    let yb = vector bits256 b in
+    let xb = vector bits128 b in
     let yt0 = vector bits256 t0 in
-    let yt1 = vector bits256 t1 in
-    let xr0 = vector bits128 r0 in
-    let xr1 = vector bits128 r1 in
-    let xr2 = vector bits128 r2 in
-    let xr3 = vector bits128 r3 in
     let xt0 = vector bits128 t0 in
     let xt1 = vector bits128 t1 in
-    [ vpaddd yr0 yr0 (at rsp (base_slot + 0))
-    , vpaddd yr1 yr1 (at rsp (base_slot + 32))
-    , vpaddd yr2 yr2 (at rsp (base_slot + 64))
-    , vpaddd yr3 yr3 (at rsp (base_slot + 96))
-    -- 4x4 in-lane transpose:
-    --   yr1 = [B0 | B4], yr3 = [B1 | B5], yt0 = [B2 | B6], yt1 = [B3 | B7]; yr0, yr2 free.
-    , vpunpckldq yt0 yr0 yr1
-    , vpunpckhdq yr0 yr0 yr1
-    , vpunpckldq yt1 yr2 yr3
-    , vpunpckhdq yr2 yr2 yr3
-    , vpunpcklqdq yr1 yt0 yt1
-    , vpunpckhqdq yr3 yt0 yt1
-    , vpunpcklqdq yt0 yr0 yr2
-    , vpunpckhqdq yt1 yr0 yr2
-    -- Blocks 0 & 4
-    , vextracti128 xr0 yr1 1
-    , vpxord xr1 xr1 (at r11 (0 + off))
-    , vmovdqu (at r11 (0 + off)) xr1
-    , vpxord xr0 xr0 (at r11 (256 + off))
-    , vmovdqu (at r11 (256 + off)) xr0
-    -- Blocks 1 & 5
-    , vextracti128 xr2 yr3 1
-    , vpxord xr3 xr3 (at r11 (64 + off))
-    , vmovdqu (at r11 (64 + off)) xr3
-    , vpxord xr2 xr2 (at r11 (320 + off))
-    , vmovdqu (at r11 (320 + off)) xr2
-    -- Blocks 2 & 6
-    , vextracti128 xr0 yt0 1
-    , vpxord xt0 xt0 (at r11 (128 + off))
-    , vmovdqu (at r11 (128 + off)) xt0
-    , vpxord xr0 xr0 (at r11 (384 + off))
-    , vmovdqu (at r11 (384 + off)) xr0
-    -- Blocks 3 & 7
-    , vextracti128 xr2 yt1 1
-    , vpxord xt1 xt1 (at r11 (192 + off))
-    , vmovdqu (at r11 (192 + off)) xt1
-    , vpxord xr2 xr2 (at r11 (448 + off))
-    , vmovdqu (at r11 (448 + off)) xr2
+    [ vextracti128 xt0 ya 1
+    , vextracti128 xt1 yb 1
+    , vinserti128 ya ya xb 1
+    , vinserti128 yb yt0 xt1 1
+    , vpxord ya ya (at r11 off_lo)
+    , vmovdqu (at r11 off_lo) ya
+    , vpxord yb yb (at r11 off_hi)
+    , vmovdqu (at r11 off_hi) yb
     ]
+
+-- Add init[8*h..8*h+7] to (a0..a3, b0..b3), transpose both 4x4 quarters in-lane using scratch
+-- (s0, s1), join each pair into 256-bit block halves, and XOR-store 8 x 32 bytes.
+-- Clobbers a0..a3, b0..b3, s0, s1 only.
+abbrev pub half_store_8x_code :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+half_store_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
+    let off = 32 * h in
+    let base_a = 128 + 256 * h in
+    let base_b = 256 + 256 * h in
+    let ya0 = vector bits256 a0 in
+    let ya1 = vector bits256 a1 in
+    let ya2 = vector bits256 a2 in
+    let ya3 = vector bits256 a3 in
+    let yb0 = vector bits256 b0 in
+    let yb1 = vector bits256 b1 in
+    let yb2 = vector bits256 b2 in
+    let yb3 = vector bits256 b3 in
+    let ys0 = vector bits256 s0 in
+    let ys1 = vector bits256 s1 in
+    [ vpaddd ya0 ya0 (at rsi (base_a + 0))
+    , vpaddd ya1 ya1 (at rsi (base_a + 32))
+    , vpaddd ya2 ya2 (at rsi (base_a + 64))
+    , vpaddd ya3 ya3 (at rsi (base_a + 96))
+    -- 4x4 in-lane transpose of lower quarter:
+    --   ya1 = [B0 | B4], ya3 = [B1 | B5], ys0 = [B2 | B6], ys1 = [B3 | B7]; ya0, ya2 free.
+    , vpunpckldq ys0 ya0 ya1
+    , vpunpckhdq ya0 ya0 ya1
+    , vpunpckldq ys1 ya2 ya3
+    , vpunpckhdq ya2 ya2 ya3
+    , vpunpcklqdq ya1 ys0 ys1
+    , vpunpckhqdq ya3 ys0 ys1
+    , vpunpcklqdq ys0 ya0 ya2
+    , vpunpckhqdq ys1 ya0 ya2
+    , vpaddd yb0 yb0 (at rsi (base_b + 0))
+    , vpaddd yb1 yb1 (at rsi (base_b + 32))
+    , vpaddd yb2 yb2 (at rsi (base_b + 64))
+    , vpaddd yb3 yb3 (at rsi (base_b + 96))
+    -- 4x4 in-lane transpose of upper quarter using freed (ya0, ya2):
+    --   yb1 = [B0 | B4], yb3 = [B1 | B5], ya0 = [B2 | B6], ya2 = [B3 | B7]; yb0, yb2 free.
+    , vpunpckldq ya0 yb0 yb1
+    , vpunpckhdq yb0 yb0 yb1
+    , vpunpckldq ya2 yb2 yb3
+    , vpunpckhdq yb2 yb2 yb3
+    , vpunpcklqdq yb1 ya0 ya2
+    , vpunpckhqdq yb3 ya0 ya2
+    , vpunpcklqdq ya0 yb0 yb2
+    , vpunpckhqdq ya2 yb0 yb2
+    ]
+    ++ pair_join_xor32_code a1 b1 b0 b2 (0 + off) (256 + off)
+    ++ pair_join_xor32_code a3 b3 b0 b2 (64 + off) (320 + off)
+    ++ pair_join_xor32_code s0 a0 b0 b2 (128 + off) (384 + off)
+    ++ pair_join_xor32_code s1 a2 b0 b2 (192 + off) (448 + off)
 
 abbrev pub epilogue_store_8x_code : List Instruction
 epilogue_store_8x_code =
     [ mov r11 rcx
     , add r11 r9
-    -- Spill s4, s5 to [rsp + 0] and [rsp + 640] while transposing Quarter 0 (s0..s3).
-    , vmovdqu (at rsp 0) ymm4
-    , vmovdqu (at rsp 640) ymm5
+    -- Spill s8, s9 to [rsi + 0] and [rsi + 640] while transposing words 0..7 (ymm0..ymm7).
+    , vmovdqu (at rsi 0) ymm8
+    , vmovdqu (at rsi 640) ymm9
     ]
-    ++ quarter_store_8x_code 0 0 1 2 3 4 5
-    ++ [ vmovdqu ymm4 (at rsp 0)
-       , vmovdqu ymm5 (at rsp 640)
+    ++ half_store_8x_code 0 0 1 2 3 4 5 6 7 8 9
+    ++ [ vmovdqu ymm8 (at rsi 0)
+       , vmovdqu ymm9 (at rsi 640)
        ]
-    ++ quarter_store_8x_code 1 4 5 6 7 0 1
-    ++ quarter_store_8x_code 2 8 9 10 11 0 1
-    ++ quarter_store_8x_code 3 12 13 14 15 0 1
-    ++ [ vmovdqu ymm0 (at rsp 512)
-       , vpaddd ymm0 ymm0 (at rsp 96)
-       , vmovdqu (at rsp 512) ymm0
+    ++ half_store_8x_code 1 8 9 10 11 12 13 14 15 0 1
+    ++ [ vmovdqu ymm0 (at rsi 512)
+       , vpaddd ymm0 ymm0 (at rsi 96)
+       , vmovdqu (at rsi 512) ymm0
        , add r9 (imm 512)
        , jmp lbl8_outer
        , label lbl8_done
-       , add rsp (imm 776)
+       , add rsp (imm 712)
        , vzeroupper
        , ret
        ]

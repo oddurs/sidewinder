@@ -1,14 +1,15 @@
--- 4x4 in-lane AVX2 transpose, broadcast/ramp constants, and 16-byte memory-XOR lemmas for `Kernel8x`.
+-- 4x4 in-lane AVX2 transpose, broadcast/ramp constants, and 32-byte memory-XOR lemmas for `Kernel8x`.
 
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_avx2.specs.RoundLemmas use by8
-from Rattle.chacha20_avx2.specs.StoreLemmas use joined_bytes4_eq_read_le, xor16_byte
+from Rattle.chacha20_avx2.specs.StoreLemmas use joined_bytes4_eq_read_le, lane8_bit_xor
 from Rattle.chacha20_spec.specs.ChaCha20 use
     const0, const1, const2, const3, read_le_u32
-from RattleAssembly.Proofs.Lanes use joined-cong, joined-lt, lane-joined, lane-lane, lane-lt
+from RattleAssembly.Proofs.Lanes use
+    joined-bytes, joined-lt, lane-joined, lane-lane, lane-lt
 from RattleAssembly.State use joined, lane, size32, size64, size8
 from RattleAssembly.Vector use bits128, cut, in_blocks, interleave
-from native.Bits use bit_xor_comm
+from native.Bits use bit_xor-lt-two-pow, bit_xor_comm
 from native.List use get_or, length
 from native.Nat use mod-eq_of_lt
 from std.Bool use false, true
@@ -178,21 +179,39 @@ transpose4x4_ok v0 v1 v2 v3 w h0 h1 h2 h3 =
      by4 (o3_l.4 ∙ h01.6 ∙ h0 7 omega) (o3_l.5 ∙ h01.7 ∙ h1 7 omega)
          (o3_l.6 ∙ h23.6 ∙ h2 7 omega) (o3_l.7 ∙ h23.7 ∙ h3 7 omega))
 
--- ## 3. Memory-operand 16-byte XOR (`vpxord xmm_r xmm_r (at r11 off)`)
+-- ## 3. Memory-operand 32-byte XOR (`vpxord ymm_r ymm_r (at r11 off)`)
 
-pub xor16_byte_mem : (bytes : ℕ → ℕ) (row_vec j : ℕ)
-    → ((m : ℕ) → m < 16 → bytes m < 256)
-    → j < 16
+pub xor32_byte_mem : (bytes : ℕ → ℕ) (vec j : ℕ)
+    → ((m : ℕ) → m < 32 → bytes m < 256)
+    → j < 32
     → lane size8 j
-        (joined size32 4 λ q.
-          bit_xor (lane size32 q row_vec) (lane size32 q (joined size8 16 bytes)))
-      ≡ bit_xor (bytes j) (lane size8 (j % 4) (lane size32 (j / 4) row_vec))
-xor16_byte_mem bytes row_vec j bytes_ok hj =
-    let eq_comm :
-          joined size32 4 (λ q. bit_xor (lane size32 q row_vec) (lane size32 q (joined size8 16 bytes)))
-          ≡ joined size32 4 (λ q. bit_xor (lane size32 q (joined size8 16 bytes)) (lane size32 q row_vec)) =
-      joined-cong size32 4 _ _ (λ q _. bit_xor_comm _ _) in
-    ap (lane size8 j) eq_comm ∙ xor16_byte bytes row_vec j bytes_ok hj
+        (joined size32 8 λ q.
+          bit_xor (lane size32 q vec) (lane size32 q (joined size8 32 bytes)))
+      ≡ bit_xor (bytes j) (lane size8 (j % 4) (lane size32 (j / 4) vec))
+xor32_byte_mem bytes vec j bytes_ok hj =
+    let q = j / 4 in
+    let m = j % 4 in
+    let hq : q < 8 = omega in
+    let hm : m < 4 = omega in
+    let eq_j : 4 * q + m ≡ j = omega in
+    let v_in = joined size8 32 bytes in
+    let v_out = joined size32 8 λ i. bit_xor (lane size32 i vec) (lane size32 i v_in) in
+    let split_in : lane size32 q v_in ≡ joined size8 4 (λ b. bytes (4 * q + b)) =
+      rw (joined-bytes size32 8 bytes)
+        (lane-joined size32 q 8 _ hq ∙ mod-eq_of_lt (joined-lt size8 4 _)) in
+    let b_in : lane size8 m (lane size32 q v_in) ≡ bytes j =
+      ap (lane size8 m) split_in
+      ∙ lane-joined size8 m 4 (λ b. bytes (4 * q + b)) hm
+      ∙ rw eq_j (mod-eq_of_lt (bytes_ok j hj)) in
+    let lane_out : lane size32 q v_out ≡ bit_xor (lane size32 q vec) (lane size32 q v_in) =
+      lane-joined size32 q 8 _ hq
+      ∙ mod-eq_of_lt (bit_xor-lt-two-pow 32 _ _ (lane-lt size32 q vec) (lane-lt size32 q v_in)) in
+    ap (λ idx. lane size8 idx v_out) (sym eq_j)
+    ∙ sym (lane-lane size8 size32 4 m q v_out refl hm)
+    ∙ ap (lane size8 m) lane_out
+    ∙ lane8_bit_xor m (lane size32 q vec) (lane size32 q v_in)
+    ∙ bit_xor_comm _ _
+    ∙ ap (λ x. bit_xor x (lane size8 m (lane size32 q vec))) b_in
 
 -- ## 4. Prologue broadcast, counter ramp, and increment constants
 

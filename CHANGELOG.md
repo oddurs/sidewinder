@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Repeatable silicon benchmark runner (`scripts/bench`) covering C/OpenSSL, standalone assembled AVX2 kernels, and the compiled verified O3 Rattle binary (`chacha20_bench`), plus universal RFC 8439 §2.3 32-bit counter wraparound theorem (`counter_wrap_block1`).
 
 ### Changed
+- Upgraded `Kernel8x.antt` (2295 B -> 2128 B) with a 32-byte-aligned 712-byte stack frame via `rsi`, 2-scratch (`ymm0`/`ymm1`) parallel shift rotations, and 2-spill 256-bit `vextracti128`/`vinserti128` half-block transpose and XOR-stores, raising verified AVX2 8x throughput from 3.49 GiB/s to 3.67 GiB/s (and compiled `chacha20_avx2` from 3.50 GiB/s to 3.65 GiB/s) on AMD Ryzen 5 5600X.
 - Vectorized Tier 2 `chacha20_simd8` (`rotl12_x8`/`rotl7_x8` via integer `+`, hoisted `State8` initialization outside the 512-byte chunk loop, `simd_swizzle!` 4×4 transpose, and direct 32-byte `ToBytes::to_le_bytes` + `u8x32` XOR-stores), raising verified `#![total]` `Simd<u32, 8>` throughput from 2.10 GiB/s to 2.96 GiB/s (+41%) on AMD Ryzen 5 5600X.
 - Removed duplicate `@rattle//library/core` dependencies from library `BUILD.bazel` targets and removed the unproved `chacha20_bench_unproved` target from `bench/BUILD.bazel`.
 - Updated `bench/src/main.rt` to cross-check all three verified tiers across a 1599-byte buffer spanning `u32` counter wraparound (`0xffff_fff9`) and report overflow-free microsecond-resolution throughput in GiB/s.
