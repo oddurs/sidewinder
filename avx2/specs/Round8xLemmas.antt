@@ -1,0 +1,431 @@
+-- Frame-slot memory combinators and 8-block vertical double-round proof for `Kernel8x`.
+--
+-- Proves that executing `double_round_8x_code` in RattleAssembly performs one RFC 8439 ChaCha20
+-- double-round simultaneously across all 8 vertical lanes (blocks 0..7) in ymm0..ymm15, reading
+-- rotate masks from stack slots 1..2 and spilling only ymm0 to stack slot 0.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel8x use
+    col_round_8x_code, diag_round_8x_code, double_round_8x_code, hr_c1, hr_c2, hr_c3, hr_c4,
+    hr_c5, hr_c6
+from Rattle.chacha20_avx2.specs.RoundLemmas use
+    qr_vec_lanes, step_pure, v_add, v_rotl, v_shufb, v_xor
+from Rattle.chacha20_avx2.specs.VectorLemmas use rot16_val, rot8_val
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    Words, column_round, diagonal_round, double_round, quarter_round
+from RattleAssembly.Calls use area, area_at
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    at, rsp as m_rsp, vmovdqu, vpaddd, vpshufb, ymm0
+from RattleAssembly.Mnemonics.Places use vector
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lanes, joined-lt
+from RattleAssembly.Proofs.Running use
+    Block, Contents, Job, areas_in, stored, with_area, within
+from RattleAssembly.State use Registers, joined, lane, rsp, set_vector, size32, size64
+from RattleAssembly.Vector use bits256
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## 1. Stack-frame slot abstraction (`frame` = area 3, size64, count 128, base = rsp0 - 1024)
+-- With `rsp = rsp0 - 776 = (rsp0 - 1024) + 8 * 31`, 32-byte slot `slot` (0..20) sits at
+-- `[rsp + 32 * slot]`, which is 4 consecutive u64 elements at indices `31 + 4 * slot + (0..3)`.
+
+abbrev pub FrameArea : Job → ℕ → Type 0
+FrameArea it rsp0 =
+    (area_at (areas_in it) 3 ≡ area (rsp0 - 1024) size64 128 true)
+    × 1024 ≤ rsp0
+    × rsp0 < 2 ^ 64
+
+abbrev pub FrameSlot : (ℕ → ℕ) → (slot val : ℕ) → Type 0
+FrameSlot f slot val =
+    (k : ℕ) → k < 4 → f (31 + 4 * slot + k) ≡ lane size64 k val
+
+pub joined64_lanes_eq : (v : ℕ) → v < 2 ^ 256
+    → joined size64 4 (λ k. lane size64 k v) ≡ v
+joined64_lanes_eq v hv =
+    let jl = joined-lanes size64 0 4 v in
+    let eq0 : joined size64 4 (λ k. lane size64 k v)
+              ≡ joined size64 4 (λ k. lane size64 (0 + k) v) =
+      joined-cong size64 4 _ _ (λ k _. ap (λ i. lane size64 i v) omega) in
+    eq0 ∙ jl ∙ omega (mod-eq_of_lt hv)
+
+pub load_frame_slot : (f : ℕ → ℕ) (slot val : ℕ)
+    → FrameSlot f slot val
+    → val < 2 ^ 256
+    → joined size64 4 (λ k. f (31 + 4 * slot + k)) ≡ val
+load_frame_slot f slot val hslot hlt =
+    joined-cong size64 4 _ _ hslot ∙ joined64_lanes_eq val hlt
+
+pub store_frame_slot_same : (f : ℕ → ℕ) (slot val : ℕ)
+    → FrameSlot (stored size64 (31 + 4 * slot) 4 val f) slot val
+unfolding stored
+store_frame_slot_same f slot val k hk =
+    let idx = 31 + 4 * slot + k in
+    let hsub : idx - (31 + 4 * slot) ≡ k = omega in
+    let hl : 31 + 4 * slot ≤ idx = omega in
+    let hr : idx < 31 + 4 * slot + 4 = omega in
+    grind_qf only (hsub, hl, hr)
+
+pub store_frame_slot_other : (f : ℕ → ℕ) (slot other val w : ℕ)
+    → (other ≡ slot → ⊥)
+    → FrameSlot f other w
+    → FrameSlot (stored size64 (31 + 4 * slot) 4 val f) other w
+unfolding stored
+store_frame_slot_other f slot other val w neq hother k hk =
+    let hne : 31 + 4 * other + k < 31 + 4 * slot ⊎ 31 + 4 * slot + 4 ≤ 31 + 4 * other + k =
+      omega (neq) in
+    let keep : stored size64 (31 + 4 * slot) 4 val f (31 + 4 * other + k)
+               ≡ f (31 + 4 * other + k) =
+      unfold stored in (grind_qf only hne) in
+    keep ∙ hother k hk
+
+-- Reusable `Block` combinators for stack-frame instructions at `[rsp + 32 * slot]`.
+
+pub block_store_slot : (it : Job) (rsp0 slot r : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → slot ≤ 20
+    → Block it rest s (with_area 3 (stored size64 (31 + 4 * slot) 4 (s.vector r) (c 3)) c)
+    → Block it (vmovdqu (at m_rsp (32 * slot)) (vector bits256 r) ∷ rest) s c
+block_store_slot it rsp0 slot r rest s c hf hrsp hslot next =
+    within 3 (31 + 4 * slot)
+      (rw hf.0 (rw hrsp omega, omega, refl))
+      (rw hf.0 next)
+
+pub block_load_slot : (it : Job) (rsp0 slot r val : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → slot ≤ 20
+    → FrameSlot (c 3) slot val
+    → val < 2 ^ 256
+    → Block it rest (set_vector r val s) c
+    → Block it (vmovdqu (vector bits256 r) (at m_rsp (32 * slot)) ∷ rest) s c
+block_load_slot it rsp0 slot r val rest s c hf hrsp hslot hval hlt next =
+    let eq_ld = load_frame_slot (c 3) slot val hval hlt in
+    within 3 (31 + 4 * slot)
+      (rw hf.0 (rw hrsp omega, omega, refl))
+      (rw hf.0 (rw eq_ld next))
+
+pub block_vpshufb_slot : (it : Job) (rsp0 slot r val : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → slot ≤ 20
+    → FrameSlot (c 3) slot val
+    → val < 2 ^ 256
+    → Block it rest (set_vector r (v_shufb (s.vector r) val) s) c
+    → Block it (vpshufb (vector bits256 r) (vector bits256 r) (at m_rsp (32 * slot)) ∷ rest) s c
+block_vpshufb_slot it rsp0 slot r val rest s c hf hrsp hslot hval hlt next =
+    let eq_ld = load_frame_slot (c 3) slot val hval hlt in
+    within 3 (31 + 4 * slot)
+      (rw hf.0 (rw hrsp omega, omega, refl))
+      (rw hf.0 (rw eq_ld next))
+
+pub block_vpaddd_slot : (it : Job) (rsp0 slot r val : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → slot ≤ 20
+    → FrameSlot (c 3) slot val
+    → val < 2 ^ 256
+    → Block it rest (set_vector r (v_add (s.vector r) val) s) c
+    → Block it (vpaddd (vector bits256 r) (vector bits256 r) (at m_rsp (32 * slot)) ∷ rest) s c
+block_vpaddd_slot it rsp0 slot r val rest s c hf hrsp hslot hval hlt next =
+    let eq_ld = load_frame_slot (c 3) slot val hval hlt in
+    within 3 (31 + 4 * slot)
+      (rw hf.0 (rw hrsp omega, omega, refl))
+      (rw hf.0 (rw eq_ld next))
+
+-- ## 2. Vertical 8-block state predicate
+
+pub record HasVert (s : Registers) (ws : ℕ → Words) : Type 0 where
+  pub v0  : (k : ℕ) → k < 8 → lane size32 k (s.vector 0)  ≡ (ws k).w0
+  pub v1  : (k : ℕ) → k < 8 → lane size32 k (s.vector 1)  ≡ (ws k).w1
+  pub v2  : (k : ℕ) → k < 8 → lane size32 k (s.vector 2)  ≡ (ws k).w2
+  pub v3  : (k : ℕ) → k < 8 → lane size32 k (s.vector 3)  ≡ (ws k).w3
+  pub v4  : (k : ℕ) → k < 8 → lane size32 k (s.vector 4)  ≡ (ws k).w4
+  pub v5  : (k : ℕ) → k < 8 → lane size32 k (s.vector 5)  ≡ (ws k).w5
+  pub v6  : (k : ℕ) → k < 8 → lane size32 k (s.vector 6)  ≡ (ws k).w6
+  pub v7  : (k : ℕ) → k < 8 → lane size32 k (s.vector 7)  ≡ (ws k).w7
+  pub v8  : (k : ℕ) → k < 8 → lane size32 k (s.vector 8)  ≡ (ws k).w8
+  pub v9  : (k : ℕ) → k < 8 → lane size32 k (s.vector 9)  ≡ (ws k).w9
+  pub v10 : (k : ℕ) → k < 8 → lane size32 k (s.vector 10) ≡ (ws k).w10
+  pub v11 : (k : ℕ) → k < 8 → lane size32 k (s.vector 11) ≡ (ws k).w11
+  pub v12 : (k : ℕ) → k < 8 → lane size32 k (s.vector 12) ≡ (ws k).w12
+  pub v13 : (k : ℕ) → k < 8 → lane size32 k (s.vector 13) ≡ (ws k).w13
+  pub v14 : (k : ℕ) → k < 8 → lane size32 k (s.vector 14) ≡ (ws k).w14
+  pub v15 : (k : ℕ) → k < 8 → lane size32 k (s.vector 15) ≡ (ws k).w15
+  pub b4 : s.vector 4 < 2 ^ 256
+  pub b5 : s.vector 5 < 2 ^ 256
+
+pub rot16_val_lt : rot16_val < 2 ^ 256
+rot16_val_lt = omega
+
+pub rot8_val_lt : rot8_val < 2 ^ 256
+rot8_val_lt = omega
+
+-- Pure vector-level output of one quarter-round on 4 vectors `(va, vb, vc, vd)`.
+abbrev qr_vert : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ × ℕ
+qr_vert va vb vc vd =
+    let a1 = v_add va vb in
+    let d1 = v_shufb (v_xor vd a1) rot16_val in
+    let c1 = v_add vc d1 in
+    let b1 = v_rotl (v_xor vb c1) 12 20 in
+    let a2 = v_add a1 b1 in
+    let d2 = v_shufb (v_xor d1 a2) rot8_val in
+    let c2 = v_add c1 d2 in
+    let b2 = v_rotl (v_xor b1 c2) 7 25 in
+    (a2, b2, c2, d2)
+
+qr_vert_lane : (va vb vc vd a b c d k : ℕ) → k < 8
+    → lane size32 k va ≡ a
+    → lane size32 k vb ≡ b
+    → lane size32 k vc ≡ c
+    → lane size32 k vd ≡ d
+    → let q = qr_vert va vb vc vd in
+      let r = quarter_round a b c d in
+      (lane size32 k q.0 ≡ r.0)
+      × (lane size32 k q.1 ≡ r.1)
+      × (lane size32 k q.2 ≡ r.2)
+      × (lane size32 k q.3 ≡ r.3)
+qr_vert_lane va vb vc vd a b c d k hk ha hb hc hd =
+    let p = qr_vec_lanes va vb vc vd rot16_val rot8_val k hk refl refl
+            ∙ (λ i. quarter_round (ha i) (hb i) (hc i) (hd i)) in
+    (ap (λ x. x.0) p, ap (λ x. x.1) p, ap (λ x. x.2) p, ap (λ x. x.3) p)
+
+-- ## 3. Column round on `Block`
+
+pub block_col_round_8x : (it : Job) (rsp0 : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → FrameSlot (c 3) 1 rot16_val
+    → FrameSlot (c 3) 2 rot8_val
+    → HasVert s ws
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. column_round (ws k))
+        → s'.general ≡ s.general
+        → s'.flags ≡ s.flags
+        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → FrameSlot (c 3) slot w → FrameSlot (c' 3) slot w)
+        → Block it rest s' c')
+    → Block it (col_round_8x_code ++ rest) s c
+block_col_round_8x it rsp0 rest s c ws hf hrsp hm16 hm8 hv cont =
+    let r11 = hr_c6 4 8 12 5 9 6 10 7 11 15 ++ [ vmovdqu ymm0 (at m_rsp 0) ] ++ rest in
+    let r10 = vmovdqu (at m_rsp 0) ymm0 ∷ r11 in
+    let r9  = vpshufb (vector bits256 12) (vector bits256 12) (at m_rsp 64) ∷ r10 in
+    let r8  = hr_c5 12 9 13 10 14 15 ++ [ vpshufb (vector bits256 15) (vector bits256 15) (at m_rsp 64) ] ++ r9 in
+    let r7  = vpshufb (vector bits256 14) (vector bits256 14) (at m_rsp 64) ∷ r8 in
+    let r6  = hr_c4 4 5 13 6 14 7 ++ [ vpshufb (vector bits256 13) (vector bits256 13) (at m_rsp 64) ] ++ r7 in
+    let r5  = hr_c3 4 8 5 9 6 10 14 7 11 15 ++ [ vmovdqu ymm0 (at m_rsp 0) ] ++ r6 in
+    let r4  = vmovdqu (at m_rsp 0) ymm0 ∷ r5 in
+    let r3  = vpshufb (vector bits256 15) (vector bits256 15) (at m_rsp 32) ∷ r4 in
+    let r2  = hr_c2 8 12 9 13 14 15 ++ [ vpshufb (vector bits256 14) (vector bits256 14) (at m_rsp 32) ] ++ r3 in
+    let r1  = vpshufb (vector bits256 13) (vector bits256 13) (at m_rsp 32) ∷ r2 in
+    let s1 = step_pure (hr_c1 4 12 5 13 6 7) s in
+    block_vpshufb_slot it rsp0 1 12 rot16_val r1 s1 c hf hrsp omega hm16 rot16_val_lt (
+      let s2 = set_vector 12 (v_shufb (s1.vector 12) rot16_val) s1 in
+      block_vpshufb_slot it rsp0 1 13 rot16_val r2 s2 c hf hrsp omega hm16 rot16_val_lt (
+        let s3 = step_pure (hr_c2 8 12 9 13 14 15) (set_vector 13 (v_shufb (s2.vector 13) rot16_val) s2) in
+        block_vpshufb_slot it rsp0 1 14 rot16_val r3 s3 c hf hrsp omega hm16 rot16_val_lt (
+          let s4 = set_vector 14 (v_shufb (s3.vector 14) rot16_val) s3 in
+          block_vpshufb_slot it rsp0 1 15 rot16_val r4 s4 c hf hrsp omega hm16 rot16_val_lt (
+            let s5 = set_vector 15 (v_shufb (s4.vector 15) rot16_val) s4 in
+            let c1 = with_area 3 (stored size64 31 4 (s5.vector 0) (c 3)) c in
+            let hm8_1 : FrameSlot (c1 3) 2 rot8_val =
+              store_frame_slot_other (c 3) 0 2 (s5.vector 0) rot8_val omega hm8 in
+            let hs0_1 : FrameSlot (c1 3) 0 (s5.vector 0) =
+              store_frame_slot_same (c 3) 0 (s5.vector 0) in
+            let s5_0_lt : s5.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
+            block_store_slot it rsp0 0 0 r5 s5 c hf hrsp omega (
+              let s6 = step_pure (hr_c3 4 8 5 9 6 10 14 7 11 15) s5 in
+              block_load_slot it rsp0 0 0 (s5.vector 0) r6 s6 c1 hf hrsp omega hs0_1 s5_0_lt (
+                let s7 = step_pure (hr_c4 4 5 13 6 14 7) (set_vector 0 (s5.vector 0) s6) in
+                block_vpshufb_slot it rsp0 2 13 rot8_val r7 s7 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                  let s8 = set_vector 13 (v_shufb (s7.vector 13) rot8_val) s7 in
+                  block_vpshufb_slot it rsp0 2 14 rot8_val r8 s8 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                    let s9 = step_pure (hr_c5 12 9 13 10 14 15) (set_vector 14 (v_shufb (s8.vector 14) rot8_val) s8) in
+                    block_vpshufb_slot it rsp0 2 15 rot8_val r9 s9 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                      let s10 = set_vector 15 (v_shufb (s9.vector 15) rot8_val) s9 in
+                      block_vpshufb_slot it rsp0 2 12 rot8_val r10 s10 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                        let s11 = set_vector 12 (v_shufb (s10.vector 12) rot8_val) s10 in
+                        let c2 = with_area 3 (stored size64 31 4 (s11.vector 0) (c1 3)) c1 in
+                        let hs0_2 : FrameSlot (c2 3) 0 (s11.vector 0) =
+                          store_frame_slot_same (c1 3) 0 (s11.vector 0) in
+                        let s11_0_lt : s11.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
+                        block_store_slot it rsp0 0 0 r11 s11 c1 hf hrsp omega (
+                          let s12 = step_pure (hr_c6 4 8 12 5 9 6 10 7 11 15) s11 in
+                          block_load_slot it rsp0 0 0 (s11.vector 0) rest s12 c2 hf hrsp omega hs0_2 s11_0_lt (
+                            let q0 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 0) (s.vector 4) (s.vector 8) (s.vector 12)
+                                       (ws k).w0 (ws k).w4 (ws k).w8 (ws k).w12 k hk
+                                       (hv.v0 k hk) (hv.v4 k hk) (hv.v8 k hk) (hv.v12 k hk) in
+                            let q1 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 1) (s.vector 5) (s.vector 9) (s.vector 13)
+                                       (ws k).w1 (ws k).w5 (ws k).w9 (ws k).w13 k hk
+                                       (hv.v1 k hk) (hv.v5 k hk) (hv.v9 k hk) (hv.v13 k hk) in
+                            let q2 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 2) (s.vector 6) (s.vector 10) (s.vector 14)
+                                       (ws k).w2 (ws k).w6 (ws k).w10 (ws k).w14 k hk
+                                       (hv.v2 k hk) (hv.v6 k hk) (hv.v10 k hk) (hv.v14 k hk) in
+                            let q3 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 3) (s.vector 7) (s.vector 11) (s.vector 15)
+                                       (ws k).w3 (ws k).w7 (ws k).w11 (ws k).w15 k hk
+                                       (hv.v3 k hk) (hv.v7 k hk) (hv.v11 k hk) (hv.v15 k hk) in
+                            let hv' : HasVert (set_vector 0 (s11.vector 0) s12) (λ k. column_round (ws k)) = record {
+                              v0  = λ k hk. (q0 k hk).0;
+                              v1  = λ k hk. (q1 k hk).0;
+                              v2  = λ k hk. (q2 k hk).0;
+                              v3  = λ k hk. (q3 k hk).0;
+                              v4  = λ k hk. (q0 k hk).1;
+                              v5  = λ k hk. (q1 k hk).1;
+                              v6  = λ k hk. (q2 k hk).1;
+                              v7  = λ k hk. (q3 k hk).1;
+                              v8  = λ k hk. (q0 k hk).2;
+                              v9  = λ k hk. (q1 k hk).2;
+                              v10 = λ k hk. (q2 k hk).2;
+                              v11 = λ k hk. (q3 k hk).2;
+                              v12 = λ k hk. (q0 k hk).3;
+                              v13 = λ k hk. (q1 k hk).3;
+                              v14 = λ k hk. (q2 k hk).3;
+                              v15 = λ k hk. (q3 k hk).3;
+                              b4 = joined-lt size32 8 _;
+                              b5 = joined-lt size32 8 _;
+                            } in
+                            cont _ c2 hv' refl refl
+                              (λ a hne. grind_qf only hne)
+                              (λ slot w hge hs.
+                                store_frame_slot_other (c1 3) 0 slot _ w omega
+                                  (store_frame_slot_other (c 3) 0 slot _ w omega hs))))))))))))))
+
+-- ## 4. Diagonal round on `Block`
+
+pub block_diag_round_8x : (it : Job) (rsp0 : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → FrameSlot (c 3) 1 rot16_val
+    → FrameSlot (c 3) 2 rot8_val
+    → HasVert s ws
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. diagonal_round (ws k))
+        → s'.general ≡ s.general
+        → s'.flags ≡ s.flags
+        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → FrameSlot (c 3) slot w → FrameSlot (c' 3) slot w)
+        → Block it rest s' c')
+    → Block it (diag_round_8x_code ++ rest) s c
+block_diag_round_8x it rsp0 rest s c ws hf hrsp hm16 hm8 hv cont =
+    let r11 = hr_c6 5 10 15 6 11 7 8 4 9 14 ++ [ vmovdqu ymm0 (at m_rsp 0) ] ++ rest in
+    let r10 = vmovdqu (at m_rsp 0) ymm0 ∷ r11 in
+    let r9  = vpshufb (vector bits256 15) (vector bits256 15) (at m_rsp 64) ∷ r10 in
+    let r8  = hr_c5 15 11 12 8 13 14 ++ [ vpshufb (vector bits256 14) (vector bits256 14) (at m_rsp 64) ] ++ r9 in
+    let r7  = vpshufb (vector bits256 13) (vector bits256 13) (at m_rsp 64) ∷ r8 in
+    let r6  = hr_c4 5 6 12 7 13 4 ++ [ vpshufb (vector bits256 12) (vector bits256 12) (at m_rsp 64) ] ++ r7 in
+    let r5  = hr_c3 5 10 6 11 7 8 13 4 9 14 ++ [ vmovdqu ymm0 (at m_rsp 0) ] ++ r6 in
+    let r4  = vmovdqu (at m_rsp 0) ymm0 ∷ r5 in
+    let r3  = vpshufb (vector bits256 14) (vector bits256 14) (at m_rsp 32) ∷ r4 in
+    let r2  = hr_c2 10 15 11 12 13 14 ++ [ vpshufb (vector bits256 13) (vector bits256 13) (at m_rsp 32) ] ++ r3 in
+    let r1  = vpshufb (vector bits256 12) (vector bits256 12) (at m_rsp 32) ∷ r2 in
+    let s1 = step_pure (hr_c1 5 15 6 12 7 4) s in
+    block_vpshufb_slot it rsp0 1 15 rot16_val r1 s1 c hf hrsp omega hm16 rot16_val_lt (
+      let s2 = set_vector 15 (v_shufb (s1.vector 15) rot16_val) s1 in
+      block_vpshufb_slot it rsp0 1 12 rot16_val r2 s2 c hf hrsp omega hm16 rot16_val_lt (
+        let s3 = step_pure (hr_c2 10 15 11 12 13 14) (set_vector 12 (v_shufb (s2.vector 12) rot16_val) s2) in
+        block_vpshufb_slot it rsp0 1 13 rot16_val r3 s3 c hf hrsp omega hm16 rot16_val_lt (
+          let s4 = set_vector 13 (v_shufb (s3.vector 13) rot16_val) s3 in
+          block_vpshufb_slot it rsp0 1 14 rot16_val r4 s4 c hf hrsp omega hm16 rot16_val_lt (
+            let s5 = set_vector 14 (v_shufb (s4.vector 14) rot16_val) s4 in
+            let c1 = with_area 3 (stored size64 31 4 (s5.vector 0) (c 3)) c in
+            let hm8_1 : FrameSlot (c1 3) 2 rot8_val =
+              store_frame_slot_other (c 3) 0 2 (s5.vector 0) rot8_val omega hm8 in
+            let hs0_1 : FrameSlot (c1 3) 0 (s5.vector 0) =
+              store_frame_slot_same (c 3) 0 (s5.vector 0) in
+            let s5_0_lt : s5.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
+            block_store_slot it rsp0 0 0 r5 s5 c hf hrsp omega (
+              let s6 = step_pure (hr_c3 5 10 6 11 7 8 13 4 9 14) s5 in
+              block_load_slot it rsp0 0 0 (s5.vector 0) r6 s6 c1 hf hrsp omega hs0_1 s5_0_lt (
+                let s7 = step_pure (hr_c4 5 6 12 7 13 4) (set_vector 0 (s5.vector 0) s6) in
+                block_vpshufb_slot it rsp0 2 12 rot8_val r7 s7 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                  let s8 = set_vector 12 (v_shufb (s7.vector 12) rot8_val) s7 in
+                  block_vpshufb_slot it rsp0 2 13 rot8_val r8 s8 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                    let s9 = step_pure (hr_c5 15 11 12 8 13 14) (set_vector 13 (v_shufb (s8.vector 13) rot8_val) s8) in
+                    block_vpshufb_slot it rsp0 2 14 rot8_val r9 s9 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                      let s10 = set_vector 14 (v_shufb (s9.vector 14) rot8_val) s9 in
+                      block_vpshufb_slot it rsp0 2 15 rot8_val r10 s10 c1 hf hrsp omega hm8_1 rot8_val_lt (
+                        let s11 = set_vector 15 (v_shufb (s10.vector 15) rot8_val) s10 in
+                        let c2 = with_area 3 (stored size64 31 4 (s11.vector 0) (c1 3)) c1 in
+                        let hs0_2 : FrameSlot (c2 3) 0 (s11.vector 0) =
+                          store_frame_slot_same (c1 3) 0 (s11.vector 0) in
+                        let s11_0_lt : s11.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
+                        block_store_slot it rsp0 0 0 r11 s11 c1 hf hrsp omega (
+                          let s12 = step_pure (hr_c6 5 10 15 6 11 7 8 4 9 14) s11 in
+                          block_load_slot it rsp0 0 0 (s11.vector 0) rest s12 c2 hf hrsp omega hs0_2 s11_0_lt (
+                            let q0 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 0) (s.vector 5) (s.vector 10) (s.vector 15)
+                                       (ws k).w0 (ws k).w5 (ws k).w10 (ws k).w15 k hk
+                                       (hv.v0 k hk) (hv.v5 k hk) (hv.v10 k hk) (hv.v15 k hk) in
+                            let q1 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 1) (s.vector 6) (s.vector 11) (s.vector 12)
+                                       (ws k).w1 (ws k).w6 (ws k).w11 (ws k).w12 k hk
+                                       (hv.v1 k hk) (hv.v6 k hk) (hv.v11 k hk) (hv.v12 k hk) in
+                            let q2 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 2) (s.vector 7) (s.vector 8) (s.vector 13)
+                                       (ws k).w2 (ws k).w7 (ws k).w8 (ws k).w13 k hk
+                                       (hv.v2 k hk) (hv.v7 k hk) (hv.v8 k hk) (hv.v13 k hk) in
+                            let q3 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 3) (s.vector 4) (s.vector 9) (s.vector 14)
+                                       (ws k).w3 (ws k).w4 (ws k).w9 (ws k).w14 k hk
+                                       (hv.v3 k hk) (hv.v4 k hk) (hv.v9 k hk) (hv.v14 k hk) in
+                            let hv' : HasVert (set_vector 0 (s11.vector 0) s12) (λ k. diagonal_round (ws k)) = record {
+                              v0  = λ k hk. (q0 k hk).0;
+                              v1  = λ k hk. (q1 k hk).0;
+                              v2  = λ k hk. (q2 k hk).0;
+                              v3  = λ k hk. (q3 k hk).0;
+                              v4  = λ k hk. (q3 k hk).1;
+                              v5  = λ k hk. (q0 k hk).1;
+                              v6  = λ k hk. (q1 k hk).1;
+                              v7  = λ k hk. (q2 k hk).1;
+                              v8  = λ k hk. (q2 k hk).2;
+                              v9  = λ k hk. (q3 k hk).2;
+                              v10 = λ k hk. (q0 k hk).2;
+                              v11 = λ k hk. (q1 k hk).2;
+                              v12 = λ k hk. (q1 k hk).3;
+                              v13 = λ k hk. (q2 k hk).3;
+                              v14 = λ k hk. (q3 k hk).3;
+                              v15 = λ k hk. (q0 k hk).3;
+                              b4 = joined-lt size32 8 _;
+                              b5 = joined-lt size32 8 _;
+                            } in
+                            cont _ c2 hv' refl refl
+                              (λ a hne. grind_qf only hne)
+                              (λ slot w hge hs.
+                                store_frame_slot_other (c1 3) 0 slot _ w omega
+                                  (store_frame_slot_other (c 3) 0 slot _ w omega hs))))))))))))))
+
+-- ## 5. Full 8-block vertical double-round on `Block`
+
+pub block_double_round_8x : (it : Job) (rsp0 : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameArea it rsp0
+    → s.general rsp ≡ rsp0 - 776
+    → FrameSlot (c 3) 1 rot16_val
+    → FrameSlot (c 3) 2 rot8_val
+    → HasVert s ws
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. double_round (ws k))
+        → s'.general ≡ s.general
+        → s'.flags ≡ s.flags
+        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → FrameSlot (c 3) slot w → FrameSlot (c' 3) slot w)
+        → Block it rest s' c')
+    → Block it (double_round_8x_code ++ rest) s c
+block_double_round_8x it rsp0 rest s c ws hf hrsp hm16 hm8 hv cont =
+    block_col_round_8x it rsp0 (diag_round_8x_code ++ rest) s c ws hf hrsp hm16 hm8 hv
+      (λ s1 c1 hv1 hg1 hfl1 hca1 hfs1.
+        block_diag_round_8x it rsp0 rest s1 c1 (λ k. column_round (ws k)) hf
+          (rw hg1 hrsp)
+          (hfs1 1 rot16_val omega hm16)
+          (hfs1 2 rot8_val omega hm8)
+          hv1
+          (λ s2 c2 hv2 hg2 hfl2 hca2 hfs2.
+            cont s2 c2 hv2 (hg2 ∙ hg1) (hfl2 ∙ hfl1)
+              (λ a hne. hca2 a hne ∙ hca1 a hne)
+              (λ slot w hge hs. hfs2 slot w hge (hfs1 slot w hge hs))))

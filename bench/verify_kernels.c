@@ -2,9 +2,9 @@
  * Silicon verification and benchmark harness for assembled AVX2 ChaCha20 machine-code kernels.
  *
  * Usage:
- *   verify_kernels <kernel2x.bin> <kernel6x.bin> [--bench]
+ *   verify_kernels <kernel2x.bin> <kernel6x.bin> <kernel8x.bin> [--bench]
  *
- * Checks both assembled kernels against RFC 8439 reference scalar ChaCha20, OpenSSL EVP_chacha20,
+ * Checks all assembled kernels against RFC 8439 reference scalar ChaCha20, OpenSSL EVP_chacha20,
  * 32-bit counter wraparound, involutivity, and 64-byte leading/trailing canary guards.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -125,7 +125,7 @@ static int check_kernel(const char *name, chacha20_fn fn, size_t stride) {
 
     /* 1. RFC 8439 §2.3.2 block check + canary guard on leading/trailing 64 bytes. */
     const size_t canary = 64;
-    size_t max_len = 65664;
+    size_t max_len = (65536u / stride) * stride;
     uint8_t *raw_buf = malloc(max_len + 2 * canary);
     uint8_t *ref_buf = malloc(max_len);
     uint8_t *orig_buf = malloc(max_len);
@@ -149,11 +149,11 @@ static int check_kernel(const char *name, chacha20_fn fn, size_t stride) {
         }
     }
 
-    /* 2. Sweep multiples of stride from 0..2304 plus 65664, testing normal and u32-wrap counters. */
-    const uint32_t counters[3] = {0u, 1u, 0xfffffffbu};
+    /* 2. Sweep multiples of stride from 0..2560 plus ~64 KiB, testing normal and u32-wrap counters. */
+    const uint32_t counters[4] = {0u, 1u, 0xfffffffbu, 0xfffffffcu};
     size_t sizes[10];
     size_t nsizes = 0;
-    for (size_t n = 0; n <= 2304 && nsizes < 9; n += stride) {
+    for (size_t n = 0; n <= 2560 && nsizes < 9; n += stride) {
         sizes[nsizes++] = n;
     }
     sizes[nsizes++] = max_len;
@@ -168,7 +168,7 @@ static int check_kernel(const char *name, chacha20_fn fn, size_t stride) {
 
     for (size_t si = 0; si < nsizes; si++) {
         size_t n = sizes[si];
-        for (int ci = 0; ci < 3; ci++) {
+        for (int ci = 0; ci < 4; ci++) {
             uint32_t ctr = counters[ci];
             memset(raw_buf, 0xa5, n + 2 * canary);
             uint8_t *buf = raw_buf + canary;
@@ -191,7 +191,7 @@ static int check_kernel(const char *name, chacha20_fn fn, size_t stride) {
 #ifdef HAVE_OPENSSL
             /* OpenSSL carries 32-bit counter overflow into word 13; compare when no wrap occurs. */
             if (ctr < 0xffff0000u) {
-                uint8_t ossl_buf[2304];
+                uint8_t ossl_buf[2560];
                 if (n <= sizeof(ossl_buf)) {
                     memcpy(ossl_buf, orig_buf, n);
                     uint8_t iv[16];
@@ -258,21 +258,23 @@ static void bench_kernel(const char *name, chacha20_fn fn, size_t stride) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <kernel2x.bin> <kernel6x.bin> [--bench]\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <kernel2x.bin> <kernel6x.bin> <kernel8x.bin> [--bench]\n", argv[0]);
         return 2;
     }
-    int do_bench = (argc >= 4 && strcmp(argv[3], "--bench") == 0);
+    int do_bench = (argc >= 5 && strcmp(argv[4], "--bench") == 0);
 
-    size_t sz2 = 0, sz6 = 0;
+    size_t sz2 = 0, sz6 = 0, sz8 = 0;
     void *m2 = load_kernel(argv[1], &sz2);
     void *m6 = load_kernel(argv[2], &sz6);
-    if (!m2 || !m6) {
+    void *m8 = load_kernel(argv[3], &sz8);
+    if (!m2 || !m6 || !m8) {
         return 1;
     }
 
     chacha20_fn k2 = (chacha20_fn)(uintptr_t)m2;
     chacha20_fn k6 = (chacha20_fn)(uintptr_t)m6;
+    chacha20_fn k8 = (chacha20_fn)(uintptr_t)m8;
 
     if (check_kernel("AVX2 2x", k2, 128) != 0) {
         return 1;
@@ -280,11 +282,16 @@ int main(int argc, char **argv) {
     if (check_kernel("AVX2 6x", k6, 384) != 0) {
         return 1;
     }
-    printf("Verified assembled AVX2 2x (%zu B) and AVX2 6x (%zu B) on silicon.\n", sz2, sz6);
+    if (check_kernel("AVX2 8x", k8, 512) != 0) {
+        return 1;
+    }
+    printf("Verified assembled AVX2 2x (%zu B), AVX2 6x (%zu B), and AVX2 8x (%zu B) on silicon.\n",
+           sz2, sz6, sz8);
 
     if (do_bench) {
         bench_kernel("RattleAssembly AVX2 2x:", k2, 128);
         bench_kernel("RattleAssembly AVX2 6x:", k6, 384);
+        bench_kernel("RattleAssembly AVX2 8x:", k8, 512);
     }
     return 0;
 }

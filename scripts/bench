@@ -47,13 +47,20 @@ if ! ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel6x.antt kernel6
   cat "$tmpdir/k6.err" >&2
   exit 1
 fi
+if ! ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel8x.antt kernel8x_bytes \
+  > "$tmpdir/k8.txt" 2>"$tmpdir/k8.err"; then
+  cat "$tmpdir/k8.err" >&2
+  exit 1
+fi
 
 python3 -c '
 import re, sys, pathlib
-for src, dst in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
-    nums = [int(x) for x in re.findall(r"\d+", pathlib.Path(src).read_text())]
-    pathlib.Path(dst).write_bytes(bytes(nums))
-' "$tmpdir/k2.txt" "$tmpdir/k2.bin" "$tmpdir/k6.txt" "$tmpdir/k6.bin"
+for i in range(1, len(sys.argv), 2):
+    nums = [int(x) for x in re.findall(r"\d+", pathlib.Path(sys.argv[i]).read_text())]
+    pathlib.Path(sys.argv[i + 1]).write_bytes(bytes(nums))
+' "$tmpdir/k2.txt" "$tmpdir/k2.bin" \
+  "$tmpdir/k6.txt" "$tmpdir/k6.bin" \
+  "$tmpdir/k8.txt" "$tmpdir/k8.bin"
 
 printf '=== Reference C / OpenSSL (200 MiB) ===\n'
 ./bench/ref_bench
@@ -62,6 +69,6 @@ printf '\n=== Verified RattleAssembly AVX2 (%s run(s), 200 MiB each) ===\n' "$ru
 i=1
 while [ "$i" -le "$runs" ]; do
   printf -- '-- run %d/%d --\n' "$i" "$runs"
-  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" --bench
+  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" "$tmpdir/k8.bin" --bench
   i=$((i + 1))
 done

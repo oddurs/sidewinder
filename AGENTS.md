@@ -23,7 +23,7 @@ ANTT_CACHE_DIR=/tmp/sidewinder-antt-cache .rattle/rattle/build/cargo/release/ant
 - All three implementation tiers (`scalar`, `simd8`, `avx2`) prove equivalence against the same RFC 8439 contract (`IsChaCha20Xor`) in `spec/specs/ChaCha20.antt`.
 - RFC 8439 §2.3 specifies a 32-bit block counter wrapping mod `2^32`. OpenSSL `EVP_chacha20` carries overflow into word 13 (the first nonce word); do not align the spec to OpenSSL overflow behavior.
 - Never weaken contracts, strengthen `requires`, add `axioms`, add `proved = False`, or leave holes in AnTT proofs to make a check pass.
-- Keep AVX2 kernels stack-free (zero spills) so `RattleAssembly.Body.Implements` verifies every instruction without stack frames.
+- Keep AVX2 kernel stack usage strictly inside `RattleAssembly.Calls.frame` (1024 B) and restore `rsp` and all callee-saved registers before `ret`, so `RattleAssembly.Body.Implements` verifies every instruction end-to-end.
 - See [docs/conventions.md](docs/conventions.md) for AnTT proof patterns, register layouts, and verification scope.
 
 ## Workflow
