@@ -30,18 +30,21 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 
 `./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 17 proof modules (350 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
 
-## Benchmarks (AMD Ryzen 5 5600X, 200 MiB)
+## Benchmarks (AMD Ryzen 5 5600X, 200 MiB, idle median of 3 runs)
 
 | Implementation | Throughput | Size | Verification status |
 | --- | ---: | ---: | --- |
-| C scalar (`gcc -O3`) | 0.51 GiB/s | — | Reference baseline |
-| RattleAssembly AVX2 2x (`Kernel.antt`) | 1.16 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
-| C AVX2 4x (`gcc -O3 -mavx2`) | 2.30 GiB/s | — | Reference baseline |
-| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.60 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
-| RattleAssembly AVX2 8x (`Kernel8x.antt`) | 3.24 GiB/s | 2295 B | Machine-checked (`Implements`, 0 holes) |
-| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 3.95 GiB/s | — | Reference baseline |
+| Rattle scalar (`chacha20_scalar`, O3) | 0.58 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
+| C scalar (`gcc -O3`) | 0.60 GiB/s | — | Reference baseline |
+| RattleAssembly AVX2 2x (`Kernel.antt`) | 1.20 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
+| Rattle `Simd<u32, 8>` (`chacha20_simd8`, O3) | 2.10 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
+| C AVX2 4x (`gcc -O3 -mavx2`) | 2.53 GiB/s | — | Reference baseline |
+| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.74 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
+| RattleAssembly AVX2 8x (`Kernel8x.antt`) | 3.45 GiB/s | 2295 B | Machine-checked (`Implements`, 0 holes) |
+| Rattle AVX2 `asm fn` (`chacha20_avx2`, O3) | 3.51 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsChaCha20Xor`) |
+| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.23 GiB/s | — | Reference baseline |
 
-Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`).
+Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`). The compiled whole-program O3 Rattle benchmark (`//bench:chacha20_bench`) cross-checks all three verified tiers byte-for-byte across a 1599-byte buffer spanning `u32` counter wraparound (`0xffff_fff9`) before timing 200 MiB per tier.
 
 ## Verification Scope
 

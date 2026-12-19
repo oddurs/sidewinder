@@ -6,7 +6,6 @@ rattle_library(
     deps = [
         "//scalar:chacha20_scalar",
         "//spec:chacha20_spec",
-        "@rattle//library/core",
     ],
 )
 

@@ -1,18 +1,239 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Rattle.chacha20_avx2.crate.assembly use chacha20_xor_avx2_6x, chacha20_xor_avx2_blocks
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.crate.assembly use
+    chacha20_xor_avx2_6x, chacha20_xor_avx2_8x, chacha20_xor_avx2_blocks
+from Rattle.chacha20_avx2.crate.needs use chacha20_xor-returns-goal
 from Rattle.chacha20_avx2.specs.Kernel6xProof use implements6x
+from Rattle.chacha20_avx2.specs.Kernel8xProof use implements8x
 from Rattle.chacha20_avx2.specs.KernelProof use implements
+from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, chacha20_block, keystream_byte
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
-from native.List use elements, lengths
+from Rattle.core.specs.Sequences.Slice use LendsBetween
+from native.Bits use bit_and-two-pow-sub-one
+from native.Decide use dec_lt
+from native.List use
+    drop, elements, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length,
+    length-append, length-drop, length-take_of_le, lengths, take
+from std.List use List, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic = (auto, with_elements, elements, lengths)
 
+pub chacha20_xor_avx2_8x-asm-by_hand {𝓁} : chacha20_xor_avx2_8x {𝓁}
+chacha20_xor_avx2_8x-asm-by_hand _ key counter nonce buf valid aligned =
+    implements8x key.now counter nonce.now buf.old valid aligned
+
 pub chacha20_xor_avx2_6x-asm-by_hand {𝓁} : chacha20_xor_avx2_6x {𝓁}
-chacha20_xor_avx2_6x-asm-by_hand _ key counter nonce data valid aligned =
-    implements6x key.now counter nonce.now data.old valid aligned
+chacha20_xor_avx2_6x-asm-by_hand _ key counter nonce buf valid aligned =
+    implements6x key.now counter nonce.now buf.old valid aligned
 
 pub chacha20_xor_avx2_blocks-asm-by_hand {𝓁} : chacha20_xor_avx2_blocks {𝓁}
-chacha20_xor_avx2_blocks-asm-by_hand _ key counter nonce data valid aligned =
-    implements key.now counter nonce.now data.old valid aligned
+chacha20_xor_avx2_blocks-asm-by_hand _ key counter nonce buf valid aligned =
+    implements key.now counter nonce.now buf.old valid aligned
+
+record PrefixDone (key nonce orig cur : List ℕ) (counter pos : ℕ) : Type 0 where
+  len_eq : length cur ≡ length orig
+  done : (i : ℕ) → i < pos
+      → get_or cur i 0 ≡ bit_xor (get_or orig i 0) (keystream_byte key counter nonce i)
+  todo : (i : ℕ) → pos ≤ i → i < length orig → get_or cur i 0 ≡ get_or orig i 0
+
+prefix_keep : {key nonce orig cur next : List ℕ} {counter pos pos' : ℕ}
+    → PrefixDone key nonce orig cur counter pos
+    → next ≡ cur
+    → pos' ≡ pos
+    → PrefixDone key nonce orig next counter pos'
+prefix_keep st eq_next eq_pos = record {
+  len_eq = ap length eq_next ∙ st.len_eq;
+  done = λ i hi. ap (λ l. get_or l i 0) eq_next ∙ st.done i (omega only (hi, eq_pos));
+  todo = λ i lo hi. ap (λ l. get_or l i 0) eq_next ∙ st.todo i (omega only (lo, eq_pos)) hi;
+}
+
+prefix_step : {key nonce orig cur next part_old part_new : List ℕ}
+    {counter start end sub_counter : ℕ}
+    → PrefixDone key nonce orig cur counter start
+    → start ≤ end
+    → end ≤ length orig
+    → start % 64 ≡ 0
+    → sub_counter ≡ (counter + start / 64) % 2 ^ 32
+    → LendsBetween (record { old = cur; new = next }) start end
+        (record { old = part_old; new = part_new })
+    → IsChaCha20Xor key sub_counter nonce part_old part_new
+    → PrefixDone key nonce orig next counter end
+prefix_step {key} {nonce} {orig} {cur} {next} {part_old} {part_new}
+    {counter} {start} {end} {sub_counter}
+    st h_le h_end h_align h_sub h_lends h_xor =
+    let prefix_part = take start (take end cur) in
+    let len_te : length (take end cur) ≡ end =
+        length-take_of_le end cur (omega only (st.len_eq, h_end)) in
+    let len_ts : length prefix_part ≡ start =
+        length-take_of_le start (take end cur) (omega only (len_te, h_le)) in
+    let len_po : length part_old ≡ end - start =
+        ap length h_lends.0
+        ∙ length-drop start (take end cur)
+        ∙ ap (λ n. n - start) len_te in
+    let len_pn : length part_new ≡ end - start = h_xor.0 ∙ len_po in
+    let len_left : length (prefix_part ++ part_new) ≡ end =
+        length-append prefix_part part_new ∙ omega only (len_ts, len_pn, h_le) in
+    let len_next : length next ≡ length orig =
+        ap length h_lends.1
+        ∙ length-append (prefix_part ++ part_new) (drop end cur)
+        ∙ ap (λ n. n + length (drop end cur)) len_left
+        ∙ ap (λ m. end + m) (length-drop end cur)
+        ∙ omega only (st.len_eq, h_end) in
+    record {
+      len_eq = len_next;
+      done = λ i hi. elim (dec_lt i start) [
+        | yes before ↦
+            ap (λ l. get_or l i 0) h_lends.1
+            ∙ get_or-append (prefix_part ++ part_new) (drop end cur) 0 i (omega only (hi, len_left))
+            ∙ get_or-append prefix_part part_new 0 i (omega only (before, len_ts))
+            ∙ get_or-take start (take end cur) i 0 before
+            ∙ get_or-take end cur i 0 hi
+            ∙ st.done i before
+        | no from_start ↦
+            let idx_eq : i - length prefix_part ≡ i - start = omega only len_ts in
+            let old_eq : get_or part_old (i - start) 0 ≡ get_or orig i 0 =
+                ap (λ l. get_or l (i - start) 0) h_lends.0
+                ∙ get_or-drop start (take end cur) (i - start) 0
+                ∙ ap (λ k. get_or (take end cur) k 0) (omega only from_start)
+                ∙ get_or-take end cur i 0 hi
+                ∙ st.todo i (omega only from_start) (omega only (hi, h_end)) in
+            let ctr_eq : (sub_counter + (i - start) / 64) % 2 ^ 32 ≡ (counter + i / 64) % 2 ^ 32 =
+                omega only (h_sub, h_align, from_start) in
+            let mod_eq : (i - start) % 64 ≡ i % 64 =
+                omega only (h_align, from_start) in
+            let ks_eq : keystream_byte key sub_counter nonce (i - start)
+                ≡ keystream_byte key counter nonce i =
+                λ t. get_or (chacha20_block key (ctr_eq t) nonce) (mod_eq t) 0 in
+            ap (λ l. get_or l i 0) h_lends.1
+            ∙ get_or-append (prefix_part ++ part_new) (drop end cur) 0 i (omega only (hi, len_left))
+            ∙ get_or-append_right prefix_part part_new 0 i (omega only (from_start, len_ts))
+            ∙ ap (λ k. get_or part_new k 0) idx_eq
+            ∙ h_xor.1 (i - start) (omega only (hi, from_start, len_po))
+            ∙ (λ t. bit_xor (old_eq t) (ks_eq t))
+      ];
+      todo = λ i lo hi.
+          ap (λ l. get_or l i 0) h_lends.1
+          ∙ get_or-append_right (prefix_part ++ part_new) (drop end cur) 0 i (omega only (lo, len_left))
+          ∙ ap (λ k. get_or (drop end cur) k 0) (omega only len_left)
+          ∙ get_or-drop end cur (i - end) 0
+          ∙ ap (λ k. get_or cur k 0) (omega only lo)
+          ∙ st.todo i (omega only (lo, h_le)) hi;
+    }
+
+pub chacha20_xor-returns {𝓁} : chacha20_xor-returns-goal {𝓁}
+chacha20_xor-returns known =
+    let key = known.args.key.now in
+    let ctr = known.args.counter in
+    let nonce = known.args.nonce.now in
+    let orig = known.args.data.old in
+    let len = known.len-len.result in
+    let len_eq : len ≡ length orig = known.len-len.ensures.value in
+    let bulk8 = known.bulk8.result in
+    let bulk6 = known.bulk6.result in
+    let done6 = known.done6.result in
+    let bulk2 = known.bulk2.result in
+    let done = known.done.result in
+    let st0 : PrefixDone key nonce orig orig ctr 0 = record {
+      len_eq = refl;
+      done = λ i hi. absurd (omega only hi);
+      todo = λ i _ _. refl;
+    } in
+    let st1 : PrefixDone key nonce orig known.if-bulk8-gt0.data ctr bulk8 =
+        elim known.if-bulk8-gt0.branch [
+          | inl w ↦
+              let lends : LendsBetween (record { old = orig; new = known.if-bulk8-gt0.data }) 0 bulk8
+                  (record { old = w.index.result.old; new = w.borrow.new }) =
+                  (w.index.ensures.value.0,
+                    w.data-is ∙ w.index.ensures.value.1
+                    ∙ ap (λ p. (take 0 (take bulk8 orig) ++ p) ++ drop bulk8 orig) w.end-value) in
+              prefix_step st0 (omega only) (omega only (known.bulk8.is, len_eq)) (omega only)
+                (omega only known.ranges.counter) lends w.chacha20_xor_avx2_8x.ensures.value
+          | inr w ↦
+              prefix_keep st0 w.data-is (omega only w.if-bulk8-gt0.is)
+        ] in
+    let st2 : PrefixDone key nonce orig known.if-bulk6-gt0.data ctr done6 =
+        elim known.if-bulk6-gt0.branch [
+          | inl w ↦
+              let blocks8_eq : w.blocks8.result ≡ (bulk8 / 64) % 2 ^ 32 =
+                  w.blocks8.is ∙ bit_and-two-pow-sub-one 32 (bulk8 / 64) in
+              let sub_ctr : w.wrapping_add.result ≡ (ctr + bulk8 / 64) % 2 ^ 32 =
+                  omega only (w.wrapping_add.ensures.low_bits, w.wrapping_add.range, blocks8_eq) in
+              let lends : LendsBetween
+                  (record { old = known.if-bulk8-gt0.data; new = known.if-bulk6-gt0.data })
+                  bulk8 done6
+                  (record { old = w.index-then-bulk6-gt0.result.old; new = w.borrow.new }) =
+                  (w.index-then-bulk6-gt0.ensures.value.0
+                    ∙ ap (λ e. drop bulk8 (take e known.if-bulk8-gt0.data)) (sym known.done6.is),
+                    w.data-is ∙ w.index-then-bulk6-gt0.ensures.value.1
+                    ∙ ap (λ p. (take bulk8 (take (bulk8 + bulk6) known.if-bulk8-gt0.data) ++ p)
+                                ++ drop (bulk8 + bulk6) known.if-bulk8-gt0.data) w.end-value
+                    ∙ ap (λ e. (take bulk8 (take e known.if-bulk8-gt0.data) ++ w.borrow.new)
+                                ++ drop e known.if-bulk8-gt0.data) (sym known.done6.is)) in
+              prefix_step st1 (omega only known.done6.is)
+                (omega only (known.bulk8.is, known.rem8.is, known.bulk6.is, known.done6.is, len_eq))
+                (omega only known.bulk8.is) sub_ctr lends w.chacha20_xor_avx2_6x.ensures.value
+          | inr w ↦
+              prefix_keep st1 w.data-is (omega only (known.done6.is, w.if-bulk6-gt0.is))
+        ] in
+    let st3 : PrefixDone key nonce orig known.if-bulk2-gt0.data ctr done =
+        elim known.if-bulk2-gt0.branch [
+          | inl w ↦
+              let blocks6_eq : w.blocks6.result ≡ (done6 / 64) % 2 ^ 32 =
+                  w.blocks6.is ∙ bit_and-two-pow-sub-one 32 (done6 / 64) in
+              let sub_ctr : w.wrapping_add-then-bulk2-gt0.result ≡ (ctr + done6 / 64) % 2 ^ 32 =
+                  omega only
+                    (w.wrapping_add-then-bulk2-gt0.ensures.low_bits,
+                      w.wrapping_add-then-bulk2-gt0.range, blocks6_eq) in
+              let lends : LendsBetween
+                  (record { old = known.if-bulk6-gt0.data; new = known.if-bulk2-gt0.data })
+                  done6 done
+                  (record { old = w.index-then-bulk2-gt0.result.old; new = w.borrow.new }) =
+                  (w.index-then-bulk2-gt0.ensures.value.0
+                    ∙ ap (λ e. drop done6 (take e known.if-bulk6-gt0.data)) (sym known.done.is),
+                    w.data-is ∙ w.index-then-bulk2-gt0.ensures.value.1
+                    ∙ ap (λ p. (take done6 (take (done6 + bulk2) known.if-bulk6-gt0.data) ++ p)
+                                ++ drop (done6 + bulk2) known.if-bulk6-gt0.data) w.end-value
+                    ∙ ap (λ e. (take done6 (take e known.if-bulk6-gt0.data) ++ w.borrow.new)
+                                ++ drop e known.if-bulk6-gt0.data) (sym known.done.is)) in
+              prefix_step st2 (omega only known.done.is)
+                (omega only
+                  (known.bulk8.is, known.rem8.is, known.bulk6.is, known.done6.is, known.rem6.is,
+                    known.bulk2.is, known.done.is, len_eq))
+                (omega only (known.bulk8.is, known.bulk6.is, known.done6.is))
+                sub_ctr lends w.chacha20_xor_avx2_blocks.ensures.value
+          | inr w ↦
+              prefix_keep st2 w.data-is (omega only (known.done.is, w.if-bulk2-gt0.is))
+        ] in
+    let st4 : PrefixDone key nonce orig known.if-done-len.data ctr len =
+        elim known.if-done-len.branch [
+          | inl w ↦
+              let blocks_done_eq : w.blocks_done.result ≡ (done / 64) % 2 ^ 32 =
+                  w.blocks_done.is ∙ bit_and-two-pow-sub-one 32 (done / 64) in
+              let sub_ctr : w.wrapping_add-then-done-len.result ≡ (ctr + done / 64) % 2 ^ 32 =
+                  omega only
+                    (w.wrapping_add-then-done-len.ensures.low_bits,
+                      w.wrapping_add-then-done-len.range, blocks_done_eq) in
+              let lends : LendsBetween
+                  (record { old = known.if-bulk2-gt0.data; new = known.if-done-len.data })
+                  done len
+                  (record { old = w.index-then-done-len.result.old; new = w.borrow.new }) =
+                  (w.index-then-done-len.ensures.value.0,
+                    w.data-is ∙ w.index-then-done-len.ensures.value.1
+                    ∙ ap (λ p. (take done (take len known.if-bulk2-gt0.data) ++ p)
+                                ++ drop len known.if-bulk2-gt0.data) w.end-value) in
+              prefix_step st3 (omega only w.if-done-len.is) (omega only len_eq)
+                (omega only (known.bulk8.is, known.bulk6.is, known.done6.is, known.bulk2.is, known.done.is))
+                sub_ctr lends w.chacha20_xor.ensures.value
+          | inr w ↦
+              prefix_keep st3 w.data-is
+                (omega only
+                  (known.bulk8.is, known.rem8.is, known.bulk6.is, known.done6.is, known.rem6.is,
+                    known.bulk2.is, known.done.is, w.if-done-len.is))
+        ] in
+    ( ap length known.end-data ∙ st4.len_eq
+    , λ i hi. ap (λ l. get_or l i 0) known.end-data ∙ st4.done i (omega only (hi, len_eq))
+    )

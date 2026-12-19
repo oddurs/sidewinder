@@ -1,7 +1,180 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_scalar.crate.needs use
+    chacha20_block_words-returns-goal, chacha20_block_words-rounds-preserved-goal,
+    chacha20_xor-blocks-preserved-goal, chacha20_xor-bytes-preserved-goal, read_le-returns-goal
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    add_words, chacha20_block, keystream_byte, of_little_endian, rounds
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
-from native.List use elements, lengths
+from native.Decide use dec_lt
+from native.List use
+    drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne,
+    get_or-set_same, length, length-set, lengths, set, take
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+take4_drop : (xs : List ℕ) (off : ℕ)
+    → off + 4 ≤ length xs
+    → take 4 (drop off xs)
+      ≡ [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0 ]
+take4_drop [] off h = absurd omega
+take4_drop (x ∷ rest) zero h =
+    elim rest as (λ r. 4 ≤ suc (length r) →
+        x ∷ take 3 r ≡ [ x, get_or r 0 0, get_or r 1 0, get_or r 2 0 ]) [
+      | [] ↦ λ h'. absurd omega
+      | y ∷ rest2 ↦ λ h'.
+        elim rest2 as (λ r2. 4 ≤ suc (suc (length r2)) →
+            x ∷ y ∷ take 2 r2 ≡ [ x, y, get_or r2 0 0, get_or r2 1 0 ]) [
+          | [] ↦ λ h''. absurd omega
+          | z ∷ rest3 ↦ λ h''.
+            elim rest3 as (λ r3. 4 ≤ suc (suc (suc (length r3))) →
+                x ∷ y ∷ z ∷ take 1 r3 ≡ [ x, y, z, get_or r3 0 0 ]) [
+              | [] ↦ λ h'''. absurd omega
+              | w ∷ _ ↦ λ _. refl
+            ] h''
+        ] h'
+    ] h
+take4_drop (x ∷ rest) (suc off) h =
+    let e1 : suc off + 1 ≡ suc (off + 1) = omega in
+    let e2 : suc off + 2 ≡ suc (off + 2) = omega in
+    let e3 : suc off + 3 ≡ suc (off + 3) = omega in
+    take4_drop rest off omega
+    ∙ sym (λ i. [ get_or rest off 0,
+                  get_or (x ∷ rest) (e1 i) 0,
+                  get_or (x ∷ rest) (e2 i) 0,
+                  get_or (x ∷ rest) (e3 i) 0 ])
+
+elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
+elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+
+pub read_le-returns {𝓁} : read_le-returns-goal {𝓁}
+read_le-returns known =
+    let xs = known.args.bytes.now in
+    let off = known.args.offset in
+    let b0 = elem_eq_get_or xs off known.element-bytes.value known.element-bytes.is in
+    let b1 = elem_eq_get_or xs (off + 1) known.element-bytes-2.value known.element-bytes-2.is in
+    let b2 = elem_eq_get_or xs (off + 2) known.element-bytes-3.value known.element-bytes-3.is in
+    let b3 = elem_eq_get_or xs (off + 3) known.element-bytes-4.value known.element-bytes-4.is in
+    let list_eq :
+          [ known.element-bytes.value, known.element-bytes-2.value,
+            known.element-bytes-3.value, known.element-bytes-4.value ]
+          ≡ take 4 (drop off xs) =
+        (λ i. [ b0 i, b1 i, b2 i, b3 i ]) ∙ sym (take4_drop xs off known.requires) in
+    known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian list_eq
+
+pub chacha20_block_words-rounds-preserved {𝓁} : chacha20_block_words-rounds-preserved-goal {𝓁}
+chacha20_block_words-rounds-preserved known =
+    let step : 10 - known.rounds.r ≡ suc (10 - known.r.result) =
+        omega only (known.rounds-test.is, known.r.is) in
+    (omega only (known.rounds-test.is, known.r.is),
+      ap (rounds (10 - known.r.result)) known.double_round-s.ensures.value
+      ∙ ap (λ n. rounds n known.rounds.s) (sym step)
+      ∙ known.rounds.invariant.1)
+
+pub chacha20_block_words-returns {𝓁} : chacha20_block_words-returns-goal {𝓁}
+chacha20_block_words-returns known =
+    let done : 0 ≡ 10 - known.rounds.r =
+        omega only (known.rounds.invariant.0, known.rounds-test.is) in
+    let s_eq : known.rounds.s ≡ rounds 10 known.init_state-init-1.result =
+        ap (λ n. rounds n known.rounds.s) done ∙ known.rounds.invariant.1 in
+    known.add_states.ensures.value
+    ∙ ap (λ x. add_words x known.init_state-init-1.result) s_eq
+    ∙ ap (λ init. add_words (rounds 10 init) init) known.init_state-init-1.ensures.value
+
+pub chacha20_xor-bytes-preserved {𝓁} : chacha20_xor-bytes-preserved-goal {𝓁}
+chacha20_xor-bytes-preserved known =
+    let off = known.blocks.offset in
+    let j = known.bytes.j in
+    let len = known.len-len.result in
+    let key = known.args.key.now in
+    let ctr = known.args.counter in
+    let nonce = known.args.nonce.now in
+    let old0 = known.args.data.old in
+    let cur = known.bytes.data in
+    let ks_v = known.element-ks.value in
+    let data_v = known.element-data.value in
+    let next_val = bit_xor data_v ks_v in
+    let (blen, off_le, off_mod, bc_eq, _, _) = known.blocks.invariant in
+    let (clen, j_le, bdone, btodo) = known.bytes.invariant in
+    let chunk_bounds : (known.if-rem-lt64.chunk ≤ 64) × (off + known.if-rem-lt64.chunk ≤ len) =
+        elim known.if-rem-lt64.branch [
+          | inl w ↦ (omega only (w.if-rem-lt64.is, w.chunk-is), omega only (w.chunk-is, known.rem.is, off_le))
+          | inr w ↦ (omega only w.chunk-is, omega only (w.if-rem-lt64.is, w.chunk-is, known.rem.is, off_le))
+        ] in
+    let pos_lt : off + j < length cur =
+        omega only (clen, known.len-len.ensures.value, known.bytes-test.is, chunk_bounds.1) in
+    let off_aligned : off % 64 ≡ 0 = off_mod known.blocks-test.is in
+    let bc_now : known.blocks.block_counter ≡ (ctr + off / 64) % 2 ^ 32 = bc_eq known.blocks-test.is in
+    let bc_at : known.blocks.block_counter ≡ (ctr + (off + j) / 64) % 2 ^ 32 =
+        omega only (bc_now, off_aligned, known.bytes-test.is, chunk_bounds.0) in
+    let j_mod : j ≡ (off + j) % 64 =
+        omega only (off_aligned, known.bytes-test.is, chunk_bounds.0) in
+    let data_v_eq : data_v ≡ get_or old0 (off + j) 0 =
+        elem_eq_get_or cur (off + j) data_v known.element-data.is
+        ∙ btodo (off + j) (omega only) (omega only (known.bytes-test.is, chunk_bounds.1)) in
+    let ks_v_eq : ks_v ≡ keystream_byte key ctr nonce (off + j) =
+        elem_eq_get_or known.chacha20_block-ks.result j ks_v known.element-ks.is
+        ∙ ap (λ blk. get_or blk j 0) known.chacha20_block-ks.ensures.value
+        ∙ (λ t. get_or (chacha20_block key (bc_at t) nonce) (j_mod t) 0) in
+    let at_pos : get_or (set cur (off + j) next_val) (off + j) 0
+        ≡ bit_xor (get_or old0 (off + j) 0) (keystream_byte key ctr nonce (off + j)) =
+        get_or-set_same cur (off + j) next_val 0 pos_lt
+        ∙ (λ t. bit_xor (data_v_eq t) (ks_v_eq t)) in
+    ( length-set cur (off + j) next_val ∙ clen
+    , omega only (known.bytes-test.is, known.j.is)
+    , λ i hi. elim (dec_lt i (off + j)) [
+        | yes earlier ↦
+            get_or-set-ne cur (off + j) i next_val 0 (λ e. omega only (e, earlier))
+            ∙ bdone i earlier
+        | no not_earlier ↦
+            let same : off + j ≡ i = omega only (hi, known.j.is, not_earlier) in
+            subst (λ idx. get_or (set cur (off + j) next_val) idx 0
+                ≡ bit_xor (get_or old0 idx 0) (keystream_byte key ctr nonce idx)) same at_pos
+      ]
+    , λ i lo hi.
+        get_or-set-ne cur (off + j) i next_val 0 (λ e. omega only (e, lo, known.j.is))
+        ∙ btodo i (omega only (lo, known.j.is)) hi
+    )
+
+pub chacha20_xor-blocks-preserved {𝓁} : chacha20_xor-blocks-preserved-goal {𝓁}
+chacha20_xor-blocks-preserved known =
+    let off = known.blocks.offset in
+    let len = known.len-len.result in
+    let chunk = known.if-rem-lt64.chunk in
+    let (blen, off_le, off_mod, bc_eq, _, _) = known.blocks.invariant in
+    let (clen, j_le, bdone, btodo) = known.bytes.invariant in
+    let j_eq : known.bytes.j ≡ chunk = omega only (j_le, known.bytes-test.is) in
+    let off_next_eq : known.offset.result ≡ off + known.bytes.j =
+        omega only (known.offset.is, j_eq) in
+    let off_next_le : known.offset.result ≤ len =
+        elim known.if-rem-lt64.branch [
+          | inl w ↦ omega only (w.chunk-is, known.rem.is, off_le, known.offset.is)
+          | inr w ↦ omega only (w.if-rem-lt64.is, w.chunk-is, known.rem.is, off_le, known.offset.is)
+        ] in
+    let chunk_if_more : known.offset.result < len → chunk ≡ 64 = λ more.
+        elim known.if-rem-lt64.branch [
+          | inl w ↦ absurd (omega only (w.chunk-is, known.rem.is, off_le, known.offset.is, more))
+          | inr w ↦ w.chunk-is
+        ] in
+    let off_aligned : off % 64 ≡ 0 = off_mod known.blocks-test.is in
+    let bc_now : known.blocks.block_counter ≡ (known.args.counter + off / 64) % 2 ^ 32 =
+        bc_eq known.blocks-test.is in
+    let bc_next : known.wrapping_add-block_counter.result ≡ (known.blocks.block_counter + 1) % 2 ^ 32 =
+        omega only (known.wrapping_add-block_counter.ensures.low_bits, known.wrapping_add-block_counter.range) in
+    ( clen
+    , off_next_le
+    , λ more.
+        let c64 = chunk_if_more more in
+        omega only (off_aligned, c64, known.offset.is)
+    , λ more.
+        let c64 = chunk_if_more more in
+        omega only (bc_next, bc_now, off_aligned, c64, known.offset.is)
+    , λ i hi. bdone i (omega only (hi, off_next_eq))
+    , λ i lo hi. btodo i (omega only (lo, off_next_eq)) hi
+    )

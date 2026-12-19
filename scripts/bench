@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Assemble both verified AVX2 kernels and benchmark against C scalar, C AVX2 4x, and OpenSSL EVP.
+# Assemble verified AVX2 kernels and benchmark against C scalar, C AVX2 4x, OpenSSL EVP,
+# and the compiled verified Rattle binary (when built).
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
@@ -72,3 +73,13 @@ while [ "$i" -le "$runs" ]; do
   ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" "$tmpdir/k8.bin" --bench
   i=$((i + 1))
 done
+
+if [ -x "$ROOT/bazel-bin/bench/chacha20_bench" ]; then
+  printf '\n=== Verified Rattle O3 Binary (%s run(s), 200 MiB each) ===\n' "$runs"
+  i=1
+  while [ "$i" -le "$runs" ]; do
+    printf -- '-- run %d/%d --\n' "$i" "$runs"
+    "$ROOT/bazel-bin/bench/chacha20_bench"
+    i=$((i + 1))
+  done
+fi
