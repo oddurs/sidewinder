@@ -13,7 +13,7 @@ Every implementation tier proves functional equivalence to the same RFC 8439 spe
 - `scalar/` (`chacha20_scalar`): Tier 1 safe `#![total]` Rattle scalar implementation.
 - `simd8/` (`chacha20_simd8`): Tier 2 safe `#![total]` 8-block parallel implementation using `core::simd::u32x8`.
 - `avx2/` (`chacha20_avx2`): Tier 3 verified AVX2 (`x86-64-v3`) `asm fn` implementation:
-  - `Kernel8x.antt` (2295 bytes): 8-block (512-byte) vertical AVX2 kernel using `ymm0..ymm15` and a 776-byte stack frame inside `RattleAssembly.Calls.frame` (`Kernel8xProof.antt` proves `RattleAssembly.Body.Implements`).
+  - `Kernel8x.antt` (2128 bytes): 8-block (512-byte) vertical AVX2 kernel using `ymm0..ymm15`, a 32-byte-aligned 712-byte stack frame inside `RattleAssembly.Calls.frame`, 2-scratch parallel shifts, and 256-bit `vextracti128`/`vinserti128` XOR-stores (`Kernel8xProof.antt` proves `RattleAssembly.Body.Implements`).
   - `Kernel6x.antt` (1663 bytes): 6-block (3-pair, 384-byte) interleaved horizontal AVX2 kernel with zero spills for mid-size remainders (`Kernel6xProof.antt` proves `RattleAssembly.Body.Implements`).
   - `Kernel.antt` (639 bytes): 2-block (128-byte) horizontal AVX2 kernel with zero spills for small remainders (`KernelProof.antt` proves `RattleAssembly.Body.Implements`).
   - `< 128`-byte tails dispatch to `chacha20_scalar::chacha20_xor`.
@@ -28,21 +28,21 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 ./scripts/task check
 ```
 
-`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 17 proof modules (350 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
+`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 17 proof modules (353 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
 
 ## Benchmarks (AMD Ryzen 5 5600X, 200 MiB, idle median of 3 runs)
 
 | Implementation | Throughput | Size | Verification status |
 | --- | ---: | ---: | --- |
 | Rattle scalar (`chacha20_scalar`, O3) | 0.59 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
-| C scalar (`gcc -O3`) | 0.59 GiB/s | — | Reference baseline |
+| C scalar (`gcc -O3`) | 0.60 GiB/s | — | Reference baseline |
 | RattleAssembly AVX2 2x (`Kernel.antt`) | 1.20 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
-| C AVX2 4x (`gcc -O3 -mavx2`) | 2.53 GiB/s | — | Reference baseline |
+| C AVX2 4x (`gcc -O3 -mavx2`) | 2.49 GiB/s | — | Reference baseline |
 | RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.76 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
 | Rattle `Simd<u32, 8>` (`chacha20_simd8`, O3) | 2.96 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
-| RattleAssembly AVX2 8x (`Kernel8x.antt`) | 3.49 GiB/s | 2295 B | Machine-checked (`Implements`, 0 holes) |
-| Rattle AVX2 `asm fn` (`chacha20_avx2`, O3) | 3.50 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsChaCha20Xor`) |
-| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.30 GiB/s | — | Reference baseline |
+| Rattle AVX2 `asm fn` (`chacha20_avx2`, O3) | 3.65 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsChaCha20Xor`) |
+| RattleAssembly AVX2 8x (`Kernel8x.antt`) | 3.67 GiB/s | 2128 B | Machine-checked (`Implements`, 0 holes) |
+| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.27 GiB/s | — | Reference baseline |
 
 Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`). The compiled whole-program O3 Rattle benchmark (`//bench:chacha20_bench`) cross-checks all three verified tiers byte-for-byte across a 1599-byte buffer spanning `u32` counter wraparound (`0xffff_fff9`) before timing 200 MiB per tier.
 
