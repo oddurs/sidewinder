@@ -1,0 +1,257 @@
+-- 4x4 in-lane AVX2 transpose, broadcast/ramp constants, and 16-byte memory-XOR lemmas for `Kernel8x`.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.RoundLemmas use by8
+from Rattle.chacha20_avx2.specs.StoreLemmas use joined_bytes4_eq_read_le, xor16_byte
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    const0, const1, const2, const3, read_le_u32
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lt, lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use joined, lane, size32, size64, size8
+from RattleAssembly.Vector use bits128, cut, in_blocks, interleave
+from native.Bits use bit_xor_comm
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Vector interleave abbreviations (`vpunpckldq`, `vpunpckhdq`, `vpunpcklqdq`, `vpunpckhqdq`)
+
+abbrev pub v_unpckldq : ℕ → ℕ → ℕ
+v_unpckldq a b = joined size32 8 (in_blocks (interleave false size32) a b)
+
+abbrev pub v_unpckhdq : ℕ → ℕ → ℕ
+v_unpckhdq a b = joined size32 8 (in_blocks (interleave true size32) a b)
+
+abbrev pub v_unpcklqdq : ℕ → ℕ → ℕ
+v_unpcklqdq a b = joined size64 4 (in_blocks (interleave false size64) a b)
+
+abbrev pub v_unpckhqdq : ℕ → ℕ → ℕ
+v_unpckhqdq a b = joined size64 4 (in_blocks (interleave true size64) a b)
+
+-- Helper: extract u32 lane `2*q + r` (r < 2) from a 4 x u64 vector `joined size64 4 f`.
+lane32_of_joined64 : (f : ℕ → ℕ) (q r : ℕ) → q < 4 → r < 2
+    → lane size32 (2 * q + r) (joined size64 4 f) ≡ lane size32 r (f q % 2 ^ 64)
+lane32_of_joined64 f q r hq hr =
+    sym (lane-lane size32 size64 2 r q (joined size64 4 f) refl hr)
+    ∙ ap (lane size32 r) (lane-joined size64 q 4 f hq)
+
+lane32_of_lane64 : (r q v : ℕ) → r < 2
+    → lane size32 r (lane size64 q v % 2 ^ 64) ≡ lane size32 (2 * q + r) v
+lane32_of_lane64 r q v hr =
+    ap (lane size32 r) (mod-eq_of_lt (lane-lt size64 q v))
+    ∙ lane-lane size32 size64 2 r q v refl hr
+
+-- Lane characterizations of the four AVX2 unpack instructions across all 8 u32 lanes.
+
+pub lane32_unpckldq : (a b : ℕ) →
+    (lane size32 0 (v_unpckldq a b) ≡ lane size32 0 a)
+    × (lane size32 1 (v_unpckldq a b) ≡ lane size32 0 b)
+    × (lane size32 2 (v_unpckldq a b) ≡ lane size32 1 a)
+    × (lane size32 3 (v_unpckldq a b) ≡ lane size32 1 b)
+    × (lane size32 4 (v_unpckldq a b) ≡ lane size32 4 a)
+    × (lane size32 5 (v_unpckldq a b) ≡ lane size32 4 b)
+    × (lane size32 6 (v_unpckldq a b) ≡ lane size32 5 a)
+    × (lane size32 7 (v_unpckldq a b) ≡ lane size32 5 b)
+lane32_unpckldq a b =
+    (lane-joined size32 0 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 0 a),
+     lane-joined size32 1 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 0 b),
+     lane-joined size32 2 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 1 a),
+     lane-joined size32 3 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 1 b),
+     lane-joined size32 4 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 4 a),
+     lane-joined size32 5 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 4 b),
+     lane-joined size32 6 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 5 a),
+     lane-joined size32 7 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 5 b))
+
+pub lane32_unpckhdq : (a b : ℕ) →
+    (lane size32 0 (v_unpckhdq a b) ≡ lane size32 2 a)
+    × (lane size32 1 (v_unpckhdq a b) ≡ lane size32 2 b)
+    × (lane size32 2 (v_unpckhdq a b) ≡ lane size32 3 a)
+    × (lane size32 3 (v_unpckhdq a b) ≡ lane size32 3 b)
+    × (lane size32 4 (v_unpckhdq a b) ≡ lane size32 6 a)
+    × (lane size32 5 (v_unpckhdq a b) ≡ lane size32 6 b)
+    × (lane size32 6 (v_unpckhdq a b) ≡ lane size32 7 a)
+    × (lane size32 7 (v_unpckhdq a b) ≡ lane size32 7 b)
+lane32_unpckhdq a b =
+    (lane-joined size32 0 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 2 a),
+     lane-joined size32 1 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 2 b),
+     lane-joined size32 2 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 3 a),
+     lane-joined size32 3 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 3 b),
+     lane-joined size32 4 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 6 a),
+     lane-joined size32 5 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 6 b),
+     lane-joined size32 6 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 7 a),
+     lane-joined size32 7 8 _ omega ∙ mod-eq_of_lt (lane-lt size32 7 b))
+
+pub lane32_unpcklqdq : (a b : ℕ) →
+    (lane size32 0 (v_unpcklqdq a b) ≡ lane size32 0 a)
+    × (lane size32 1 (v_unpcklqdq a b) ≡ lane size32 1 a)
+    × (lane size32 2 (v_unpcklqdq a b) ≡ lane size32 0 b)
+    × (lane size32 3 (v_unpcklqdq a b) ≡ lane size32 1 b)
+    × (lane size32 4 (v_unpcklqdq a b) ≡ lane size32 4 a)
+    × (lane size32 5 (v_unpcklqdq a b) ≡ lane size32 5 a)
+    × (lane size32 6 (v_unpcklqdq a b) ≡ lane size32 4 b)
+    × (lane size32 7 (v_unpcklqdq a b) ≡ lane size32 5 b)
+lane32_unpcklqdq a b =
+    let f = in_blocks (interleave false size64) a b in
+    (lane32_of_joined64 f 0 0 omega omega ∙ lane32_of_lane64 0 0 a omega,
+     lane32_of_joined64 f 0 1 omega omega ∙ lane32_of_lane64 1 0 a omega,
+     lane32_of_joined64 f 1 0 omega omega ∙ lane32_of_lane64 0 0 b omega,
+     lane32_of_joined64 f 1 1 omega omega ∙ lane32_of_lane64 1 0 b omega,
+     lane32_of_joined64 f 2 0 omega omega ∙ lane32_of_lane64 0 2 a omega,
+     lane32_of_joined64 f 2 1 omega omega ∙ lane32_of_lane64 1 2 a omega,
+     lane32_of_joined64 f 3 0 omega omega ∙ lane32_of_lane64 0 2 b omega,
+     lane32_of_joined64 f 3 1 omega omega ∙ lane32_of_lane64 1 2 b omega)
+
+pub lane32_unpckhqdq : (a b : ℕ) →
+    (lane size32 0 (v_unpckhqdq a b) ≡ lane size32 2 a)
+    × (lane size32 1 (v_unpckhqdq a b) ≡ lane size32 3 a)
+    × (lane size32 2 (v_unpckhqdq a b) ≡ lane size32 2 b)
+    × (lane size32 3 (v_unpckhqdq a b) ≡ lane size32 3 b)
+    × (lane size32 4 (v_unpckhqdq a b) ≡ lane size32 6 a)
+    × (lane size32 5 (v_unpckhqdq a b) ≡ lane size32 7 a)
+    × (lane size32 6 (v_unpckhqdq a b) ≡ lane size32 6 b)
+    × (lane size32 7 (v_unpckhqdq a b) ≡ lane size32 7 b)
+lane32_unpckhqdq a b =
+    let f = in_blocks (interleave true size64) a b in
+    (lane32_of_joined64 f 0 0 omega omega ∙ lane32_of_lane64 0 1 a omega,
+     lane32_of_joined64 f 0 1 omega omega ∙ lane32_of_lane64 1 1 a omega,
+     lane32_of_joined64 f 1 0 omega omega ∙ lane32_of_lane64 0 1 b omega,
+     lane32_of_joined64 f 1 1 omega omega ∙ lane32_of_lane64 1 1 b omega,
+     lane32_of_joined64 f 2 0 omega omega ∙ lane32_of_lane64 0 3 a omega,
+     lane32_of_joined64 f 2 1 omega omega ∙ lane32_of_lane64 1 3 a omega,
+     lane32_of_joined64 f 3 0 omega omega ∙ lane32_of_lane64 0 3 b omega,
+     lane32_of_joined64 f 3 1 omega omega ∙ lane32_of_lane64 1 3 b omega)
+
+-- ## 2. Full 4x4 in-lane transpose across 8 blocks (two 128-bit halves)
+
+by4 : {P : ℕ → Type 0} → P 0 → P 1 → P 2 → P 3 → (j : ℕ) → j < 4 → P j
+by4 p0 _ _ _ zero _ = p0
+by4 _ p1 _ _ (suc zero) _ = p1
+by4 _ _ p2 _ (suc (suc zero)) _ = p2
+by4 _ _ _ p3 (suc (suc (suc zero))) _ = p3
+by4 _ _ _ _ (suc (suc (suc (suc _)))) h = absurd omega
+
+pub transpose4x4_ok : (v0 v1 v2 v3 : ℕ) (w : ℕ → ℕ → ℕ)
+    → ((b : ℕ) → b < 8 → lane size32 b v0 ≡ w b 0)
+    → ((b : ℕ) → b < 8 → lane size32 b v1 ≡ w b 1)
+    → ((b : ℕ) → b < 8 → lane size32 b v2 ≡ w b 2)
+    → ((b : ℕ) → b < 8 → lane size32 b v3 ≡ w b 3)
+    → let t0 = v_unpckldq v0 v1 in
+      let u0 = v_unpckhdq v0 v1 in
+      let t1 = v_unpckldq v2 v3 in
+      let u2 = v_unpckhdq v2 v3 in
+      let o0 = v_unpcklqdq t0 t1 in
+      let o1 = v_unpckhqdq t0 t1 in
+      let o2 = v_unpcklqdq u0 u2 in
+      let o3 = v_unpckhqdq u0 u2 in
+      ((j : ℕ) → j < 4 → lane size32 j o0 ≡ w 0 j)
+      × ((j : ℕ) → j < 4 → lane size32 (4 + j) o0 ≡ w 4 j)
+      × ((j : ℕ) → j < 4 → lane size32 j o1 ≡ w 1 j)
+      × ((j : ℕ) → j < 4 → lane size32 (4 + j) o1 ≡ w 5 j)
+      × ((j : ℕ) → j < 4 → lane size32 j o2 ≡ w 2 j)
+      × ((j : ℕ) → j < 4 → lane size32 (4 + j) o2 ≡ w 6 j)
+      × ((j : ℕ) → j < 4 → lane size32 j o3 ≡ w 3 j)
+      × ((j : ℕ) → j < 4 → lane size32 (4 + j) o3 ≡ w 7 j)
+transpose4x4_ok v0 v1 v2 v3 w h0 h1 h2 h3 =
+    let l01 = lane32_unpckldq v0 v1 in
+    let h01 = lane32_unpckhdq v0 v1 in
+    let l23 = lane32_unpckldq v2 v3 in
+    let h23 = lane32_unpckhdq v2 v3 in
+    let o0_l = lane32_unpcklqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) in
+    let o1_l = lane32_unpckhqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) in
+    let o2_l = lane32_unpcklqdq (v_unpckhdq v0 v1) (v_unpckhdq v2 v3) in
+    let o3_l = lane32_unpckhqdq (v_unpckhdq v0 v1) (v_unpckhdq v2 v3) in
+    (by4 (o0_l.0 ∙ l01.0 ∙ h0 0 omega) (o0_l.1 ∙ l01.1 ∙ h1 0 omega)
+         (o0_l.2 ∙ l23.0 ∙ h2 0 omega) (o0_l.3 ∙ l23.1 ∙ h3 0 omega),
+     by4 (o0_l.4 ∙ l01.4 ∙ h0 4 omega) (o0_l.5 ∙ l01.5 ∙ h1 4 omega)
+         (o0_l.6 ∙ l23.4 ∙ h2 4 omega) (o0_l.7 ∙ l23.5 ∙ h3 4 omega),
+     by4 (o1_l.0 ∙ l01.2 ∙ h0 1 omega) (o1_l.1 ∙ l01.3 ∙ h1 1 omega)
+         (o1_l.2 ∙ l23.2 ∙ h2 1 omega) (o1_l.3 ∙ l23.3 ∙ h3 1 omega),
+     by4 (o1_l.4 ∙ l01.6 ∙ h0 5 omega) (o1_l.5 ∙ l01.7 ∙ h1 5 omega)
+         (o1_l.6 ∙ l23.6 ∙ h2 5 omega) (o1_l.7 ∙ l23.7 ∙ h3 5 omega),
+     by4 (o2_l.0 ∙ h01.0 ∙ h0 2 omega) (o2_l.1 ∙ h01.1 ∙ h1 2 omega)
+         (o2_l.2 ∙ h23.0 ∙ h2 2 omega) (o2_l.3 ∙ h23.1 ∙ h3 2 omega),
+     by4 (o2_l.4 ∙ h01.4 ∙ h0 6 omega) (o2_l.5 ∙ h01.5 ∙ h1 6 omega)
+         (o2_l.6 ∙ h23.4 ∙ h2 6 omega) (o2_l.7 ∙ h23.5 ∙ h3 6 omega),
+     by4 (o3_l.0 ∙ h01.2 ∙ h0 3 omega) (o3_l.1 ∙ h01.3 ∙ h1 3 omega)
+         (o3_l.2 ∙ h23.2 ∙ h2 3 omega) (o3_l.3 ∙ h23.3 ∙ h3 3 omega),
+     by4 (o3_l.4 ∙ h01.6 ∙ h0 7 omega) (o3_l.5 ∙ h01.7 ∙ h1 7 omega)
+         (o3_l.6 ∙ h23.6 ∙ h2 7 omega) (o3_l.7 ∙ h23.7 ∙ h3 7 omega))
+
+-- ## 3. Memory-operand 16-byte XOR (`vpxord xmm_r xmm_r (at r11 off)`)
+
+pub xor16_byte_mem : (bytes : ℕ → ℕ) (row_vec j : ℕ)
+    → ((m : ℕ) → m < 16 → bytes m < 256)
+    → j < 16
+    → lane size8 j
+        (joined size32 4 λ q.
+          bit_xor (lane size32 q row_vec) (lane size32 q (joined size8 16 bytes)))
+      ≡ bit_xor (bytes j) (lane size8 (j % 4) (lane size32 (j / 4) row_vec))
+xor16_byte_mem bytes row_vec j bytes_ok hj =
+    let eq_comm :
+          joined size32 4 (λ q. bit_xor (lane size32 q row_vec) (lane size32 q (joined size8 16 bytes)))
+          ≡ joined size32 4 (λ q. bit_xor (lane size32 q (joined size8 16 bytes)) (lane size32 q row_vec)) =
+      joined-cong size32 4 _ _ (λ q _. bit_xor_comm _ _) in
+    ap (lane size8 j) eq_comm ∙ xor16_byte bytes row_vec j bytes_ok hj
+
+-- ## 4. Prologue broadcast, counter ramp, and increment constants
+
+abbrev pub bcast32 : ℕ → ℕ
+bcast32 x = joined size32 8 λ _. lane size32 0 x
+
+pub bcast32_lt : (x : ℕ) → bcast32 x < 2 ^ 256
+bcast32_lt x = joined-lt size32 8 _
+
+pub lane_bcast32 : (x k : ℕ) → k < 8
+    → lane size32 k (bcast32 x) ≡ lane size32 0 x
+lane_bcast32 x k hk =
+    lane-joined size32 k 8 _ hk ∙ mod-eq_of_lt (lane-lt size32 0 x)
+
+pub lane0_joined_bytes4 : (xs : List ℕ) (off : ℕ)
+    → off + 4 ≤ length xs
+    → ((i : ℕ) → i < length xs → get_or xs i 0 < 256)
+    → lane size32 0 (joined size8 4 (λ k. get_or xs (off + k) 0)) ≡ read_le_u32 xs off
+unfolding lane
+lane0_joined_bytes4 xs off fit bytes_ok =
+    let jb = joined_bytes4_eq_read_le xs off fit bytes_ok in
+    let jlt : joined size8 4 (λ k. get_or xs (off + k) 0) < 2 ^ 32 = joined-lt size8 4 _ in
+    omega (mod-eq_of_lt jlt, jb)
+
+abbrev pub inc8_val : ℕ
+inc8_val = bcast32 8
+
+pub inc8_val_lt : inc8_val < 2 ^ 256
+inc8_val_lt = bcast32_lt 8
+
+pub lane_inc8 : (k : ℕ) → k < 8 → lane size32 k inc8_val ≡ 8
+unfolding lane
+lane_inc8 k hk = lane_bcast32 8 k hk
+
+abbrev pub ramp8_lo : ℕ
+ramp8_lo = 0x0000000100000000 + 2 ^ 64 * 0x0000000300000002
+
+abbrev pub ramp8_hi : ℕ
+ramp8_hi = 0x0000000500000004 + 2 ^ 64 * 0x0000000700000006
+
+abbrev pub ramp8_val : ℕ
+ramp8_val = cut bits128 ramp8_lo + 2 ^ 128 * cut bits128 ramp8_hi
+
+pub lane_ramp8 : (k : ℕ) → k < 8 → lane size32 k ramp8_val ≡ k
+unfolding lane
+lane_ramp8 = by8 omega omega omega omega omega omega omega omega
+
+pub lane_const0 : (k : ℕ) → k < 8 → lane size32 k (bcast32 const0) ≡ const0
+unfolding lane
+lane_const0 k hk = lane_bcast32 const0 k hk
+
+pub lane_const1 : (k : ℕ) → k < 8 → lane size32 k (bcast32 const1) ≡ const1
+unfolding lane
+lane_const1 k hk = lane_bcast32 const1 k hk
+
+pub lane_const2 : (k : ℕ) → k < 8 → lane size32 k (bcast32 const2) ≡ const2
+unfolding lane
+lane_const2 k hk = lane_bcast32 const2 k hk
+
+pub lane_const3 : (k : ℕ) → k < 8 → lane size32 k (bcast32 const3) ≡ const3
+unfolding lane
+lane_const3 k hk = lane_bcast32 const3 k hk

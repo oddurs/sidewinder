@@ -5,6 +5,20 @@
 
 use chacha20_scalar::chacha20_xor as scalar_xor;
 
+/// Verified 8-block (512-byte) vertical AVX2 ChaCha20 XOR kernel.
+pub asm fn chacha20_xor_avx2_8x(
+    key: &[u8; 32],
+    counter: u32,
+    nonce: &[u8; 12],
+    data: &mut [u8],
+)
+    requires { length data.old % 512 ≡ 0 }
+    ensures { specs.IsChaCha20Xor key.now counter nonce.now data.old data.new }
+    for "x86-64-v3" { specs.kernel8x_body }
+{
+    scalar_xor(key, counter, nonce, data);
+}
+
 /// Verified 6-block (384-byte) interleaved AVX2 ChaCha20 XOR kernel (zero spills).
 pub asm fn chacha20_xor_avx2_6x(
     key: &[u8; 32],
@@ -33,28 +47,40 @@ pub asm fn chacha20_xor_avx2_blocks(
     scalar_xor(key, counter, nonce, data);
 }
 
-/// Full arbitrary-length ChaCha20 XOR: 384-byte chunks in 6x AVX2, 128-byte mid-chunks in 2x AVX2,
-/// and `< 128`-byte tails in verified scalar Rattle.
+/// Full arbitrary-length ChaCha20 XOR: 512-byte chunks in 8x vertical AVX2, 384-byte remainders in
+/// 6x AVX2, 128-byte remainders in 2x AVX2, and `< 128`-byte tails in verified scalar Rattle.
 pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8])
     ensures { specs.IsChaCha20Xor key.now counter nonce.now data.old data.new }
 {
     let len = data.len();
-    let bulk6 = len - (len % 384);
-    if bulk6 > 0 {
-        chacha20_xor_avx2_6x(key, counter, nonce, &mut data[0..bulk6]);
+    let bulk8 = len - (len % 512);
+    if bulk8 > 0 {
+        chacha20_xor_avx2_8x(key, counter, nonce, &mut data[0..bulk8]);
     }
-    let rem = len - bulk6;
-    let bulk2 = rem - (rem % 128);
+    let rem8 = len - bulk8;
+    let bulk6 = rem8 - (rem8 % 384);
+    if bulk6 > 0 {
+        let blocks8 = ((bulk8 / 64) & 0xffff_ffff) as u32;
+        chacha20_xor_avx2_6x(
+            key,
+            counter.wrapping_add(blocks8),
+            nonce,
+            &mut data[bulk8..(bulk8 + bulk6)],
+        );
+    }
+    let done6 = bulk8 + bulk6;
+    let rem6 = len - done6;
+    let bulk2 = rem6 - (rem6 % 128);
     if bulk2 > 0 {
-        let blocks6 = ((bulk6 / 64) & 0xffff_ffff) as u32;
+        let blocks6 = ((done6 / 64) & 0xffff_ffff) as u32;
         chacha20_xor_avx2_blocks(
             key,
             counter.wrapping_add(blocks6),
             nonce,
-            &mut data[bulk6..(bulk6 + bulk2)],
+            &mut data[done6..(done6 + bulk2)],
         );
     }
-    let done = bulk6 + bulk2;
+    let done = done6 + bulk2;
     if done < len {
         let blocks_done = ((done / 64) & 0xffff_ffff) as u32;
         scalar_xor(key, counter.wrapping_add(blocks_done), nonce, &mut data[done..len]);
@@ -71,13 +97,13 @@ fn test_avx2_matches_scalar() {
         0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
     ];
     let nonce: [u8; 12] = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
-    // 959 bytes exercises 2x384B (6x AVX2) + 1x128B (2x AVX2) + 63B (scalar tail) + u32 wrap.
-    let mut a = [0x5au8; 959];
-    let mut b = [0x5au8; 959];
-    chacha20_xor(&key, 0xffff_fffd, &nonce, &mut a);
-    scalar_xor(&key, 0xffff_fffd, &nonce, &mut b);
+    // 1599 bytes exercises 2x512B (8x AVX2) + 384B (6x AVX2) + 128B (2x AVX2) + 63B (scalar) + u32 wrap.
+    let mut a = [0x5au8; 1599];
+    let mut b = [0x5au8; 1599];
+    chacha20_xor(&key, 0xffff_fff9, &nonce, &mut a);
+    scalar_xor(&key, 0xffff_fff9, &nonce, &mut b);
     let mut i: usize = 0;
-    while i < 959 {
+    while i < 1599 {
         assert!(a[i] == b[i]);
         i += 1;
     }

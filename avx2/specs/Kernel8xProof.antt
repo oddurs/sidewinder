@@ -1,0 +1,1562 @@
+-- End-to-end `RattleAssembly.Body.Implements` proof that the 2295-byte 8-block vertical AVX2
+-- ChaCha20 kernel (`kernel8x_body`) satisfies the RFC 8439 `IsChaCha20Xor` specification on every
+-- buffer whose length is a multiple of 512, with zero out-of-bounds accesses and preserved
+-- callee-saved registers (including rsp restoration).
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel8x use
+    double_round_8x_code, epilogue_store_8x_code, kernel8x_body, kernel8x_code, lbl8_done,
+    lbl8_outer, lbl8_round, load_state_8x_code, quarter_store_8x_code
+from Rattle.chacha20_avx2.specs.Round8xLemmas use
+    FrameArea, FrameSlot, HasVert, block_double_round_8x, block_load_slot, block_store_slot,
+    block_vpaddd_slot, store_frame_slot_other, store_frame_slot_same
+from Rattle.chacha20_avx2.specs.RoundLemmas use
+    row0_word, row1_word, row2_word, row3_word, step_pure, v_add
+from Rattle.chacha20_avx2.specs.StoreLemmas use
+    get_or_words_to_bytes_r0, get_or_words_to_bytes_r1, get_or_words_to_bytes_r2,
+    get_or_words_to_bytes_r3, lane32_high_half
+from Rattle.chacha20_avx2.specs.Transpose8xLemmas use
+    bcast32, bcast32_lt, inc8_val, inc8_val_lt, lane0_joined_bytes4, lane_bcast32, lane_const0,
+    lane_const1, lane_const2, lane_const3, lane_inc8, lane_ramp8, ramp8_val, transpose4x4_ok,
+    v_unpckhdq, v_unpckhqdq, v_unpckldq, v_unpcklqdq, xor16_byte_mem
+from Rattle.chacha20_avx2.specs.VectorLemmas use lane_vpaddd, rot16_val, rot8_val
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, Words, add_words, chacha20_block, chacha20_block_words, const0, const1, const2,
+    const3, double_round, init_state, keystream_byte, read_le_u32, rounds, words_to_bytes
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, array, by_value, passed, shared, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    add, at, cmp, dec, eax, esi, imm, jae, jmp, jnz, label, mov, r10 as m_r10, r11 as m_r11,
+    r8 as m_r8, r9 as m_r9, rax, rcx as m_rcx, rdi as m_rdi, rdx as m_rdx, ret, rsp as m_rsp,
+    sub, vextracti128, vinserti128, vmovd, vmovdqu, vmovq, vpaddd, vpbroadcastd, vpunpckhdq,
+    vpunpckhqdq, vpunpckldq, vpunpcklqdq, vpxord, vzeroupper, xmm0, xmm1, xmm2, xmm3, ymm0, ymm1,
+    ymm10, ymm11, ymm12, ymm13, ymm14, ymm15, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9
+from RattleAssembly.Mnemonics.Places use vector
+from RattleAssembly.Proofs.Filling use
+    IsFilled, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lt, lane-lt
+from RattleAssembly.Proofs.Running use
+    Block, Contents, From, Job, begin, job, run, stored, with_area, within
+from RattleAssembly.State use
+    Registers, lane, r10, r11, r8, r9, rcx, rdi, rdx, rsi, rsp, set_vector, size32, size64, size8
+from RattleAssembly.Vector use bits128, bits256, cut
+from native.Bits use bit_xor-lt-two-pow
+from native.Bool use eqb-eq-true_iff, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Closed prologue evaluation lemmas
+
+vec_set_same : (r v : ℕ) (s : Registers) → (set_vector r v s).vector r ≡ v
+vec_set_same r v s = rw ((eqb-eq-true_iff r r).1 refl) refl
+
+vec_set_other : (r k v : ℕ) (s : Registers) → (k ≡ r → ⊥) → (set_vector r v s).vector k ≡ s.vector k
+vec_set_other r k v s hne = grind_qf only hne
+
+-- Pure 8-instruction 4x4 in-lane transpose step on distinct register indices (r0, r1, r2, r3, t0, t1).
+step_tr_8x : (r0 r1 r2 r3 t0 t1 v0 v1 v2 v3 : ℕ) (s : Registers)
+    → (r0 ≡ r1 → ⊥) → (r0 ≡ r2 → ⊥) → (r0 ≡ r3 → ⊥) → (r0 ≡ t0 → ⊥) → (r0 ≡ t1 → ⊥)
+    → (r1 ≡ r2 → ⊥) → (r1 ≡ r3 → ⊥) → (r1 ≡ t0 → ⊥) → (r1 ≡ t1 → ⊥)
+    → (r2 ≡ r3 → ⊥) → (r2 ≡ t0 → ⊥) → (r2 ≡ t1 → ⊥)
+    → (r3 ≡ t0 → ⊥) → (r3 ≡ t1 → ⊥) → (t0 ≡ t1 → ⊥)
+    → s.vector r0 ≡ v0 → s.vector r1 ≡ v1 → s.vector r2 ≡ v2 → s.vector r3 ≡ v3
+    → let tr_code =
+            [ vpunpckldq (vector bits256 t0) (vector bits256 r0) (vector bits256 r1)
+            , vpunpckhdq (vector bits256 r0) (vector bits256 r0) (vector bits256 r1)
+            , vpunpckldq (vector bits256 t1) (vector bits256 r2) (vector bits256 r3)
+            , vpunpckhdq (vector bits256 r2) (vector bits256 r2) (vector bits256 r3)
+            , vpunpcklqdq (vector bits256 r1) (vector bits256 t0) (vector bits256 t1)
+            , vpunpckhqdq (vector bits256 r3) (vector bits256 t0) (vector bits256 t1)
+            , vpunpcklqdq (vector bits256 t0) (vector bits256 r0) (vector bits256 r2)
+            , vpunpckhqdq (vector bits256 t1) (vector bits256 r0) (vector bits256 r2)
+            ] in
+      let s' = step_pure tr_code s in
+      let t0_v = v_unpckldq v0 v1 in
+      let u0_v = v_unpckhdq v0 v1 in
+      let t1_v = v_unpckldq v2 v3 in
+      let u2_v = v_unpckhdq v2 v3 in
+      (s'.vector r1 ≡ v_unpcklqdq t0_v t1_v)
+      × (s'.vector r3 ≡ v_unpckhqdq t0_v t1_v)
+      × (s'.vector t0 ≡ v_unpcklqdq u0_v u2_v)
+      × (s'.vector t1 ≡ v_unpckhqdq u0_v u2_v)
+      × ((k : ℕ) → (k ≡ r0 → ⊥) → (k ≡ r1 → ⊥) → (k ≡ r2 → ⊥) → (k ≡ r3 → ⊥)
+          → (k ≡ t0 → ⊥) → (k ≡ t1 → ⊥) → s'.vector k ≡ s.vector k)
+step_tr_8x r0 r1 r2 r3 t0 t1 v0 v1 v2 v3 s
+    n01 n02 n03 n0t0 n0t1 n12 n13 n1t0 n1t1 n23 n2t0 n2t1 n3t0 n3t1 nt01
+    hv0 hv1 hv2 hv3 =
+    let s1 = set_vector t0 (v_unpckldq (s.vector r0) (s.vector r1)) s in
+    let s1_t0 : s1.vector t0 ≡ v_unpckldq v0 v1 =
+      vec_set_same t0 _ s ∙ (λ i. v_unpckldq (hv0 i) (hv1 i)) in
+    let s1_r0 : s1.vector r0 ≡ v0 = vec_set_other t0 r0 _ s n0t0 ∙ hv0 in
+    let s1_r1 : s1.vector r1 ≡ v1 = vec_set_other t0 r1 _ s n1t0 ∙ hv1 in
+    let s1_r2 : s1.vector r2 ≡ v2 = vec_set_other t0 r2 _ s n2t0 ∙ hv2 in
+    let s1_r3 : s1.vector r3 ≡ v3 = vec_set_other t0 r3 _ s n3t0 ∙ hv3 in
+    let s2 = set_vector r0 (v_unpckhdq (s1.vector r0) (s1.vector r1)) s1 in
+    let s2_r0 : s2.vector r0 ≡ v_unpckhdq v0 v1 =
+      vec_set_same r0 _ s1 ∙ (λ i. v_unpckhdq (s1_r0 i) (s1_r1 i)) in
+    let s2_t0 : s2.vector t0 ≡ v_unpckldq v0 v1 =
+      vec_set_other r0 t0 _ s1 (λ e. n0t0 (sym e)) ∙ s1_t0 in
+    let s2_r2 : s2.vector r2 ≡ v2 = vec_set_other r0 r2 _ s1 (λ e. n02 (sym e)) ∙ s1_r2 in
+    let s2_r3 : s2.vector r3 ≡ v3 = vec_set_other r0 r3 _ s1 (λ e. n03 (sym e)) ∙ s1_r3 in
+    let s3 = set_vector t1 (v_unpckldq (s2.vector r2) (s2.vector r3)) s2 in
+    let s3_t1 : s3.vector t1 ≡ v_unpckldq v2 v3 =
+      vec_set_same t1 _ s2 ∙ (λ i. v_unpckldq (s2_r2 i) (s2_r3 i)) in
+    let s3_t0 : s3.vector t0 ≡ v_unpckldq v0 v1 = vec_set_other t1 t0 _ s2 nt01 ∙ s2_t0 in
+    let s3_r0 : s3.vector r0 ≡ v_unpckhdq v0 v1 = vec_set_other t1 r0 _ s2 n0t1 ∙ s2_r0 in
+    let s3_r2 : s3.vector r2 ≡ v2 = vec_set_other t1 r2 _ s2 n2t1 ∙ s2_r2 in
+    let s3_r3 : s3.vector r3 ≡ v3 = vec_set_other t1 r3 _ s2 n3t1 ∙ s2_r3 in
+    let s4 = set_vector r2 (v_unpckhdq (s3.vector r2) (s3.vector r3)) s3 in
+    let s4_r2 : s4.vector r2 ≡ v_unpckhdq v2 v3 =
+      vec_set_same r2 _ s3 ∙ (λ i. v_unpckhdq (s3_r2 i) (s3_r3 i)) in
+    let s4_r0 : s4.vector r0 ≡ v_unpckhdq v0 v1 = vec_set_other r2 r0 _ s3 n02 ∙ s3_r0 in
+    let s4_t0 : s4.vector t0 ≡ v_unpckldq v0 v1 = vec_set_other r2 t0 _ s3 (λ e. n2t0 (sym e)) ∙ s3_t0 in
+    let s4_t1 : s4.vector t1 ≡ v_unpckldq v2 v3 = vec_set_other r2 t1 _ s3 (λ e. n2t1 (sym e)) ∙ s3_t1 in
+    let s5 = set_vector r1 (v_unpcklqdq (s4.vector t0) (s4.vector t1)) s4 in
+    let s5_r1 : s5.vector r1 ≡ v_unpcklqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_same r1 _ s4 ∙ (λ i. v_unpcklqdq (s4_t0 i) (s4_t1 i)) in
+    let s5_t0 : s5.vector t0 ≡ v_unpckldq v0 v1 = vec_set_other r1 t0 _ s4 (λ e. n1t0 (sym e)) ∙ s4_t0 in
+    let s5_t1 : s5.vector t1 ≡ v_unpckldq v2 v3 = vec_set_other r1 t1 _ s4 (λ e. n1t1 (sym e)) ∙ s4_t1 in
+    let s5_r0 : s5.vector r0 ≡ v_unpckhdq v0 v1 = vec_set_other r1 r0 _ s4 n01 ∙ s4_r0 in
+    let s5_r2 : s5.vector r2 ≡ v_unpckhdq v2 v3 = vec_set_other r1 r2 _ s4 (λ e. n12 (sym e)) ∙ s4_r2 in
+    let s6 = set_vector r3 (v_unpckhqdq (s5.vector t0) (s5.vector t1)) s5 in
+    let s6_r3 : s6.vector r3 ≡ v_unpckhqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_same r3 _ s5 ∙ (λ i. v_unpckhqdq (s5_t0 i) (s5_t1 i)) in
+    let s6_r1 : s6.vector r1 ≡ v_unpcklqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_other r3 r1 _ s5 n13 ∙ s5_r1 in
+    let s6_r0 : s6.vector r0 ≡ v_unpckhdq v0 v1 = vec_set_other r3 r0 _ s5 n03 ∙ s5_r0 in
+    let s6_r2 : s6.vector r2 ≡ v_unpckhdq v2 v3 = vec_set_other r3 r2 _ s5 n23 ∙ s5_r2 in
+    let s7 = set_vector t0 (v_unpcklqdq (s6.vector r0) (s6.vector r2)) s6 in
+    let s7_t0 : s7.vector t0 ≡ v_unpcklqdq (v_unpckhdq v0 v1) (v_unpckhdq v2 v3) =
+      vec_set_same t0 _ s6 ∙ (λ i. v_unpcklqdq (s6_r0 i) (s6_r2 i)) in
+    let s7_r1 : s7.vector r1 ≡ v_unpcklqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_other t0 r1 _ s6 n1t0 ∙ s6_r1 in
+    let s7_r3 : s7.vector r3 ≡ v_unpckhqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_other t0 r3 _ s6 n3t0 ∙ s6_r3 in
+    let s7_r0 : s7.vector r0 ≡ v_unpckhdq v0 v1 = vec_set_other t0 r0 _ s6 n0t0 ∙ s6_r0 in
+    let s7_r2 : s7.vector r2 ≡ v_unpckhdq v2 v3 = vec_set_other t0 r2 _ s6 n2t0 ∙ s6_r2 in
+    let s8 = set_vector t1 (v_unpckhqdq (s7.vector r0) (s7.vector r2)) s7 in
+    let s8_t1 : s8.vector t1 ≡ v_unpckhqdq (v_unpckhdq v0 v1) (v_unpckhdq v2 v3) =
+      vec_set_same t1 _ s7 ∙ (λ i. v_unpckhqdq (s7_r0 i) (s7_r2 i)) in
+    let s8_r1 : s8.vector r1 ≡ v_unpcklqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_other t1 r1 _ s7 n1t1 ∙ s7_r1 in
+    let s8_r3 : s8.vector r3 ≡ v_unpckhqdq (v_unpckldq v0 v1) (v_unpckldq v2 v3) =
+      vec_set_other t1 r3 _ s7 n3t1 ∙ s7_r3 in
+    let s8_t0 : s8.vector t0 ≡ v_unpcklqdq (v_unpckhdq v0 v1) (v_unpckhdq v2 v3) =
+      vec_set_other t1 t0 _ s7 nt01 ∙ s7_t0 in
+    (s8_r1, s8_r3, s8_t0, s8_t1,
+     λ k k0 k1 k2 k3 kt0 kt1.
+       vec_set_other t1 k _ s7 kt1
+       ∙ vec_set_other t0 k _ s6 kt0
+       ∙ vec_set_other r3 k _ s5 k3
+       ∙ vec_set_other r1 k _ s4 k1
+       ∙ vec_set_other r2 k _ s3 k2
+       ∙ vec_set_other t1 k _ s2 kt1
+       ∙ vec_set_other r0 k _ s1 k0
+       ∙ vec_set_other t0 k _ s kt0)
+
+abbrev setup_rot16_code : List Instruction
+setup_rot16_code =
+    [ mov rax (imm 0x0504070601000302)
+    , vmovq xmm0 rax
+    , mov rax (imm 0x0d0c0f0e09080b0a)
+    , vmovq xmm1 rax
+    , vpunpcklqdq xmm0 xmm0 xmm1
+    , vinserti128 ymm0 ymm0 xmm0 1
+    ]
+
+setup_rot16_ok : (s : Registers) → (step_pure setup_rot16_code s).vector 0 ≡ rot16_val
+unfolding RattleAssembly.State.joined lane
+setup_rot16_ok _ = refl
+
+abbrev setup_rot8_code : List Instruction
+setup_rot8_code =
+    [ mov rax (imm 0x0605040702010003)
+    , vmovq xmm0 rax
+    , mov rax (imm 0x0e0d0c0f0a09080b)
+    , vmovq xmm1 rax
+    , vpunpcklqdq xmm0 xmm0 xmm1
+    , vinserti128 ymm0 ymm0 xmm0 1
+    ]
+
+setup_rot8_ok : (s : Registers) → (step_pure setup_rot8_code s).vector 0 ≡ rot8_val
+unfolding RattleAssembly.State.joined lane
+setup_rot8_ok _ = refl
+
+abbrev setup_bcast_imm_code : ℕ → List Instruction
+setup_bcast_imm_code val =
+    [ mov eax (imm val)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    ]
+
+setup_inc8_ok : (s : Registers) → (step_pure (setup_bcast_imm_code 8) s).vector 0 ≡ inc8_val
+unfolding RattleAssembly.State.joined lane
+setup_inc8_ok _ = refl
+
+setup_c0_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const0) s).vector 0 ≡ bcast32 const0
+unfolding RattleAssembly.State.joined lane
+setup_c0_ok _ = refl
+
+setup_c1_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const1) s).vector 0 ≡ bcast32 const1
+unfolding RattleAssembly.State.joined lane
+setup_c1_ok _ = refl
+
+setup_c2_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const2) s).vector 0 ≡ bcast32 const2
+unfolding RattleAssembly.State.joined lane
+setup_c2_ok _ = refl
+
+setup_c3_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const3) s).vector 0 ≡ bcast32 const3
+unfolding RattleAssembly.State.joined lane
+setup_c3_ok _ = refl
+
+abbrev setup_ramp8_code : List Instruction
+setup_ramp8_code =
+    [ mov rax (imm 0x0000000100000000)
+    , vmovq xmm1 rax
+    , mov rax (imm 0x0000000300000002)
+    , vmovq xmm2 rax
+    , vpunpcklqdq xmm1 xmm1 xmm2
+    , mov rax (imm 0x0000000500000004)
+    , vmovq xmm2 rax
+    , mov rax (imm 0x0000000700000006)
+    , vmovq xmm3 rax
+    , vpunpcklqdq xmm2 xmm2 xmm3
+    , vinserti128 ymm1 ymm1 xmm2 1
+    ]
+
+setup_ramp8_ok : (s : Registers)
+    → (step_pure setup_ramp8_code s).vector 1 ≡ ramp8_val
+      × (step_pure setup_ramp8_code s).vector 0 ≡ s.vector 0
+unfolding RattleAssembly.State.joined lane
+setup_ramp8_ok _ = (refl, refl)
+
+-- ## 2. Frame invariant holding masks, inc8, and broadcast initial state `init[0..15]`
+
+record HasInitFrame (f : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ) : Type 0 where
+  m16 : FrameSlot f 1 rot16_val
+  m8 : FrameSlot f 2 rot8_val
+  inc8 : FrameSlot f 3 inc8_val
+  s0 : FrameSlot f 4 (bcast32 const0)
+  s1 : FrameSlot f 5 (bcast32 const1)
+  s2 : FrameSlot f 6 (bcast32 const2)
+  s3 : FrameSlot f 7 (bcast32 const3)
+  s4 : FrameSlot f 8 (bcast32 (read_le_u32 key 0))
+  s5 : FrameSlot f 9 (bcast32 (read_le_u32 key 4))
+  s6 : FrameSlot f 10 (bcast32 (read_le_u32 key 8))
+  s7 : FrameSlot f 11 (bcast32 (read_le_u32 key 12))
+  s8 : FrameSlot f 12 (bcast32 (read_le_u32 key 16))
+  s9 : FrameSlot f 13 (bcast32 (read_le_u32 key 20))
+  s10 : FrameSlot f 14 (bcast32 (read_le_u32 key 24))
+  s11 : FrameSlot f 15 (bcast32 (read_le_u32 key 28))
+  ctr_v : ℕ
+  ctr_lt : ctr_v < 2 ^ 256
+  ctr_lanes : (k : ℕ) → k < 8 → lane size32 k ctr_v ≡ (base_ctr + k) % 2 ^ 32
+  s12 : FrameSlot f 16 ctr_v
+  s13 : FrameSlot f 17 (bcast32 (read_le_u32 nonce 0))
+  s14 : FrameSlot f 18 (bcast32 (read_le_u32 nonce 4))
+  s15 : FrameSlot f 19 (bcast32 (read_le_u32 nonce 8))
+
+-- Preserve `HasInitFrame` when only slots outside `1..19` (such as slot 0 or slot 20) are modified.
+preserve_init_frame : (f f' : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ)
+    → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19 → FrameSlot f slot w → FrameSlot f' slot w)
+    → HasInitFrame f key nonce base_ctr
+    → HasInitFrame f' key nonce base_ctr
+preserve_init_frame f f' key nonce base_ctr keep h = record {
+  m16 = keep 1 _ omega omega h.m16;
+  m8 = keep 2 _ omega omega h.m8;
+  inc8 = keep 3 _ omega omega h.inc8;
+  s0 = keep 4 _ omega omega h.s0;
+  s1 = keep 5 _ omega omega h.s1;
+  s2 = keep 6 _ omega omega h.s2;
+  s3 = keep 7 _ omega omega h.s3;
+  s4 = keep 8 _ omega omega h.s4;
+  s5 = keep 9 _ omega omega h.s5;
+  s6 = keep 10 _ omega omega h.s6;
+  s7 = keep 11 _ omega omega h.s7;
+  s8 = keep 12 _ omega omega h.s8;
+  s9 = keep 13 _ omega omega h.s9;
+  s10 = keep 14 _ omega omega h.s10;
+  s11 = keep 15 _ omega omega h.s11;
+  ctr_v = h.ctr_v;
+  ctr_lt = h.ctr_lt;
+  ctr_lanes = h.ctr_lanes;
+  s12 = keep 16 _ omega omega h.s12;
+  s13 = keep 17 _ omega omega h.s13;
+  s14 = keep 18 _ omega omega h.s14;
+  s15 = keep 19 _ omega omega h.s15;
+}
+
+-- Advance `HasInitFrame` by storing `v_add ctr_v inc8_val` into slot 16 (`base_ctr` -> `base_ctr + 8`).
+advance_init_frame : (f : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ)
+    → (h : HasInitFrame f key nonce base_ctr)
+    → HasInitFrame (stored size64 (31 + 4 * 16) 4 (v_add h.ctr_v inc8_val) f) key nonce (base_ctr + 8)
+advance_init_frame f key nonce base_ctr h =
+    let nv = v_add h.ctr_v inc8_val in
+    let keep = λ (slot w : ℕ) (hne : slot ≡ 16 → ⊥) (hs : FrameSlot f slot w).
+          store_frame_slot_other f 16 slot nv w hne hs in
+    record {
+      m16 = keep 1 _ omega h.m16;
+      m8 = keep 2 _ omega h.m8;
+      inc8 = keep 3 _ omega h.inc8;
+      s0 = keep 4 _ omega h.s0;
+      s1 = keep 5 _ omega h.s1;
+      s2 = keep 6 _ omega h.s2;
+      s3 = keep 7 _ omega h.s3;
+      s4 = keep 8 _ omega h.s4;
+      s5 = keep 9 _ omega h.s5;
+      s6 = keep 10 _ omega h.s6;
+      s7 = keep 11 _ omega h.s7;
+      s8 = keep 12 _ omega h.s8;
+      s9 = keep 13 _ omega h.s9;
+      s10 = keep 14 _ omega h.s10;
+      s11 = keep 15 _ omega h.s11;
+      ctr_v = v_add h.ctr_v inc8_val;
+      ctr_lt = joined-lt size32 8 _;
+      ctr_lanes = λ k hk.
+        lane_vpaddd h.ctr_v inc8_val k hk
+        ∙ rw (h.ctr_lanes k hk, lane_inc8 k hk) omega;
+      s12 = store_frame_slot_same f 16 (v_add h.ctr_v inc8_val);
+      s13 = keep 17 _ omega h.s13;
+      s14 = keep 18 _ omega h.s14;
+      s15 = keep 19 _ omega h.s15;
+    }
+
+read_le_lt : (xs : List ℕ) (off : ℕ)
+    → off + 4 ≤ length xs
+    → ((i : ℕ) → i < length xs → get_or xs i 0 < 256)
+    → read_le_u32 xs off < 2 ^ 32
+read_le_lt xs off fit ok =
+    let e = lane0_joined_bytes4 xs off fit ok in
+    rw (← e) (lane-lt size32 0 _)
+
+lane_bcast_read_le : (xs : List ℕ) (off k : ℕ)
+    → off + 4 ≤ length xs
+    → ((i : ℕ) → i < length xs → get_or xs i 0 < 256)
+    → k < 8
+    → lane size32 k (bcast32 (read_le_u32 xs off)) ≡ read_le_u32 xs off
+unfolding lane
+lane_bcast_read_le xs off k fit ok hk =
+    lane_bcast32 (read_le_u32 xs off) k hk
+    ∙ omega (mod-eq_of_lt (read_le_lt xs off fit ok))
+
+-- ## 3. Shared instruction suffixes matching `kernel8x_code` definitionally
+
+abbrev ep_tail_code : List Instruction
+ep_tail_code =
+    [ vmovdqu ymm0 (at m_rsp 512)
+    , vpaddd ymm0 ymm0 (at m_rsp 96)
+    , vmovdqu (at m_rsp 512) ymm0
+    , add m_r9 (imm 512)
+    , jmp lbl8_outer
+    , label lbl8_done
+    , add m_rsp (imm 776)
+    , vzeroupper
+    , ret
+    ]
+
+abbrev ep_q3_code : List Instruction
+ep_q3_code = quarter_store_8x_code 3 12 13 14 15 0 1 ++ ep_tail_code
+
+abbrev ep_q2_code : List Instruction
+ep_q2_code = quarter_store_8x_code 2 8 9 10 11 0 1 ++ ep_q3_code
+
+abbrev ep_q1_code : List Instruction
+ep_q1_code = quarter_store_8x_code 1 4 5 6 7 0 1 ++ ep_q2_code
+
+abbrev ep_reload45_code : List Instruction
+ep_reload45_code =
+    [ vmovdqu ymm4 (at m_rsp 0)
+    , vmovdqu ymm5 (at m_rsp 640)
+    ]
+    ++ ep_q1_code
+
+abbrev ep_q0_code : List Instruction
+ep_q0_code = quarter_store_8x_code 0 0 1 2 3 4 5 ++ ep_reload45_code
+
+abbrev after_round_8x_code : List Instruction
+after_round_8x_code = dec m_r10 ∷ jnz lbl8_round ∷ epilogue_store_8x_code
+
+abbrev outer_after_load_code : List Instruction
+outer_after_load_code =
+    [ mov m_r10 (imm 10)
+    , label lbl8_round
+    ]
+    ++ double_round_8x_code
+    ++ after_round_8x_code
+
+abbrev outer_from_load_code : List Instruction
+outer_from_load_code = load_state_8x_code ++ outer_after_load_code
+
+abbrev outer_loop_code : List Instruction
+outer_loop_code =
+    [ label lbl8_outer
+    , cmp m_r9 m_r8
+    , jae lbl8_done
+    ]
+    ++ outer_from_load_code
+
+-- ## 4. Proof module parameterized by the call arguments
+
+mod _ (key : List ℕ) (counter : ℕ) (nonce buf : List ℕ) where
+  abbrev arguments : List Argument
+  arguments =
+      [ shared (array (unsigned size8) 32) key
+      , by_value (unsigned size32) counter
+      , shared (array (unsigned size8) 12) nonce
+      , unique_slice (unsigned size8) buf
+      ]
+
+  abbrev orig : ℕ → ℕ
+  orig i = get_or buf i 0
+
+  abbrev wanted : ℕ → ℕ
+  wanted i = bit_xor (orig i) (keystream_byte key counter nonce i)
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length buf) wanted, tt)
+
+  ks_byte_lt : (i : ℕ) → keystream_byte key counter nonce i < 256
+  ks_byte_lt i =
+      let off = i % 64 in
+      let w = chacha20_block_words key ((counter + i / 64) % 2 ^ 32) nonce in
+      let split : (off < 16 ⊎ (16 ≤ off × off < 32)) ⊎ ((32 ≤ off × off < 48) ⊎ 48 ≤ off) = omega in
+      elim split [
+        | inl (inl h) ↦
+            rw (get_or_words_to_bytes_r0 w off h) (lane-lt size8 (off % 4) _)
+        | inl (inr h) ↦
+            let eq : off ≡ 16 + (off - 16) = omega in
+            rw (ap (λ x. get_or (words_to_bytes w) x 0) eq ∙ get_or_words_to_bytes_r1 w (off - 16) omega)
+              (lane-lt size8 ((off - 16) % 4) _)
+        | inr (inl h) ↦
+            let eq : off ≡ 32 + (off - 32) = omega in
+            rw (ap (λ x. get_or (words_to_bytes w) x 0) eq ∙ get_or_words_to_bytes_r2 w (off - 32) omega)
+              (lane-lt size8 ((off - 32) % 4) _)
+        | inr (inr h) ↦
+            let eq : off ≡ 48 + (off - 48) = omega in
+            rw (ap (λ x. get_or (words_to_bytes w) x 0) eq ∙ get_or_words_to_bytes_r3 w (off - 48) omega)
+              (lane-lt size8 ((off - 48) % 4) _)
+      ]
+
+  record EntryBounds (entry : Entry) : Type 0 where
+    rdi_fit : entry.general rdi + 32 < 2 ^ 64
+    rdx_fit : entry.general rdx + 12 < 2 ^ 64
+    rcx_fit : entry.general rcx + length buf < 2 ^ 64
+    rsp_lo : 1024 ≤ entry.general rsp
+    rsp_hi : entry.general rsp < 2 ^ 64
+
+  mod _ (entry : Entry) (valid : AreValid arguments) (aligned : length buf % 512 ≡ 0)
+      (bounds : EntryBounds entry) where
+    abbrev this : Job
+    this = job kernel8x_code call none entry
+
+    abbrev rsp0 : ℕ
+    rsp0 = entry.general rsp
+
+    abbrev key_len : length key ≡ 32
+    key_len = valid.0.0
+
+    abbrev key_ok : (i : ℕ) → i < 32 → get_or key i 0 < 256
+    key_ok = valid.0.1
+
+    abbrev nonce_len : length nonce ≡ 12
+    nonce_len = valid.1.1.0.0
+
+    abbrev nonce_ok : (i : ℕ) → i < 12 → get_or nonce i 0 < 256
+    nonce_ok = valid.1.1.0.1
+
+    abbrev buf_ok : (i : ℕ) → i < length buf → orig i < 256
+    buf_ok = valid.1.1.1.0.1
+
+    hf : FrameArea this rsp0
+    hf = (refl, bounds.rsp_lo, bounds.rsp_hi)
+
+    -- Active data-buffer invariant: bytes where `P j = true` hold `wanted j`, others hold `orig j`.
+    abbrev BufMatches : (ℕ → Bool) → (ℕ → ℕ) → Type 0
+    BufMatches P f = (j : ℕ) → f j ≡ cond (P j) (wanted j) (orig j)
+
+    -- One 16-byte memory-operand XOR + store at `[r11 + rel]` (where `r11 = rcx + i`, `pos = i + rel`).
+    xor16_mem_store_ok : (r i rel : ℕ) (rest : List Instruction)
+        (s : Registers) (c : Contents) (P : ℕ → Bool)
+        → s.general r11 ≡ entry.general rcx + i
+        → i + rel + 16 ≤ length buf
+        → BufMatches P (c 2)
+        → ((m : ℕ) → m < 16 → P (i + rel + m) ≡ false)
+        → ((m : ℕ) → m < 16 →
+            lane size8 (m % 4) (lane size32 (m / 4) (s.vector r))
+            ≡ keystream_byte key counter nonce (i + rel + m))
+        → let P' = λ (j : ℕ). (leb (i + rel) j && ltb j (i + rel + 16)) || P j in
+          ((s' : Registers) (c' : Contents)
+            → s'.general ≡ s.general
+            → ((k : ℕ) → (k ≡ r → ⊥) → s'.vector k ≡ s.vector k)
+            → ((a : ℕ) → (a ≡ 2 → ⊥) → c' a ≡ c a)
+            → BufMatches P' (c' 2)
+            → Block this rest s' c')
+        → Block this
+            (vpxord (vector bits128 r) (vector bits128 r) (at m_r11 rel)
+             ∷ vmovdqu (at m_r11 rel) (vector bits128 r)
+             ∷ rest) s c
+    xor16_mem_store_ok r i rel rest s c P hr11 hfit hbuf hunfilled hks cont =
+        let pos = i + rel in
+        within 2 pos (rw hr11 (omega bounds.rcx_fit), omega, refl) (
+          within 2 pos (rw hr11 (omega bounds.rcx_fit), omega, refl) (
+            let xval = RattleAssembly.State.joined size32 4 λ q.
+                  bit_xor (lane size32 q (s.vector r))
+                    (lane size32 q (RattleAssembly.State.joined size8 16 λ k. c 2 (pos + k))) in
+            let s' = set_vector r xval s in
+            let c' = with_area 2 (stored size8 pos 16 xval (c 2)) c in
+            let P' = λ (j : ℕ). (leb pos j && ltb j (pos + 16)) || P j in
+            let loaded_ok : (m : ℕ) → m < 16 → c 2 (pos + m) < 256 =
+              λ m hm. rw (hbuf (pos + m), hunfilled m hm) (buf_ok (pos + m) omega) in
+            let buf' : BufMatches P' (c' 2) = λ j.
+              let cases : (j < pos ⊎ pos + 16 ≤ j) ⊎ (pos ≤ j × j < pos + 16) = omega in
+              elim cases [
+                | inl out ↦
+                    let keep : stored size8 pos 16 xval (c 2) j ≡ c 2 j =
+                      unfold stored in (grind_qf only out) in
+                    let eq_p : P' j ≡ P j = grind_qf only out in
+                    keep ∙ hbuf j ∙ ap (λ b. cond b (wanted j) (orig j)) (sym eq_p)
+                | inr inside ↦
+                    let m = j - pos in
+                    let hm : m < 16 = omega in
+                    let eq_j : pos + m ≡ j = omega in
+                    let wr : stored size8 pos 16 xval (c 2) j ≡ lane size8 m xval =
+                      unfold stored in (grind_qf only inside) in
+                    let xb = xor16_byte_mem (λ k. c 2 (pos + k)) (s.vector r) m loaded_ok hm in
+                    let hpf : P j ≡ false = rw (← eq_j) (hunfilled m hm) in
+                    let b_orig : c 2 (pos + m) ≡ orig j =
+                      rw eq_j (hbuf j ∙ ap (λ b. cond b (wanted j) (orig j)) hpf) in
+                    let ks_j : lane size8 (m % 4) (lane size32 (m / 4) (s.vector r))
+                               ≡ keystream_byte key counter nonce j =
+                      hks m hm ∙ ap (keystream_byte key counter nonce) eq_j in
+                    let eq_t : P' j ≡ true = grind_qf only inside in
+                    wr ∙ xb ∙ (λ t. bit_xor (b_orig t) (ks_j t))
+                    ∙ ap (λ b. cond b (wanted j) (orig j)) (sym eq_t)
+              ] in
+            rw ((eqb-eq-true_iff r r).1 refl)
+              (cont s' c' refl
+                (λ k hne. vec_set_other r k xval s hne)
+                (λ a hne. grind_qf only hne)
+                buf')))
+
+    -- Quarter-word extraction from `Words` for quarter `q` (`0..3`) and lane `j` (`0..3`).
+    abbrev qword : ℕ → Words → ℕ → ℕ
+    qword zero w = row0_word w
+    qword (suc zero) w = row1_word w
+    qword (suc (suc zero)) w = row2_word w
+    qword _ w = row3_word w
+
+    get_or_words_to_bytes_q : (q : ℕ) → q < 4 → (w : Words) (m : ℕ) → m < 16
+        → get_or (words_to_bytes w) (16 * q + m) 0 ≡ lane size8 (m % 4) (qword q w (m / 4))
+    get_or_words_to_bytes_q zero _ w m hm =
+        let e0 : 16 * 0 + m ≡ m = omega in
+        ap (λ x. get_or (words_to_bytes w) x 0) e0 ∙ get_or_words_to_bytes_r0 w m hm
+    get_or_words_to_bytes_q (suc zero) _ w m hm = get_or_words_to_bytes_r1 w m hm
+    get_or_words_to_bytes_q (suc (suc zero)) _ w m hm = get_or_words_to_bytes_r2 w m hm
+    get_or_words_to_bytes_q (suc (suc (suc zero))) _ w m hm = get_or_words_to_bytes_r3 w m hm
+    get_or_words_to_bytes_q (suc (suc (suc (suc _)))) h _ _ _ = absurd omega
+
+    -- Connect `qword q (chacha20_block_words ...)` to `keystream_byte` at `i + 64 * b + 16 * q + m`.
+    ks_at_qb : (i q b m : ℕ) → i % 64 ≡ 0 → q < 4 → b < 8 → m < 16
+        → let w = chacha20_block_words key ((counter + i / 64 + b) % 2 ^ 32) nonce in
+          lane size8 (m % 4) (qword q w (m / 4))
+          ≡ keystream_byte key counter nonce (i + (64 * b + 16 * q) + m)
+    ks_at_qb i q b m h64 hq hb hm =
+        let pos = i + (64 * b + 16 * q) + m in
+        let eq_ctr : (counter + pos / 64) % 2 ^ 32 ≡ (counter + i / 64 + b) % 2 ^ 32 = omega in
+        let eq_off : pos % 64 ≡ 16 * q + m = omega in
+        sym (get_or_words_to_bytes_q q hq _ m hm)
+        ∙ ap (λ r. get_or (chacha20_block key ((counter + i / 64 + b) % 2 ^ 32) nonce) r 0) (sym eq_off)
+        ∙ ap (λ c. get_or (chacha20_block key c nonce) (pos % 64) 0) (sym eq_ctr)
+
+    -- Generic quarter-store proof for `quarter_store_8x_code q r0 r1 r2 r3 t0 t1`:
+    -- adds `init[4*q..4*q+3]` from stack slots `4+4*q..7+4*q`, runs 4x4 in-lane transpose,
+    -- and XOR-stores all 8 blocks' 16-byte slices for quarter `q`.
+    abbrev quarter_pred : ℕ → ℕ → ℕ → Bool
+    quarter_pred i q j = ltb j i || (ltb j (i + 512) && ltb ((j - i) % 64) (16 * q))
+
+    quarter_store_8x_ok : (q r0 r1 r2 r3 t0 t1 i : ℕ) (rest : List Instruction)
+        (s : Registers) (c : Contents) (fin : ℕ → Words)
+        → q < 4
+        → i % 64 ≡ 0
+        → i + 512 ≤ length buf
+        → (r0 ≡ r1 → ⊥) → (r0 ≡ r2 → ⊥) → (r0 ≡ r3 → ⊥) → (r0 ≡ t0 → ⊥) → (r0 ≡ t1 → ⊥)
+        → (r1 ≡ r2 → ⊥) → (r1 ≡ r3 → ⊥) → (r1 ≡ t0 → ⊥) → (r1 ≡ t1 → ⊥)
+        → (r2 ≡ r3 → ⊥) → (r2 ≡ t0 → ⊥) → (r2 ≡ t1 → ⊥)
+        → (r3 ≡ t0 → ⊥) → (r3 ≡ t1 → ⊥) → (t0 ≡ t1 → ⊥)
+        → s.general rsp ≡ rsp0 - 776
+        → s.general r11 ≡ entry.general rcx + i
+        → HasInitFrame (c 3) key nonce (counter + i / 64)
+        → BufMatches (quarter_pred i q) (c 2)
+        → (v0_init v1_init v2_init v3_init : ℕ)
+        → FrameSlot (c 3) (4 + 4 * q + 0) v0_init → v0_init < 2 ^ 256
+        → FrameSlot (c 3) (4 + 4 * q + 1) v1_init → v1_init < 2 ^ 256
+        → FrameSlot (c 3) (4 + 4 * q + 2) v2_init → v2_init < 2 ^ 256
+        → FrameSlot (c 3) (4 + 4 * q + 3) v3_init → v3_init < 2 ^ 256
+        → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector r0) v0_init) ≡ qword q (fin b) 0)
+        → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector r1) v1_init) ≡ qword q (fin b) 1)
+        → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector r2) v2_init) ≡ qword q (fin b) 2)
+        → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector r3) v3_init) ≡ qword q (fin b) 3)
+        → ((b : ℕ) → b < 8 → fin b ≡ chacha20_block_words key ((counter + i / 64 + b) % 2 ^ 32) nonce)
+        → ((s' : Registers) (c' : Contents)
+            → s'.general ≡ s.general
+            → ((k : ℕ) → (k ≡ r0 → ⊥) → (k ≡ r1 → ⊥) → (k ≡ r2 → ⊥) → (k ≡ r3 → ⊥)
+                → (k ≡ t0 → ⊥) → (k ≡ t1 → ⊥) → s'.vector k ≡ s.vector k)
+            → ((a : ℕ) → (a ≡ 2 → ⊥) → c' a ≡ c a)
+            → BufMatches (quarter_pred i (q + 1)) (c' 2)
+            → Block this rest s' c')
+        → Block this (quarter_store_8x_code q r0 r1 r2 r3 t0 t1 ++ rest) s c
+    quarter_store_8x_ok q r0 r1 r2 r3 t0 t1 i rest s c fin
+        hq h64 hfit n01 n02 n03 n0t0 n0t1 n12 n13 n1t0 n1t1 n23 n2t0 n2t1 n3t0 n3t1 nt01
+        hrsp hr11 hfr hbuf
+        iv0 iv1 iv2 iv3 hfs0 hlt0 hfs1 hlt1 hfs2 hlt2 hfs3 hlt3
+        ha0 ha1 ha2 ha3 hfin cont =
+        let off = 16 * q in
+        let base_slot = 128 + 128 * q in
+        let yr0 = vector bits256 r0 in
+        let yr1 = vector bits256 r1 in
+        let yr2 = vector bits256 r2 in
+        let yr3 = vector bits256 r3 in
+        let yt0 = vector bits256 t0 in
+        let yt1 = vector bits256 t1 in
+        let xr0 = vector bits128 r0 in
+        let xr1 = vector bits128 r1 in
+        let xr2 = vector bits128 r2 in
+        let xr3 = vector bits128 r3 in
+        let xt0 = vector bits128 t0 in
+        let xt1 = vector bits128 t1 in
+        let s_p3 =
+              [ vextracti128 xr2 yt1 1
+              , vpxord xt1 xt1 (at m_r11 (192 + off))
+              , vmovdqu (at m_r11 (192 + off)) xt1
+              , vpxord xr2 xr2 (at m_r11 (448 + off))
+              , vmovdqu (at m_r11 (448 + off)) xr2
+              ] ++ rest in
+        let s_p2 =
+              [ vextracti128 xr0 yt0 1
+              , vpxord xt0 xt0 (at m_r11 (128 + off))
+              , vmovdqu (at m_r11 (128 + off)) xt0
+              , vpxord xr0 xr0 (at m_r11 (384 + off))
+              , vmovdqu (at m_r11 (384 + off)) xr0
+              ] ++ s_p3 in
+        let s_p1 =
+              [ vextracti128 xr2 yr3 1
+              , vpxord xr3 xr3 (at m_r11 (64 + off))
+              , vmovdqu (at m_r11 (64 + off)) xr3
+              , vpxord xr2 xr2 (at m_r11 (320 + off))
+              , vmovdqu (at m_r11 (320 + off)) xr2
+              ] ++ s_p2 in
+        let s_p0 =
+              [ vextracti128 xr0 yr1 1
+              , vpxord xr1 xr1 (at m_r11 (0 + off))
+              , vmovdqu (at m_r11 (0 + off)) xr1
+              , vpxord xr0 xr0 (at m_r11 (256 + off))
+              , vmovdqu (at m_r11 (256 + off)) xr0
+              ] ++ s_p1 in
+        let tr_code =
+              [ vpunpckldq yt0 yr0 yr1
+              , vpunpckhdq yr0 yr0 yr1
+              , vpunpckldq yt1 yr2 yr3
+              , vpunpckhdq yr2 yr2 yr3
+              , vpunpcklqdq yr1 yt0 yt1
+              , vpunpckhqdq yr3 yt0 yt1
+              , vpunpcklqdq yt0 yr0 yr2
+              , vpunpckhqdq yt1 yr0 yr2
+              ] in
+        let after_a3 = tr_code ++ s_p0 in
+        let after_a2 = vpaddd yr3 yr3 (at m_rsp (base_slot + 96)) ∷ after_a3 in
+        let after_a1 = vpaddd yr2 yr2 (at m_rsp (base_slot + 64)) ∷ after_a2 in
+        let after_a0 = vpaddd yr1 yr1 (at m_rsp (base_slot + 32)) ∷ after_a1 in
+        let e0 : base_slot + 0 ≡ 32 * (4 + 4 * q + 0) = omega in
+        let e1 : base_slot + 32 ≡ 32 * (4 + 4 * q + 1) = omega in
+        let e2 : base_slot + 64 ≡ 32 * (4 + 4 * q + 2) = omega in
+        let e3 : base_slot + 96 ≡ 32 * (4 + 4 * q + 3) = omega in
+        let v0a = v_add (s.vector r0) iv0 in
+        let v1a = v_add (s.vector r1) iv1 in
+        let v2a = v_add (s.vector r2) iv2 in
+        let v3a = v_add (s.vector r3) iv3 in
+        rw e0 (block_vpaddd_slot this rsp0 (4 + 4 * q + 0) r0 iv0 after_a0 s c hf hrsp omega hfs0 hlt0 (
+          let s_a0 = set_vector r0 v0a s in
+          let v1_eq : s_a0.vector r1 ≡ s.vector r1 = vec_set_other r0 r1 _ s (λ e. n01 (sym e)) in
+          rw e1 (block_vpaddd_slot this rsp0 (4 + 4 * q + 1) r1 iv1 after_a1 s_a0 c hf hrsp omega hfs1 hlt1 (
+            let s_a1 = set_vector r1 (v_add (s_a0.vector r1) iv1) s_a0 in
+            let v2_eq : s_a1.vector r2 ≡ s.vector r2 =
+              vec_set_other r1 r2 _ s_a0 (λ e. n12 (sym e)) ∙ vec_set_other r0 r2 _ s (λ e. n02 (sym e)) in
+            rw e2 (block_vpaddd_slot this rsp0 (4 + 4 * q + 2) r2 iv2 after_a2 s_a1 c hf hrsp omega hfs2 hlt2 (
+              let s_a2 = set_vector r2 (v_add (s_a1.vector r2) iv2) s_a1 in
+              let v3_eq : s_a2.vector r3 ≡ s.vector r3 =
+                vec_set_other r2 r3 _ s_a1 (λ e. n23 (sym e))
+                ∙ vec_set_other r1 r3 _ s_a0 (λ e. n13 (sym e))
+                ∙ vec_set_other r0 r3 _ s (λ e. n03 (sym e)) in
+              rw e3 (block_vpaddd_slot this rsp0 (4 + 4 * q + 3) r3 iv3 after_a3 s_a2 c hf hrsp omega hfs3 hlt3 (
+                let s_a3 = set_vector r3 (v_add (s_a2.vector r3) iv3) s_a2 in
+                let sv0 : s_a3.vector r0 ≡ v0a =
+                  vec_set_other r3 r0 _ s_a2 n03
+                  ∙ vec_set_other r2 r0 _ s_a1 n02
+                  ∙ vec_set_other r1 r0 _ s_a0 n01
+                  ∙ vec_set_same r0 v0a s in
+                let sv1 : s_a3.vector r1 ≡ v1a =
+                  vec_set_other r3 r1 _ s_a2 n13
+                  ∙ vec_set_other r2 r1 _ s_a1 n12
+                  ∙ vec_set_same r1 _ s_a0
+                  ∙ ap (λ x. v_add x iv1) v1_eq in
+                let sv2 : s_a3.vector r2 ≡ v2a =
+                  vec_set_other r3 r2 _ s_a2 n23
+                  ∙ vec_set_same r2 _ s_a1
+                  ∙ ap (λ x. v_add x iv2) v2_eq in
+                let sv3 : s_a3.vector r3 ≡ v3a =
+                  vec_set_same r3 _ s_a2 ∙ ap (λ x. v_add x iv3) v3_eq in
+                let s_tr = step_pure tr_code s_a3 in
+                let st = step_tr_8x r0 r1 r2 r3 t0 t1 v0a v1a v2a v3a s_a3
+                      n01 n02 n03 n0t0 n0t1 n12 n13 n1t0 n1t1 n23 n2t0 n2t1 n3t0 n3t1 nt01
+                      sv0 sv1 sv2 sv3 in
+                let t0_v = v_unpckldq v0a v1a in
+                let u0_v = v_unpckhdq v0a v1a in
+                let t1_v = v_unpckldq v2a v3a in
+                let u2_v = v_unpckhdq v2a v3a in
+                let o0 = v_unpcklqdq t0_v t1_v in
+                let o1 = v_unpckhqdq t0_v t1_v in
+                let o2 = v_unpcklqdq u0_v u2_v in
+                let o3 = v_unpckhqdq u0_v u2_v in
+                let str_r1 : s_tr.vector r1 ≡ o0 = st.0 in
+                let str_r3 : s_tr.vector r3 ≡ o1 = st.1 in
+                let str_t0 : s_tr.vector t0 ≡ o2 = st.2 in
+                let str_t1 : s_tr.vector t1 ≡ o3 = st.3 in
+                let str_keep = st.4 in
+                let tr = transpose4x4_ok v0a v1a v2a v3a (λ b j. qword q (fin b) j) ha0 ha1 ha2 ha3 in
+                let ks_lo = λ (b : ℕ) (hb : b < 8) (vec : ℕ) (hvec : (j : ℕ) → j < 4 → lane size32 j vec ≡ qword q (fin b) j) (m : ℕ) (hm : m < 16).
+                      ap (lane size8 (m % 4)) (hvec (m / 4) omega ∙ ap (λ w. qword q w (m / 4)) (hfin b hb))
+                      ∙ ks_at_qb i q b m h64 hq hb hm in
+                let ks_hi = λ (b : ℕ) (hb : b < 8) (vec : ℕ) (hvec : (j : ℕ) → j < 4 → lane size32 (4 + j) vec ≡ qword q (fin b) j) (m : ℕ) (hm : m < 16).
+                      ap (lane size8 (m % 4))
+                        (lane32_high_half vec (m / 4) omega ∙ hvec (m / 4) omega ∙ ap (λ w. qword q w (m / 4)) (hfin b hb))
+                      ∙ ks_at_qb i q b m h64 hq hb hm in
+                -- Pair 0: blocks 0 & 4
+                let s_x0 = set_vector r0 (cut bits128 (s_tr.vector r1 / 2 ^ 128)) s_tr in
+                let sx0_r1 : s_x0.vector r1 ≡ o0 = vec_set_other r0 r1 _ s_tr (λ e. n01 (sym e)) ∙ str_r1 in
+                let sx0_r0 : s_x0.vector r0 ≡ cut bits128 (o0 / 2 ^ 128) =
+                  vec_set_same r0 _ s_tr ∙ ap (λ x. cut bits128 (x / 2 ^ 128)) str_r1 in
+                xor16_mem_store_ok r1 i (0 + off)
+                  (vpxord xr0 xr0 (at m_r11 (256 + off)) ∷ vmovdqu (at m_r11 (256 + off)) xr0 ∷ s_p1)
+                  s_x0 c (quarter_pred i q) hr11 omega hbuf
+                  (λ m hm. grind_qf only (hq, hm, h64))
+                  (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) sx0_r1 ∙ ks_lo 0 omega o0 tr.0 m hm)
+                  (λ s_b0 c_b0 hg0 hv0 hc0 hb0.
+                    xor16_mem_store_ok r0 i (256 + off) s_p1 s_b0 c_b0 _ (rw hg0 hr11) omega hb0
+                      (λ m hm. grind_qf only (hq, hm, h64))
+                      (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) (hv0 r0 n01 ∙ sx0_r0) ∙ ks_hi 4 omega o0 tr.1 m hm)
+                      (λ s_b4 c_b4 hg4 hv4 hc4 hb4.
+                        -- Pair 1: blocks 1 & 5
+                        let s_x1 = set_vector r2 (cut bits128 (s_b4.vector r3 / 2 ^ 128)) s_b4 in
+                        let v_r3 : s_b4.vector r3 ≡ o1 =
+                          hv4 r3 (λ e. n03 (sym e)) ∙ hv0 r3 (λ e. n13 (sym e)) ∙ vec_set_other r0 r3 _ s_tr (λ e. n03 (sym e)) ∙ str_r3 in
+                        let sx1_r3 : s_x1.vector r3 ≡ o1 = vec_set_other r2 r3 _ s_b4 (λ e. n23 (sym e)) ∙ v_r3 in
+                        let sx1_r2 : s_x1.vector r2 ≡ cut bits128 (o1 / 2 ^ 128) =
+                          vec_set_same r2 _ s_b4 ∙ ap (λ x. cut bits128 (x / 2 ^ 128)) v_r3 in
+                        xor16_mem_store_ok r3 i (64 + off)
+                          (vpxord xr2 xr2 (at m_r11 (320 + off)) ∷ vmovdqu (at m_r11 (320 + off)) xr2 ∷ s_p2)
+                          s_x1 c_b4 _ (rw (hg4 ∙ hg0) hr11) omega hb4
+                          (λ m hm. grind_qf only (hq, hm, h64))
+                          (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) sx1_r3 ∙ ks_lo 1 omega o1 tr.2 m hm)
+                          (λ s_b1 c_b1 hg1 hv1 hc1 hb1.
+                            xor16_mem_store_ok r2 i (320 + off) s_p2 s_b1 c_b1 _ (rw (hg1 ∙ hg4 ∙ hg0) hr11) omega hb1
+                              (λ m hm. grind_qf only (hq, hm, h64))
+                              (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) (hv1 r2 n23 ∙ sx1_r2) ∙ ks_hi 5 omega o1 tr.3 m hm)
+                              (λ s_b5 c_b5 hg5 hv5 hc5 hb5.
+                                -- Pair 2: blocks 2 & 6
+                                let s_x2 = set_vector r0 (cut bits128 (s_b5.vector t0 / 2 ^ 128)) s_b5 in
+                                let v_t0 : s_b5.vector t0 ≡ o2 =
+                                  hv5 t0 (λ e. n2t0 (sym e)) ∙ hv1 t0 (λ e. n3t0 (sym e))
+                                  ∙ vec_set_other r2 t0 _ s_b4 (λ e. n2t0 (sym e))
+                                  ∙ hv4 t0 (λ e. n0t0 (sym e)) ∙ hv0 t0 (λ e. n1t0 (sym e))
+                                  ∙ vec_set_other r0 t0 _ s_tr (λ e. n0t0 (sym e)) ∙ str_t0 in
+                                let sx2_t0 : s_x2.vector t0 ≡ o2 = vec_set_other r0 t0 _ s_b5 (λ e. n0t0 (sym e)) ∙ v_t0 in
+                                let sx2_r0 : s_x2.vector r0 ≡ cut bits128 (o2 / 2 ^ 128) =
+                                  vec_set_same r0 _ s_b5 ∙ ap (λ x. cut bits128 (x / 2 ^ 128)) v_t0 in
+                                xor16_mem_store_ok t0 i (128 + off)
+                                  (vpxord xr0 xr0 (at m_r11 (384 + off)) ∷ vmovdqu (at m_r11 (384 + off)) xr0 ∷ s_p3)
+                                  s_x2 c_b5 _ (rw (hg5 ∙ hg1 ∙ hg4 ∙ hg0) hr11) omega hb5
+                                  (λ m hm. grind_qf only (hq, hm, h64))
+                                  (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) sx2_t0 ∙ ks_lo 2 omega o2 tr.4 m hm)
+                                  (λ s_b2 c_b2 hg2 hv2 hc2 hb2.
+                                    xor16_mem_store_ok r0 i (384 + off) s_p3 s_b2 c_b2 _ (rw (hg2 ∙ hg5 ∙ hg1 ∙ hg4 ∙ hg0) hr11) omega hb2
+                                      (λ m hm. grind_qf only (hq, hm, h64))
+                                      (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) (hv2 r0 n0t0 ∙ sx2_r0) ∙ ks_hi 6 omega o2 tr.5 m hm)
+                                      (λ s_b6 c_b6 hg6 hv6 hc6 hb6.
+                                        -- Pair 3: blocks 3 & 7
+                                        let s_x3 = set_vector r2 (cut bits128 (s_b6.vector t1 / 2 ^ 128)) s_b6 in
+                                        let v_t1 : s_b6.vector t1 ≡ o3 =
+                                          hv6 t1 (λ e. n0t1 (sym e)) ∙ hv2 t1 (λ e. nt01 (sym e))
+                                          ∙ vec_set_other r0 t1 _ s_b5 (λ e. n0t1 (sym e))
+                                          ∙ hv5 t1 (λ e. n2t1 (sym e)) ∙ hv1 t1 (λ e. n3t1 (sym e))
+                                          ∙ vec_set_other r2 t1 _ s_b4 (λ e. n2t1 (sym e))
+                                          ∙ hv4 t1 (λ e. n0t1 (sym e)) ∙ hv0 t1 (λ e. n1t1 (sym e))
+                                          ∙ vec_set_other r0 t1 _ s_tr (λ e. n0t1 (sym e)) ∙ str_t1 in
+                                        let sx3_t1 : s_x3.vector t1 ≡ o3 = vec_set_other r2 t1 _ s_b6 (λ e. n2t1 (sym e)) ∙ v_t1 in
+                                        let sx3_r2 : s_x3.vector r2 ≡ cut bits128 (o3 / 2 ^ 128) =
+                                          vec_set_same r2 _ s_b6 ∙ ap (λ x. cut bits128 (x / 2 ^ 128)) v_t1 in
+                                        xor16_mem_store_ok t1 i (192 + off)
+                                          (vpxord xr2 xr2 (at m_r11 (448 + off)) ∷ vmovdqu (at m_r11 (448 + off)) xr2 ∷ rest)
+                                          s_x3 c_b6 _ (rw (hg6 ∙ hg2 ∙ hg5 ∙ hg1 ∙ hg4 ∙ hg0) hr11) omega hb6
+                                          (λ m hm. grind_qf only (hq, hm, h64))
+                                          (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) sx3_t1 ∙ ks_lo 3 omega o3 tr.6 m hm)
+                                          (λ s_b3 c_b3 hg3 hv3 hc3 hb3.
+                                            xor16_mem_store_ok r2 i (448 + off) rest s_b3 c_b3 _
+                                              (rw (hg3 ∙ hg6 ∙ hg2 ∙ hg5 ∙ hg1 ∙ hg4 ∙ hg0) hr11) omega hb3
+                                              (λ m hm. grind_qf only (hq, hm, h64))
+                                              (λ m hm. ap (λ x. lane size8 (m % 4) (lane size32 (m / 4) x)) (hv3 r2 n2t1 ∙ sx3_r2) ∙ ks_hi 7 omega o3 tr.7 m hm)
+                                              (λ s_b7 c_b7 hg7 hv7 hc7 hb7.
+                                                let collapse : BufMatches (quarter_pred i (q + 1)) (c_b7 2) = λ j.
+                                                  let eq_p :
+                                                        ((leb (i + (448 + off)) j && ltb j (i + (448 + off) + 16))
+                                                         || ((leb (i + (192 + off)) j && ltb j (i + (192 + off) + 16))
+                                                             || ((leb (i + (384 + off)) j && ltb j (i + (384 + off) + 16))
+                                                                 || ((leb (i + (128 + off)) j && ltb j (i + (128 + off) + 16))
+                                                                     || ((leb (i + (320 + off)) j && ltb j (i + (320 + off) + 16))
+                                                                         || ((leb (i + (64 + off)) j && ltb j (i + (64 + off) + 16))
+                                                                             || ((leb (i + (256 + off)) j && ltb j (i + (256 + off) + 16))
+                                                                                 || ((leb (i + (0 + off)) j && ltb j (i + (0 + off) + 16))
+                                                                                     || quarter_pred i q j))))))))
+                                                        ≡ quarter_pred i (q + 1) j =
+                                                    grind_qf only (hq, h64) in
+                                                  hb7 j ∙ ap (λ b. cond b (wanted j) (orig j)) eq_p in
+                                                cont s_b7 c_b7
+                                                  (hg7 ∙ hg3 ∙ hg6 ∙ hg2 ∙ hg5 ∙ hg1 ∙ hg4 ∙ hg0)
+                                                  (λ k k0 k1 k2 k3 kt0 kt1.
+                                                    hv7 k k2 ∙ hv3 k kt1 ∙ vec_set_other r2 k _ s_b6 k2
+                                                    ∙ hv6 k k0 ∙ hv2 k kt0 ∙ vec_set_other r0 k _ s_b5 k0
+                                                    ∙ hv5 k k2 ∙ hv1 k k3 ∙ vec_set_other r2 k _ s_b4 k2
+                                                    ∙ hv4 k k0 ∙ hv0 k k1 ∙ vec_set_other r0 k _ s_tr k0
+                                                    ∙ str_keep k k0 k1 k2 k3 kt0 kt1
+                                                    ∙ vec_set_other r3 k _ s_a2 k3
+                                                    ∙ vec_set_other r2 k _ s_a1 k2
+                                                    ∙ vec_set_other r1 k _ s_a0 k1
+                                                    ∙ vec_set_other r0 k _ s k0)
+                                                  (λ a hne. hc7 a hne ∙ hc3 a hne ∙ hc6 a hne ∙ hc2 a hne ∙ hc5 a hne ∙ hc1 a hne ∙ hc4 a hne ∙ hc0 a hne)
+                                                  collapse))))))))))))))))
+
+    -- ## 5. Loop state record & helper for loading initial 16 state vectors
+
+    -- Callee-saved GPRs other than rsp (rsp = rsp0 - 776 during the loop, restored at lbl8_done).
+    record CalleeKept (s : Registers) : Type 0 where
+      rbx_eq : s.general RattleAssembly.State.rbx ≡ entry.general RattleAssembly.State.rbx
+      rbp_eq : s.general RattleAssembly.State.rbp ≡ entry.general RattleAssembly.State.rbp
+      r12_eq : s.general RattleAssembly.State.r12 ≡ entry.general RattleAssembly.State.r12
+      r13_eq : s.general RattleAssembly.State.r13 ≡ entry.general RattleAssembly.State.r13
+      r14_eq : s.general RattleAssembly.State.r14 ≡ entry.general RattleAssembly.State.r14
+      r15_eq : s.general RattleAssembly.State.r15 ≡ entry.general RattleAssembly.State.r15
+
+    callee_of_gen : (s s' : Registers) → s'.general ≡ s.general → CalleeKept s → CalleeKept s'
+    callee_of_gen s s' eq c = record {
+      rbx_eq = rw eq c.rbx_eq;
+      rbp_eq = rw eq c.rbp_eq;
+      r12_eq = rw eq c.r12_eq;
+      r13_eq = rw eq c.r13_eq;
+      r14_eq = rw eq c.r14_eq;
+      r15_eq = rw eq c.r15_eq;
+    }
+
+    vert_of_vec : (s s' : Registers) (ws : ℕ → Words) → s'.vector ≡ s.vector → HasVert s ws → HasVert s' ws
+    vert_of_vec s s' ws eq h = record {
+      v0  = rw eq h.v0;  v1  = rw eq h.v1;  v2  = rw eq h.v2;  v3  = rw eq h.v3;
+      v4  = rw eq h.v4;  v5  = rw eq h.v5;  v6  = rw eq h.v6;  v7  = rw eq h.v7;
+      v8  = rw eq h.v8;  v9  = rw eq h.v9;  v10 = rw eq h.v10; v11 = rw eq h.v11;
+      v12 = rw eq h.v12; v13 = rw eq h.v13; v14 = rw eq h.v14; v15 = rw eq h.v15;
+      b4 = rw eq h.b4; b5 = rw eq h.b5;
+    }
+
+    record LoopState (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+      callee : CalleeKept s
+      rsp_eq : s.general rsp ≡ rsp0 - 776
+      rdi_eq : s.general rdi ≡ entry.general rdi
+      rdx_eq : s.general rdx ≡ entry.general rdx
+      rcx_eq : s.general rcx ≡ entry.general rcx
+      r8_eq : s.general r8 ≡ length buf
+      r9_eq : s.general r9 ≡ i
+      ro : (c 0 ≡ (λ idx. get_or key idx 0)) × (c 1 ≡ (λ idx. get_or nonce idx 0))
+      frame_ok : HasInitFrame (c 3) key nonce (counter + i / 64)
+      filled : IsFilled i orig wanted (c 2)
+
+    -- Load all 16 initial vertical vectors from stack slots 4..19 into ymm0..ymm15.
+    block_load_state_8x : (i : ℕ) (s : Registers) (c : Contents)
+        → LoopState i s c
+        → ((s' : Registers)
+            → s'.general ≡ s.general
+            → HasVert s' (λ k. init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+            → Block this outer_after_load_code s' c)
+        → Block this outer_from_load_code s c
+    block_load_state_8x i s c now cont =
+        let hfr = now.frame_ok in
+        let l15 = vmovdqu ymm15 (at m_rsp 608) ∷ outer_after_load_code in
+        let l14 = vmovdqu ymm14 (at m_rsp 576) ∷ l15 in
+        let l13 = vmovdqu ymm13 (at m_rsp 544) ∷ l14 in
+        let l12 = vmovdqu ymm12 (at m_rsp 512) ∷ l13 in
+        let l11 = vmovdqu ymm11 (at m_rsp 480) ∷ l12 in
+        let l10 = vmovdqu ymm10 (at m_rsp 448) ∷ l11 in
+        let l9  = vmovdqu ymm9  (at m_rsp 416) ∷ l10 in
+        let l8  = vmovdqu ymm8  (at m_rsp 384) ∷ l9 in
+        let l7  = vmovdqu ymm7  (at m_rsp 352) ∷ l8 in
+        let l6  = vmovdqu ymm6  (at m_rsp 320) ∷ l7 in
+        let l5  = vmovdqu ymm5  (at m_rsp 288) ∷ l6 in
+        let l4  = vmovdqu ymm4  (at m_rsp 256) ∷ l5 in
+        let l3  = vmovdqu ymm3  (at m_rsp 224) ∷ l4 in
+        let l2  = vmovdqu ymm2  (at m_rsp 192) ∷ l3 in
+        let l1  = vmovdqu ymm1  (at m_rsp 160) ∷ l2 in
+        block_load_slot this rsp0 4  0  _ l1  s c hf now.rsp_eq omega hfr.s0  (bcast32_lt _) (
+        block_load_slot this rsp0 5  1  _ l2  _ c hf now.rsp_eq omega hfr.s1  (bcast32_lt _) (
+        block_load_slot this rsp0 6  2  _ l3  _ c hf now.rsp_eq omega hfr.s2  (bcast32_lt _) (
+        block_load_slot this rsp0 7  3  _ l4  _ c hf now.rsp_eq omega hfr.s3  (bcast32_lt _) (
+        block_load_slot this rsp0 8  4  _ l5  _ c hf now.rsp_eq omega hfr.s4  (bcast32_lt _) (
+        block_load_slot this rsp0 9  5  _ l6  _ c hf now.rsp_eq omega hfr.s5  (bcast32_lt _) (
+        block_load_slot this rsp0 10 6  _ l7  _ c hf now.rsp_eq omega hfr.s6  (bcast32_lt _) (
+        block_load_slot this rsp0 11 7  _ l8  _ c hf now.rsp_eq omega hfr.s7  (bcast32_lt _) (
+        block_load_slot this rsp0 12 8  _ l9  _ c hf now.rsp_eq omega hfr.s8  (bcast32_lt _) (
+        block_load_slot this rsp0 13 9  _ l10 _ c hf now.rsp_eq omega hfr.s9  (bcast32_lt _) (
+        block_load_slot this rsp0 14 10 _ l11 _ c hf now.rsp_eq omega hfr.s10 (bcast32_lt _) (
+        block_load_slot this rsp0 15 11 _ l12 _ c hf now.rsp_eq omega hfr.s11 (bcast32_lt _) (
+        block_load_slot this rsp0 16 12 _ l13 _ c hf now.rsp_eq omega hfr.s12 hfr.ctr_lt (
+        block_load_slot this rsp0 17 13 _ l14 _ c hf now.rsp_eq omega hfr.s13 (bcast32_lt _) (
+        block_load_slot this rsp0 18 14 _ l15 _ c hf now.rsp_eq omega hfr.s14 (bcast32_lt _) (
+        block_load_slot this rsp0 19 15 _ outer_after_load_code _ c hf now.rsp_eq omega hfr.s15 (bcast32_lt _) (
+          let hv : HasVert _ (λ k. init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce) = record {
+            v0  = lane_const0;
+            v1  = lane_const1;
+            v2  = lane_const2;
+            v3  = lane_const3;
+            v4  = λ k hk. lane_bcast_read_le key 0  k (rw key_len omega) (rw key_len key_ok) hk;
+            v5  = λ k hk. lane_bcast_read_le key 4  k (rw key_len omega) (rw key_len key_ok) hk;
+            v6  = λ k hk. lane_bcast_read_le key 8  k (rw key_len omega) (rw key_len key_ok) hk;
+            v7  = λ k hk. lane_bcast_read_le key 12 k (rw key_len omega) (rw key_len key_ok) hk;
+            v8  = λ k hk. lane_bcast_read_le key 16 k (rw key_len omega) (rw key_len key_ok) hk;
+            v9  = λ k hk. lane_bcast_read_le key 20 k (rw key_len omega) (rw key_len key_ok) hk;
+            v10 = λ k hk. lane_bcast_read_le key 24 k (rw key_len omega) (rw key_len key_ok) hk;
+            v11 = λ k hk. lane_bcast_read_le key 28 k (rw key_len omega) (rw key_len key_ok) hk;
+            v12 = λ k hk. hfr.ctr_lanes k hk ∙ omega;
+            v13 = λ k hk. lane_bcast_read_le nonce 0 k (rw nonce_len omega) (rw nonce_len nonce_ok) hk;
+            v14 = λ k hk. lane_bcast_read_le nonce 4 k (rw nonce_len omega) (rw nonce_len nonce_ok) hk;
+            v15 = λ k hk. lane_bcast_read_le nonce 8 k (rw nonce_len omega) (rw nonce_len nonce_ok) hk;
+            b4 = bcast32_lt _;
+            b5 = bcast32_lt _;
+          } in
+          cont _ refl hv))))))))))))))))
+
+    -- ## 6. Epilogue: add init + transpose + XOR-store all 4 quarters + advance counter + jump
+
+    filled_to_q0 : (i : ℕ) (f : ℕ → ℕ) → IsFilled i orig wanted f → BufMatches (quarter_pred i 0) f
+    filled_to_q0 i f hfill j =
+        let cases : j < i ⊎ i ≤ j = omega in
+        elim cases [
+          | inl lt ↦
+              let eq_t : quarter_pred i 0 j ≡ true = grind_qf only lt in
+              hfill.below j lt ∙ ap (λ b. cond b (wanted j) (orig j)) (sym eq_t)
+          | inr ge ↦
+              let eq_f : quarter_pred i 0 j ≡ false = grind_qf only ge in
+              hfill.above j ge ∙ ap (λ b. cond b (wanted j) (orig j)) (sym eq_f)
+        ]
+
+    q4_to_filled : (i : ℕ) (f : ℕ → ℕ) → BufMatches (quarter_pred i 4) f → IsFilled (i + 512) orig wanted f
+    q4_to_filled i f hb = record {
+      below = λ j hj.
+        let eq_t : quarter_pred i 4 j ≡ true = grind_qf only hj in
+        hb j ∙ ap (λ b. cond b (wanted j) (orig j)) eq_t;
+      above = λ j hge.
+        let eq_f : quarter_pred i 4 j ≡ false = grind_qf only hge in
+        hb j ∙ ap (λ b. cond b (wanted j) (orig j)) eq_f;
+    }
+
+    finish_8x_ok : (i : ℕ) (s : Registers) (c : Contents) (ws0 ws : ℕ → Words)
+        → i % 512 ≡ 0
+        → i + 512 ≤ length buf
+        → LoopState i s c
+        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+        → ((k : ℕ) → k < 8 → ws k ≡ rounds 10 (ws0 k))
+        → HasVert s ws
+        → ((s' : Registers) (c' : Contents) → LoopState (i + 512) s' c' → From this lbl8_outer s' c')
+        → Block this epilogue_store_8x_code s c
+    finish_8x_ok i s c ws0 ws h512 hfit now hws0 hws hv cont =
+        let hfr = now.frame_ok in
+        let fin = λ (b : ℕ). add_words (ws b) (ws0 b) in
+        let hfin : (b : ℕ) → b < 8 → fin b ≡ chacha20_block_words key ((counter + i / 64 + b) % 2 ^ 32) nonce =
+          λ b hb.
+            ap (λ x. add_words x (ws0 b)) (hws b hb)
+            ∙ ap (λ x. add_words (rounds 10 x) x) (hws0 b hb) in
+        let s_ptr = step_pure [ mov m_r11 m_rcx, add m_r11 m_r9 ] s in
+        let hr11 : s_ptr.general r11 ≡ entry.general rcx + i =
+          rw (now.rcx_eq, now.r9_eq) omega in
+        let hrsp : s_ptr.general rsp ≡ rsp0 - 776 = now.rsp_eq in
+        let spill5_code = vmovdqu (at m_rsp 640) ymm5 ∷ ep_q0_code in
+        let c1 = with_area 3 (stored size64 31 4 (s_ptr.vector 4) (c 3)) c in
+        let c2 = with_area 3 (stored size64 (31 + 4 * 20) 4 (s_ptr.vector 5) (c1 3)) c1 in
+        let hfr2 : HasInitFrame (c2 3) key nonce (counter + i / 64) =
+          preserve_init_frame (c 3) (c2 3) key nonce (counter + i / 64)
+            (λ slot w h1 h19 hs.
+              store_frame_slot_other (c1 3) 20 slot _ w omega
+                (store_frame_slot_other (c 3) 0 slot _ w omega hs)) hfr in
+        let hs4_slot : FrameSlot (c2 3) 0 (s.vector 4) =
+          store_frame_slot_other (c1 3) 20 0 _ (s.vector 4) omega
+            (store_frame_slot_same (c 3) 0 (s.vector 4)) in
+        let hs5_slot : FrameSlot (c2 3) 20 (s.vector 5) =
+          store_frame_slot_same (c1 3) 20 (s.vector 5) in
+        let eq_w0 : (b : ℕ) → b < 8 → (ws0 b).w0 ≡ const0 = λ b hb. ap (λ w. w.w0) (hws0 b hb) in
+        let eq_w1 : (b : ℕ) → b < 8 → (ws0 b).w1 ≡ const1 = λ b hb. ap (λ w. w.w1) (hws0 b hb) in
+        let eq_w2 : (b : ℕ) → b < 8 → (ws0 b).w2 ≡ const2 = λ b hb. ap (λ w. w.w2) (hws0 b hb) in
+        let eq_w3 : (b : ℕ) → b < 8 → (ws0 b).w3 ≡ const3 = λ b hb. ap (λ w. w.w3) (hws0 b hb) in
+        let eq_w4 : (b : ℕ) → b < 8 → (ws0 b).w4 ≡ read_le_u32 key 0 = λ b hb. ap (λ w. w.w4) (hws0 b hb) in
+        let eq_w5 : (b : ℕ) → b < 8 → (ws0 b).w5 ≡ read_le_u32 key 4 = λ b hb. ap (λ w. w.w5) (hws0 b hb) in
+        let eq_w6 : (b : ℕ) → b < 8 → (ws0 b).w6 ≡ read_le_u32 key 8 = λ b hb. ap (λ w. w.w6) (hws0 b hb) in
+        let eq_w7 : (b : ℕ) → b < 8 → (ws0 b).w7 ≡ read_le_u32 key 12 = λ b hb. ap (λ w. w.w7) (hws0 b hb) in
+        let eq_w8 : (b : ℕ) → b < 8 → (ws0 b).w8 ≡ read_le_u32 key 16 = λ b hb. ap (λ w. w.w8) (hws0 b hb) in
+        let eq_w9 : (b : ℕ) → b < 8 → (ws0 b).w9 ≡ read_le_u32 key 20 = λ b hb. ap (λ w. w.w9) (hws0 b hb) in
+        let eq_w10 : (b : ℕ) → b < 8 → (ws0 b).w10 ≡ read_le_u32 key 24 = λ b hb. ap (λ w. w.w10) (hws0 b hb) in
+        let eq_w11 : (b : ℕ) → b < 8 → (ws0 b).w11 ≡ read_le_u32 key 28 = λ b hb. ap (λ w. w.w11) (hws0 b hb) in
+        let eq_w12 : (b : ℕ) → b < 8 → (ws0 b).w12 ≡ (counter + i / 64 + b) % 2 ^ 32 =
+          λ b hb. ap (λ w. w.w12) (hws0 b hb) ∙ omega in
+        let eq_w13 : (b : ℕ) → b < 8 → (ws0 b).w13 ≡ read_le_u32 nonce 0 = λ b hb. ap (λ w. w.w13) (hws0 b hb) in
+        let eq_w14 : (b : ℕ) → b < 8 → (ws0 b).w14 ≡ read_le_u32 nonce 4 = λ b hb. ap (λ w. w.w14) (hws0 b hb) in
+        let eq_w15 : (b : ℕ) → b < 8 → (ws0 b).w15 ≡ read_le_u32 nonce 8 = λ b hb. ap (λ w. w.w15) (hws0 b hb) in
+        block_store_slot this rsp0 0 4 spill5_code s_ptr c hf hrsp omega (
+        block_store_slot this rsp0 20 5 ep_q0_code s_ptr c1 hf hrsp omega (
+          -- Quarter 0 (s0..s3 in ymm0..3, scratch ymm4..5)
+          quarter_store_8x_ok 0 0 1 2 3 4 5 i ep_reload45_code s_ptr c2 fin
+            omega omega hfit
+            omega omega omega omega omega omega omega omega omega omega omega omega omega omega omega
+            hrsp hr11 hfr2 (filled_to_q0 i (c 2) now.filled)
+            (bcast32 const0) (bcast32 const1) (bcast32 const2) (bcast32 const3)
+            hfr2.s0 (bcast32_lt _) hfr2.s1 (bcast32_lt _) hfr2.s2 (bcast32_lt _) hfr2.s3 (bcast32_lt _)
+            (λ b hb. lane_vpaddd _ _ b hb ∙ rw (hv.v0 b hb, lane_const0 b hb, eq_w0 b hb) refl)
+            (λ b hb. lane_vpaddd _ _ b hb ∙ rw (hv.v1 b hb, lane_const1 b hb, eq_w1 b hb) refl)
+            (λ b hb. lane_vpaddd _ _ b hb ∙ rw (hv.v2 b hb, lane_const2 b hb, eq_w2 b hb) refl)
+            (λ b hb. lane_vpaddd _ _ b hb ∙ rw (hv.v3 b hb, lane_const3 b hb, eq_w3 b hb) refl)
+            hfin
+            (λ s_q0 c_q0 hg0 hv0 hc0 hbuf1.
+              let hfr_q0 : HasInitFrame (c_q0 3) key nonce (counter + i / 64) =
+                rw (hc0 3 omega) hfr2 in
+              let hs4_q0 : FrameSlot (c_q0 3) 0 (s.vector 4) = rw (hc0 3 omega) hs4_slot in
+              let hs5_q0 : FrameSlot (c_q0 3) 20 (s.vector 5) = rw (hc0 3 omega) hs5_slot in
+              let hrsp0 : s_q0.general rsp ≡ rsp0 - 776 = rw hg0 hrsp in
+              let hr11_0 : s_q0.general r11 ≡ entry.general rcx + i = rw hg0 hr11 in
+              let s_r4 = set_vector 4 (s.vector 4) s_q0 in
+              block_load_slot this rsp0 0 4 (s.vector 4) (vmovdqu ymm5 (at m_rsp 640) ∷ ep_q1_code) s_q0 c_q0 hf hrsp0 omega hs4_q0 hv.b4 (
+              block_load_slot this rsp0 20 5 (s.vector 5) ep_q1_code s_r4 c_q0 hf hrsp0 omega hs5_q0 hv.b5 (
+                let s_r45 = set_vector 5 (s.vector 5) (set_vector 4 (s.vector 4) s_q0) in
+                -- Quarter 1 (s4..s7 in ymm4..7, scratch ymm0..1)
+                quarter_store_8x_ok 1 4 5 6 7 0 1 i ep_q2_code s_r45 c_q0 fin
+                  omega omega hfit
+                  omega omega omega omega omega omega omega omega omega omega omega omega omega omega omega
+                  hrsp0 hr11_0 hfr_q0 hbuf1
+                  _ _ _ _
+                  hfr_q0.s4 (bcast32_lt _) hfr_q0.s5 (bcast32_lt _) hfr_q0.s6 (bcast32_lt _) hfr_q0.s7 (bcast32_lt _)
+                  (λ b hb. lane_vpaddd _ _ b hb ∙ rw (hv.v4 b hb, lane_bcast_read_le key 0 b (rw key_len omega) (rw key_len key_ok) hb, eq_w4 b hb) refl)
+                  (λ b hb. lane_vpaddd _ _ b hb ∙ rw (hv.v5 b hb, lane_bcast_read_le key 4 b (rw key_len omega) (rw key_len key_ok) hb, eq_w5 b hb) refl)
+                  (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv0 6 omega omega omega omega omega omega) ∙ hv.v6 b hb, lane_bcast_read_le key 8 b (rw key_len omega) (rw key_len key_ok) hb, eq_w6 b hb) refl)
+                  (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv0 7 omega omega omega omega omega omega) ∙ hv.v7 b hb, lane_bcast_read_le key 12 b (rw key_len omega) (rw key_len key_ok) hb, eq_w7 b hb) refl)
+                  hfin
+                  (λ s_q1 c_q1 hg1 hv1 hc1 hbuf2.
+                    let hfr_q1 : HasInitFrame (c_q1 3) key nonce (counter + i / 64) =
+                      rw (hc1 3 omega) hfr_q0 in
+                    let hrsp1 : s_q1.general rsp ≡ rsp0 - 776 = rw hg1 hrsp0 in
+                    let hr11_1 : s_q1.general r11 ≡ entry.general rcx + i = rw hg1 hr11_0 in
+                    -- Quarter 2 (s8..s11 in ymm8..11, scratch ymm0..1)
+                    quarter_store_8x_ok 2 8 9 10 11 0 1 i ep_q3_code s_q1 c_q1 fin
+                      omega omega hfit
+                      omega omega omega omega omega omega omega omega omega omega omega omega omega omega omega
+                      hrsp1 hr11_1 hfr_q1 hbuf2
+                      _ _ _ _
+                      hfr_q1.s8 (bcast32_lt _) hfr_q1.s9 (bcast32_lt _) hfr_q1.s10 (bcast32_lt _) hfr_q1.s11 (bcast32_lt _)
+                      (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv1 8 omega omega omega omega omega omega ∙ hv0 8 omega omega omega omega omega omega) ∙ hv.v8 b hb, lane_bcast_read_le key 16 b (rw key_len omega) (rw key_len key_ok) hb, eq_w8 b hb) refl)
+                      (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv1 9 omega omega omega omega omega omega ∙ hv0 9 omega omega omega omega omega omega) ∙ hv.v9 b hb, lane_bcast_read_le key 20 b (rw key_len omega) (rw key_len key_ok) hb, eq_w9 b hb) refl)
+                      (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv1 10 omega omega omega omega omega omega ∙ hv0 10 omega omega omega omega omega omega) ∙ hv.v10 b hb, lane_bcast_read_le key 24 b (rw key_len omega) (rw key_len key_ok) hb, eq_w10 b hb) refl)
+                      (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv1 11 omega omega omega omega omega omega ∙ hv0 11 omega omega omega omega omega omega) ∙ hv.v11 b hb, lane_bcast_read_le key 28 b (rw key_len omega) (rw key_len key_ok) hb, eq_w11 b hb) refl)
+                      hfin
+                      (λ s_q2 c_q2 hg2 hv2 hc2 hbuf3.
+                        let hfr_q2 : HasInitFrame (c_q2 3) key nonce (counter + i / 64) =
+                          rw (hc2 3 omega) hfr_q1 in
+                        let hrsp2 : s_q2.general rsp ≡ rsp0 - 776 = rw hg2 hrsp1 in
+                        let hr11_2 : s_q2.general r11 ≡ entry.general rcx + i = rw hg2 hr11_1 in
+                        -- Quarter 3 (s12..s15 in ymm12..15, scratch ymm0..1)
+                        quarter_store_8x_ok 3 12 13 14 15 0 1 i ep_tail_code s_q2 c_q2 fin
+                          omega omega hfit
+                          omega omega omega omega omega omega omega omega omega omega omega omega omega omega omega
+                          hrsp2 hr11_2 hfr_q2 hbuf3
+                          _ _ _ _
+                          hfr_q2.s12 hfr_q2.ctr_lt hfr_q2.s13 (bcast32_lt _) hfr_q2.s14 (bcast32_lt _) hfr_q2.s15 (bcast32_lt _)
+                          (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv2 12 omega omega omega omega omega omega ∙ hv1 12 omega omega omega omega omega omega ∙ hv0 12 omega omega omega omega omega omega) ∙ hv.v12 b hb, hfr_q2.ctr_lanes b hb, eq_w12 b hb) refl)
+                          (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv2 13 omega omega omega omega omega omega ∙ hv1 13 omega omega omega omega omega omega ∙ hv0 13 omega omega omega omega omega omega) ∙ hv.v13 b hb, lane_bcast_read_le nonce 0 b (rw nonce_len omega) (rw nonce_len nonce_ok) hb, eq_w13 b hb) refl)
+                          (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv2 14 omega omega omega omega omega omega ∙ hv1 14 omega omega omega omega omega omega ∙ hv0 14 omega omega omega omega omega omega) ∙ hv.v14 b hb, lane_bcast_read_le nonce 4 b (rw nonce_len omega) (rw nonce_len nonce_ok) hb, eq_w14 b hb) refl)
+                          (λ b hb. lane_vpaddd _ _ b hb ∙ rw (ap (lane size32 b) (hv2 15 omega omega omega omega omega omega ∙ hv1 15 omega omega omega omega omega omega ∙ hv0 15 omega omega omega omega omega omega) ∙ hv.v15 b hb, lane_bcast_read_le nonce 8 b (rw nonce_len omega) (rw nonce_len nonce_ok) hb, eq_w15 b hb) refl)
+                          hfin
+                          (λ s_q3 c_q3 hg3 _ hc3 hbuf4.
+                            let hfr_q3 : HasInitFrame (c_q3 3) key nonce (counter + i / 64) =
+                              rw (hc3 3 omega) hfr_q2 in
+                            let hrsp3 : s_q3.general rsp ≡ rsp0 - 776 = rw hg3 hrsp2 in
+                            let t_after_store =
+                                  [ add m_r9 (imm 512)
+                                  , jmp lbl8_outer
+                                  , label lbl8_done
+                                  , add m_rsp (imm 776)
+                                  , vzeroupper
+                                  , ret
+                                  ] in
+                            let t_after_add = vmovdqu (at m_rsp 512) ymm0 ∷ t_after_store in
+                            let t_after_ld = vpaddd ymm0 ymm0 (at m_rsp 96) ∷ t_after_add in
+                            let s_ldc = set_vector 0 hfr_q3.ctr_v s_q3 in
+                            let s_addc = set_vector 0 (v_add hfr_q3.ctr_v inc8_val) s_ldc in
+                            block_load_slot this rsp0 16 0 hfr_q3.ctr_v t_after_ld s_q3 c_q3 hf hrsp3 omega hfr_q3.s12 hfr_q3.ctr_lt (
+                            block_vpaddd_slot this rsp0 3 0 inc8_val t_after_add s_ldc c_q3 hf hrsp3 omega hfr_q3.inc8 inc8_val_lt (
+                            block_store_slot this rsp0 16 0 t_after_store s_addc c_q3 hf hrsp3 omega (
+                              let s_fin = step_pure [ add m_r9 (imm 512) ] s_addc in
+                              let c_fin = with_area 3 (stored size64 (31 + 4 * 16) 4 (v_add hfr_q3.ctr_v inc8_val) (c_q3 3)) c_q3 in
+                              let hg_all : s_q3.general ≡ s_ptr.general = hg3 ∙ hg2 ∙ hg1 ∙ hg0 in
+                              let eq_ctr_next : counter + i / 64 + 8 ≡ counter + (i + 512) / 64 = omega in
+                              let hfr_next : HasInitFrame (c_fin 3) key nonce (counter + (i + 512) / 64) =
+                                rw (← eq_ctr_next) (advance_init_frame (c_q3 3) key nonce (counter + i / 64) hfr_q3) in
+                              let eq_r9 : s_fin.general r9 ≡ i + 512 =
+                                rw (ap (λ g. g r9) hg_all, now.r9_eq) omega in
+                              let hc_ro0 : c_fin 0 ≡ λ idx. get_or key idx 0 =
+                                hc3 0 omega ∙ hc2 0 omega ∙ hc1 0 omega ∙ hc0 0 omega ∙ now.ro.0 in
+                              let hc_ro1 : c_fin 1 ≡ λ idx. get_or nonce idx 0 =
+                                hc3 1 omega ∙ hc2 1 omega ∙ hc1 1 omega ∙ hc0 1 omega ∙ now.ro.1 in
+                              cont s_fin c_fin (record {
+                                callee = record {
+                                  rbx_eq = ap (λ g. g RattleAssembly.State.rbx) hg_all ∙ now.callee.rbx_eq;
+                                  rbp_eq = ap (λ g. g RattleAssembly.State.rbp) hg_all ∙ now.callee.rbp_eq;
+                                  r12_eq = ap (λ g. g RattleAssembly.State.r12) hg_all ∙ now.callee.r12_eq;
+                                  r13_eq = ap (λ g. g RattleAssembly.State.r13) hg_all ∙ now.callee.r13_eq;
+                                  r14_eq = ap (λ g. g RattleAssembly.State.r14) hg_all ∙ now.callee.r14_eq;
+                                  r15_eq = ap (λ g. g RattleAssembly.State.r15) hg_all ∙ now.callee.r15_eq;
+                                };
+                                rsp_eq = hrsp3;
+                                rdi_eq = ap (λ g. g rdi) hg_all ∙ now.rdi_eq;
+                                rdx_eq = ap (λ g. g rdx) hg_all ∙ now.rdx_eq;
+                                rcx_eq = ap (λ g. g rcx) hg_all ∙ now.rcx_eq;
+                                r8_eq = ap (λ g. g r8) hg_all ∙ now.r8_eq;
+                                r9_eq = eq_r9;
+                                ro = (hc_ro0, hc_ro1);
+                                frame_ok = hfr_next;
+                                filled = q4_to_filled i (c_q3 2) hbuf4;
+                              }))))))))))))
+
+    -- ## 7. Inner round loop (10 double rounds)
+
+    by_rounds : (rem i : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
+        → i % 512 ≡ 0
+        → i + 512 ≤ length buf
+        → LoopState i s c
+        → s.general r10 ≡ suc rem
+        → rem < 10
+        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+        → ((k : ℕ) → k < 8 → rounds (suc rem) (ws k) ≡ rounds 10 (ws0 k))
+        → HasVert s ws
+        → ((s' : Registers) (c' : Contents) → LoopState (i + 512) s' c' → From this lbl8_outer s' c')
+        → From this lbl8_round s c
+    by_rounds zero i ws0 ws s c h512 hfit now hr10 _ hws0 hdone hv cont =
+        run (block_double_round_8x this rsp0 after_round_8x_code s c ws hf now.rsp_eq
+          now.frame_ok.m16 now.frame_ok.m8 hv
+          (λ s1 c1 hv1 hg1 _ hca1 hfs1.
+            let hfr1 : HasInitFrame (c1 3) key nonce (counter + i / 64) =
+              preserve_init_frame (c 3) (c1 3) key nonce (counter + i / 64)
+                (λ slot w h1 _ hs. hfs1 slot w h1 hs) now.frame_ok in
+            let now1 : LoopState i s1 c1 = record {
+              callee = callee_of_gen s s1 hg1 now.callee;
+              rsp_eq = rw hg1 now.rsp_eq;
+              rdi_eq = rw hg1 now.rdi_eq;
+              rdx_eq = rw hg1 now.rdx_eq;
+              rcx_eq = rw hg1 now.rcx_eq;
+              r8_eq = rw hg1 now.r8_eq;
+              r9_eq = rw hg1 now.r9_eq;
+              ro = (hca1 0 omega ∙ now.ro.0, hca1 1 omega ∙ now.ro.1);
+              frame_ok = hfr1;
+              filled = rw (hca1 2 omega) now.filled;
+            } in
+            let hr10_1 : s1.general r10 ≡ 1 = rw hg1 hr10 in
+            (λ taken. absurd (grind_qf only (taken, hr10_1)),
+             λ _.
+               let s_dec = step_pure [ dec m_r10 ] s1 in
+               finish_8x_ok i s_dec c1 ws0 (λ k. double_round (ws k)) h512 hfit
+                 (record {
+                   callee = record {
+                     rbx_eq = now1.callee.rbx_eq;
+                     rbp_eq = now1.callee.rbp_eq;
+                     r12_eq = now1.callee.r12_eq;
+                     r13_eq = now1.callee.r13_eq;
+                     r14_eq = now1.callee.r14_eq;
+                     r15_eq = now1.callee.r15_eq;
+                   };
+                   rsp_eq = now1.rsp_eq;
+                   rdi_eq = now1.rdi_eq;
+                   rdx_eq = now1.rdx_eq;
+                   rcx_eq = now1.rcx_eq;
+                   r8_eq = now1.r8_eq;
+                   r9_eq = now1.r9_eq;
+                   ro = now1.ro;
+                   frame_ok = now1.frame_ok;
+                   filled = now1.filled;
+                 })
+                 hws0 hdone (vert_of_vec s1 s_dec _ refl hv1) cont)))
+    by_rounds (suc rem) i ws0 ws s c h512 hfit now hr10 hrem hws0 hdone hv cont =
+        run (block_double_round_8x this rsp0 after_round_8x_code s c ws hf now.rsp_eq
+          now.frame_ok.m16 now.frame_ok.m8 hv
+          (λ s1 c1 hv1 hg1 _ hca1 hfs1.
+            let hfr1 : HasInitFrame (c1 3) key nonce (counter + i / 64) =
+              preserve_init_frame (c 3) (c1 3) key nonce (counter + i / 64)
+                (λ slot w h1 _ hs. hfs1 slot w h1 hs) now.frame_ok in
+            let hr10_1 : s1.general r10 ≡ suc (suc rem) = rw hg1 hr10 in
+            (λ _.
+               let s_dec = step_pure [ dec m_r10 ] s1 in
+               let cal1 = callee_of_gen s s1 hg1 now.callee in
+               by_rounds rem i ws0 (λ k. double_round (ws k)) s_dec c1 h512 hfit
+                 (record {
+                   callee = record {
+                     rbx_eq = cal1.rbx_eq;
+                     rbp_eq = cal1.rbp_eq;
+                     r12_eq = cal1.r12_eq;
+                     r13_eq = cal1.r13_eq;
+                     r14_eq = cal1.r14_eq;
+                     r15_eq = cal1.r15_eq;
+                   };
+                   rsp_eq = rw hg1 now.rsp_eq;
+                   rdi_eq = rw hg1 now.rdi_eq;
+                   rdx_eq = rw hg1 now.rdx_eq;
+                   rcx_eq = rw hg1 now.rcx_eq;
+                   r8_eq = rw hg1 now.r8_eq;
+                   r9_eq = rw hg1 now.r9_eq;
+                   ro = (hca1 0 omega ∙ now.ro.0, hca1 1 omega ∙ now.ro.1);
+                   frame_ok = hfr1;
+                   filled = rw (hca1 2 omega) now.filled;
+                 })
+                 (rw hr10_1 omega) omega hws0
+                 (λ k hk. hdone k hk)
+                 (vert_of_vec s1 s_dec _ refl hv1) cont,
+             λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hrem)))))
+
+    -- ## 8. Outer loop (512 bytes per iteration)
+
+    by_outer : (fuel i : ℕ) (s : Registers) (c : Contents)
+        → length buf - i < fuel
+        → i % 512 ≡ 0
+        → i ≤ length buf
+        → LoopState i s c
+        → From this lbl8_outer s c
+    by_outer zero i _ _ hfuel _ _ _ = absurd omega
+    by_outer (suc left) i s c hfuel h512 hle now =
+        run (
+          λ is_done.
+            let eq_len : i ≡ length buf =
+              grind_qf only (is_done, now.r9_eq, now.r8_eq, hle) in
+            let rsp_back : (s.general rsp + 776) % 2 ^ 64 ≡ entry.general rsp =
+              rw now.rsp_eq omega in
+            run (
+              (λ t. [ rsp_back t, now.callee.rbx_eq t, now.callee.rbp_eq t,
+                      now.callee.r12_eq t, now.callee.r13_eq t, now.callee.r14_eq t,
+                      now.callee.r15_eq t ]),
+              tt,
+              (λ j hj. now.filled.below j omega ∙ sym (get_or-tabulated _ wanted j hj), tt)),
+          λ has_more.
+            let fit : i + 512 ≤ length buf =
+              grind_qf only (has_more, now.r9_eq, now.r8_eq, aligned, h512) in
+            let s_cmp = step_pure [ cmp m_r9 m_r8 ] s in
+            let now_cmp : LoopState i s_cmp c = record {
+              callee = callee_of_gen s s_cmp refl now.callee;
+              rsp_eq = now.rsp_eq;
+              rdi_eq = now.rdi_eq;
+              rdx_eq = now.rdx_eq;
+              rcx_eq = now.rcx_eq;
+              r8_eq = now.r8_eq;
+              r9_eq = now.r9_eq;
+              ro = now.ro;
+              frame_ok = now.frame_ok;
+              filled = now.filled;
+            } in
+            block_load_state_8x i s_cmp c now_cmp (λ s_ld hg_ld hv_ld.
+              let s_r10 = step_pure [ mov m_r10 (imm 10) ] s_ld in
+              let ws0 = λ (k : ℕ). init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce in
+              let cal_ld = callee_of_gen s_cmp s_ld hg_ld now_cmp.callee in
+              by_rounds 9 i ws0 ws0 s_r10 c h512 fit
+                (record {
+                  callee = record {
+                    rbx_eq = cal_ld.rbx_eq;
+                    rbp_eq = cal_ld.rbp_eq;
+                    r12_eq = cal_ld.r12_eq;
+                    r13_eq = cal_ld.r13_eq;
+                    r14_eq = cal_ld.r14_eq;
+                    r15_eq = cal_ld.r15_eq;
+                  };
+                  rsp_eq = rw hg_ld now_cmp.rsp_eq;
+                  rdi_eq = rw hg_ld now_cmp.rdi_eq;
+                  rdx_eq = rw hg_ld now_cmp.rdx_eq;
+                  rcx_eq = rw hg_ld now_cmp.rcx_eq;
+                  r8_eq = rw hg_ld now_cmp.r8_eq;
+                  r9_eq = rw hg_ld now_cmp.r9_eq;
+                  ro = now.ro;
+                  frame_ok = now.frame_ok;
+                  filled = now.filled;
+                })
+                refl omega (λ _ _. refl) (λ _ _. refl) (vert_of_vec s_ld s_r10 _ refl hv_ld)
+                (λ s' c' now'. by_outer left (i + 512) s' c' omega omega omega now')))
+
+    -- ## 9. Prologue helpers (broadcast key/nonce words into frame slots)
+
+    bcast_read_le_eq : (xs : List ℕ) (off : ℕ)
+        → off + 4 ≤ length xs
+        → ((j : ℕ) → j < length xs → get_or xs j 0 < 256)
+        → RattleAssembly.State.joined size32 8
+            (λ _. lane size32 0 (RattleAssembly.State.joined size8 4 λ k. get_or xs (off + k) 0))
+          ≡ bcast32 (read_le_u32 xs off)
+    bcast_read_le_eq xs off fit ok =
+        let e1 = lane0_joined_bytes4 xs off fit ok in
+        let e2 : lane size32 0 (read_le_u32 xs off) ≡ read_le_u32 xs off =
+          unfold lane in (omega (mod-eq_of_lt (read_le_lt xs off fit ok))) in
+        joined-cong size32 8 _ _ (λ _ _. e1 ∙ sym e2)
+
+    block_bcast_key_slot : (w slot : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → w < 8
+        → slot ≤ 20
+        → s.general rsp ≡ rsp0 - 776
+        → s.general rdi ≡ entry.general rdi
+        → c 0 ≡ (λ idx. get_or key idx 0)
+        → Block this rest (set_vector 0 (bcast32 (read_le_u32 key (4 * w))) s)
+            (with_area 3 (stored size64 (31 + 4 * slot) 4 (bcast32 (read_le_u32 key (4 * w))) (c 3)) c)
+        → Block this (vpbroadcastd ymm0 (at m_rdi (4 * w)) ∷ vmovdqu (at m_rsp (32 * slot)) ymm0 ∷ rest) s c
+    block_bcast_key_slot w slot rest s c hw hslot hrsp hrdi hc0 next =
+        let fit_k : 4 * w + 4 ≤ length key = rw key_len omega in
+        let b_eq :
+              RattleAssembly.State.joined size32 8
+                (λ _. lane size32 0 (RattleAssembly.State.joined size8 4 λ k. c 0 (4 * w + k)))
+              ≡ bcast32 (read_le_u32 key (4 * w)) =
+          rw hc0 (bcast_read_le_eq key (4 * w) fit_k (rw key_len key_ok)) in
+        within 0 (4 * w) (rw hrdi (omega bounds.rdi_fit), omega, refl) (
+          rw b_eq (block_store_slot this rsp0 slot 0 rest _ c hf hrsp hslot next))
+
+    block_bcast_nonce_slot : (w slot : ℕ) (rest : List Instruction) (s : Registers) (c : Contents)
+        → w < 3
+        → slot ≤ 20
+        → s.general rsp ≡ rsp0 - 776
+        → s.general rdx ≡ entry.general rdx
+        → c 1 ≡ (λ idx. get_or nonce idx 0)
+        → Block this rest (set_vector 0 (bcast32 (read_le_u32 nonce (4 * w))) s)
+            (with_area 3 (stored size64 (31 + 4 * slot) 4 (bcast32 (read_le_u32 nonce (4 * w))) (c 3)) c)
+        → Block this (vpbroadcastd ymm0 (at m_rdx (4 * w)) ∷ vmovdqu (at m_rsp (32 * slot)) ymm0 ∷ rest) s c
+    block_bcast_nonce_slot w slot rest s c hw hslot hrsp hrdx hc1 next =
+        let fit_n : 4 * w + 4 ≤ length nonce = rw nonce_len omega in
+        let b_eq :
+              RattleAssembly.State.joined size32 8
+                (λ _. lane size32 0 (RattleAssembly.State.joined size8 4 λ k. c 1 (4 * w + k)))
+              ≡ bcast32 (read_le_u32 nonce (4 * w)) =
+          rw hc1 (bcast_read_le_eq nonce (4 * w) fit_n (rw nonce_len nonce_ok)) in
+        within 1 (4 * w) (rw hrdx (omega bounds.rdx_fit), omega, refl) (
+          rw b_eq (block_store_slot this rsp0 slot 0 rest _ c hf hrsp hslot next))
+
+    -- Execute full prologue and enter `lbl8_outer` with `i = 0`.
+    prologue_ok : (entry.general rsi % 2 ^ 32 ≡ counter)
+        → (entry.general r8 ≡ length buf)
+        → (c0 : Contents)
+        → (c0 0 ≡ (λ idx. get_or key idx 0))
+        → (c0 1 ≡ (λ idx. get_or nonce idx 0))
+        → IsFilled 0 orig wanted (c0 2)
+        → Block this kernel8x_code (registers_at entry) c0
+    prologue_ok hctr hr8 c0 hc0 hc1 hfill0 =
+        let p_n2 = vpbroadcastd ymm0 (at m_rdx 8) ∷ vmovdqu (at m_rsp 608) ymm0 ∷ mov m_r9 (imm 0) ∷ outer_loop_code in
+        let p_n1 = vpbroadcastd ymm0 (at m_rdx 4) ∷ vmovdqu (at m_rsp 576) ymm0 ∷ p_n2 in
+        let p_n0 = vpbroadcastd ymm0 (at m_rdx 0) ∷ vmovdqu (at m_rsp 544) ymm0 ∷ p_n1 in
+        let p_ctr = [ vmovd xmm0 esi, vpbroadcastd ymm0 xmm0 ] ++ setup_ramp8_code ++ [ vpaddd ymm0 ymm0 ymm1, vmovdqu (at m_rsp 512) ymm0 ] ++ p_n0 in
+        let p_k7 = vpbroadcastd ymm0 (at m_rdi 28) ∷ vmovdqu (at m_rsp 480) ymm0 ∷ p_ctr in
+        let p_k6 = vpbroadcastd ymm0 (at m_rdi 24) ∷ vmovdqu (at m_rsp 448) ymm0 ∷ p_k7 in
+        let p_k5 = vpbroadcastd ymm0 (at m_rdi 20) ∷ vmovdqu (at m_rsp 416) ymm0 ∷ p_k6 in
+        let p_k4 = vpbroadcastd ymm0 (at m_rdi 16) ∷ vmovdqu (at m_rsp 384) ymm0 ∷ p_k5 in
+        let p_k3 = vpbroadcastd ymm0 (at m_rdi 12) ∷ vmovdqu (at m_rsp 352) ymm0 ∷ p_k4 in
+        let p_k2 = vpbroadcastd ymm0 (at m_rdi 8) ∷ vmovdqu (at m_rsp 320) ymm0 ∷ p_k3 in
+        let p_k1 = vpbroadcastd ymm0 (at m_rdi 4) ∷ vmovdqu (at m_rsp 288) ymm0 ∷ p_k2 in
+        let p_k0 = vpbroadcastd ymm0 (at m_rdi 0) ∷ vmovdqu (at m_rsp 256) ymm0 ∷ p_k1 in
+        let p_c3 = setup_bcast_imm_code const3 ++ [ vmovdqu (at m_rsp 224) ymm0 ] ++ p_k0 in
+        let p_c2 = setup_bcast_imm_code const2 ++ [ vmovdqu (at m_rsp 192) ymm0 ] ++ p_c3 in
+        let p_c1 = setup_bcast_imm_code const1 ++ [ vmovdqu (at m_rsp 160) ymm0 ] ++ p_c2 in
+        let p_c0 = setup_bcast_imm_code const0 ++ [ vmovdqu (at m_rsp 128) ymm0 ] ++ p_c1 in
+        let p_inc = setup_bcast_imm_code 8 ++ [ vmovdqu (at m_rsp 96) ymm0 ] ++ p_c0 in
+        let p_m8 = setup_rot8_code ++ [ vmovdqu (at m_rsp 64) ymm0 ] ++ p_inc in
+        let s0 = step_pure (sub m_rsp (imm 776) ∷ setup_rot16_code) (registers_at entry) in
+        let hrsp : s0.general rsp ≡ rsp0 - 776 = omega in
+        let s_m8 = step_pure setup_rot8_code s0 in
+        let s_inc = step_pure (setup_bcast_imm_code 8) s_m8 in
+        let s_c0 = step_pure (setup_bcast_imm_code const0) s_inc in
+        let s_c1 = step_pure (setup_bcast_imm_code const1) s_c0 in
+        let s_c2 = step_pure (setup_bcast_imm_code const2) s_c1 in
+        let s_c3 = step_pure (setup_bcast_imm_code const3) s_c2 in
+        let sk0 = set_vector 0 (bcast32 (read_le_u32 key 0)) s_c3 in
+        let sk1 = set_vector 0 (bcast32 (read_le_u32 key 4)) sk0 in
+        let sk2 = set_vector 0 (bcast32 (read_le_u32 key 8)) sk1 in
+        let sk3 = set_vector 0 (bcast32 (read_le_u32 key 12)) sk2 in
+        let sk4 = set_vector 0 (bcast32 (read_le_u32 key 16)) sk3 in
+        let sk5 = set_vector 0 (bcast32 (read_le_u32 key 20)) sk4 in
+        let sk6 = set_vector 0 (bcast32 (read_le_u32 key 24)) sk5 in
+        let sk7 = set_vector 0 (bcast32 (read_le_u32 key 28)) sk6 in
+        let s_ctr_b = step_pure [ vmovd xmm0 esi, vpbroadcastd ymm0 xmm0 ] sk7 in
+        let s_ctr_r = step_pure setup_ramp8_code s_ctr_b in
+        let s_ctr = step_pure [ vpaddd ymm0 ymm0 ymm1 ] s_ctr_r in
+        let sn0 = set_vector 0 (bcast32 (read_le_u32 nonce 0)) s_ctr in
+        let sn1 = set_vector 0 (bcast32 (read_le_u32 nonce 4)) sn0 in
+        let sn2 = set_vector 0 (bcast32 (read_le_u32 nonce 8)) sn1 in
+        let s_enter = step_pure [ mov m_r9 (imm 0) ] sn2 in
+        let put = λ (c : Contents) (slot val : ℕ). with_area 3 (stored size64 (31 + 4 * slot) 4 val (c 3)) c in
+        let c1  = put c0  1  (s0.vector 0) in
+        let c2  = put c1  2  (s_m8.vector 0) in
+        let c3  = put c2  3  (s_inc.vector 0) in
+        let c4  = put c3  4  (s_c0.vector 0) in
+        let c5  = put c4  5  (s_c1.vector 0) in
+        let c6  = put c5  6  (s_c2.vector 0) in
+        let c7  = put c6  7  (s_c3.vector 0) in
+        let c8  = put c7  8  (bcast32 (read_le_u32 key 0)) in
+        let c9  = put c8  9  (bcast32 (read_le_u32 key 4)) in
+        let c10 = put c9  10 (bcast32 (read_le_u32 key 8)) in
+        let c11 = put c10 11 (bcast32 (read_le_u32 key 12)) in
+        let c12 = put c11 12 (bcast32 (read_le_u32 key 16)) in
+        let c13 = put c12 13 (bcast32 (read_le_u32 key 20)) in
+        let c14 = put c13 14 (bcast32 (read_le_u32 key 24)) in
+        let c15 = put c14 15 (bcast32 (read_le_u32 key 28)) in
+        let c16 = put c15 16 (s_ctr.vector 0) in
+        let c17 = put c16 17 (bcast32 (read_le_u32 nonce 0)) in
+        let c18 = put c17 18 (bcast32 (read_le_u32 nonce 4)) in
+        let c19 = put c18 19 (bcast32 (read_le_u32 nonce 8)) in
+        let h_ramp = setup_ramp8_ok s_ctr_b in
+        let ctr_lanes_ok : (k : ℕ) → k < 8 → lane size32 k (s_ctr.vector 0) ≡ (counter + 0 / 64 + k) % 2 ^ 32 =
+          λ k hk.
+            lane_vpaddd (s_ctr_r.vector 0) (s_ctr_r.vector 1) k hk
+            ∙ rw (h_ramp.1, h_ramp.0, lane_bcast32 (entry.general rsi % 2 ^ 32) k hk, hctr, lane_ramp8 k hk)
+                (unfold lane in omega) in
+        block_store_slot this rsp0 1 0 p_m8 s0 c0 hf hrsp omega (
+        block_store_slot this rsp0 2 0 p_inc s_m8 c1 hf hrsp omega (
+        block_store_slot this rsp0 3 0 p_c0 s_inc c2 hf hrsp omega (
+        block_store_slot this rsp0 4 0 p_c1 s_c0 c3 hf hrsp omega (
+        block_store_slot this rsp0 5 0 p_c2 s_c1 c4 hf hrsp omega (
+        block_store_slot this rsp0 6 0 p_c3 s_c2 c5 hf hrsp omega (
+        block_store_slot this rsp0 7 0 p_k0 s_c3 c6 hf hrsp omega (
+        block_bcast_key_slot 0 8  p_k1  s_c3 c7  omega omega hrsp refl hc0 (
+        block_bcast_key_slot 1 9  p_k2  sk0  c8  omega omega hrsp refl hc0 (
+        block_bcast_key_slot 2 10 p_k3  sk1  c9  omega omega hrsp refl hc0 (
+        block_bcast_key_slot 3 11 p_k4  sk2  c10 omega omega hrsp refl hc0 (
+        block_bcast_key_slot 4 12 p_k5  sk3  c11 omega omega hrsp refl hc0 (
+        block_bcast_key_slot 5 13 p_k6  sk4  c12 omega omega hrsp refl hc0 (
+        block_bcast_key_slot 6 14 p_k7  sk5  c13 omega omega hrsp refl hc0 (
+        block_bcast_key_slot 7 15 p_ctr sk6  c14 omega omega hrsp refl hc0 (
+        block_store_slot this rsp0 16 0 p_n0 s_ctr c15 hf hrsp omega (
+        block_bcast_nonce_slot 0 17 p_n1 s_ctr c16 omega omega hrsp refl hc1 (
+        block_bcast_nonce_slot 1 18 p_n2 sn0   c17 omega omega hrsp refl hc1 (
+        block_bcast_nonce_slot 2 19 (mov m_r9 (imm 0) ∷ outer_loop_code) sn1 c18 omega omega hrsp refl hc1 (
+            let keep = λ (f : ℕ → ℕ) (s_wr slot val w : ℕ) (hne : slot ≡ s_wr → ⊥) (hs : FrameSlot f slot w).
+                  store_frame_slot_other f s_wr slot val w hne hs in
+            let mk_slot = λ (f : ℕ → ℕ) (slot val : ℕ). store_frame_slot_same f slot val in
+            let mk_eq = λ (f : ℕ → ℕ) (slot v w : ℕ) (eq : v ≡ w).
+                  λ (k : ℕ) (hk : k < 4). mk_slot f slot v k hk ∙ ap (lane size64 k) eq in
+            let lift19 = λ (slot w : ℕ) (h19 : slot ≡ 19 → ⊥) (hs : FrameSlot (c18 3) slot w).
+                  keep (c18 3) 19 slot (bcast32 (read_le_u32 nonce 8)) w h19 hs in
+            let lift18 = λ (slot w : ℕ) (h18 : slot ≡ 18 → ⊥) (h19 : slot ≡ 19 → ⊥) (hs : FrameSlot (c17 3) slot w).
+                  lift19 slot w h19 (keep (c17 3) 18 slot (bcast32 (read_le_u32 nonce 4)) w h18 hs) in
+            let lift17 = λ (slot w : ℕ) (hlt : slot < 17) (hs : FrameSlot (c16 3) slot w).
+                  lift18 slot w omega omega (keep (c16 3) 17 slot (bcast32 (read_le_u32 nonce 0)) w omega hs) in
+            let lift16 = λ (slot w : ℕ) (hlt : slot < 16) (hs : FrameSlot (c15 3) slot w).
+                  lift17 slot w omega (keep (c15 3) 16 slot (s_ctr.vector 0) w omega hs) in
+            let lift15 = λ (slot w : ℕ) (hlt : slot < 15) (hs : FrameSlot (c14 3) slot w).
+                  lift16 slot w omega (keep (c14 3) 15 slot (bcast32 (read_le_u32 key 28)) w omega hs) in
+            let lift14 = λ (slot w : ℕ) (hlt : slot < 14) (hs : FrameSlot (c13 3) slot w).
+                  lift15 slot w omega (keep (c13 3) 14 slot (bcast32 (read_le_u32 key 24)) w omega hs) in
+            let lift13 = λ (slot w : ℕ) (hlt : slot < 13) (hs : FrameSlot (c12 3) slot w).
+                  lift14 slot w omega (keep (c12 3) 13 slot (bcast32 (read_le_u32 key 20)) w omega hs) in
+            let lift12 = λ (slot w : ℕ) (hlt : slot < 12) (hs : FrameSlot (c11 3) slot w).
+                  lift13 slot w omega (keep (c11 3) 12 slot (bcast32 (read_le_u32 key 16)) w omega hs) in
+            let lift11 = λ (slot w : ℕ) (hlt : slot < 11) (hs : FrameSlot (c10 3) slot w).
+                  lift12 slot w omega (keep (c10 3) 11 slot (bcast32 (read_le_u32 key 12)) w omega hs) in
+            let lift10 = λ (slot w : ℕ) (hlt : slot < 10) (hs : FrameSlot (c9 3) slot w).
+                  lift11 slot w omega (keep (c9 3) 10 slot (bcast32 (read_le_u32 key 8)) w omega hs) in
+            let lift9 = λ (slot w : ℕ) (hlt : slot < 9) (hs : FrameSlot (c8 3) slot w).
+                  lift10 slot w omega (keep (c8 3) 9 slot (bcast32 (read_le_u32 key 4)) w omega hs) in
+            let lift8 = λ (slot w : ℕ) (hlt : slot < 8) (hs : FrameSlot (c7 3) slot w).
+                  lift9 slot w omega (keep (c7 3) 8 slot (bcast32 (read_le_u32 key 0)) w omega hs) in
+            let lift7 = λ (slot w : ℕ) (hlt : slot < 7) (hs : FrameSlot (c6 3) slot w).
+                  lift8 slot w omega (keep (c6 3) 7 slot (s_c3.vector 0) w omega hs) in
+            let lift6 = λ (slot w : ℕ) (hlt : slot < 6) (hs : FrameSlot (c5 3) slot w).
+                  lift7 slot w omega (keep (c5 3) 6 slot (s_c2.vector 0) w omega hs) in
+            let lift5 = λ (slot w : ℕ) (hlt : slot < 5) (hs : FrameSlot (c4 3) slot w).
+                  lift6 slot w omega (keep (c4 3) 5 slot (s_c1.vector 0) w omega hs) in
+            let lift4 = λ (slot w : ℕ) (hlt : slot < 4) (hs : FrameSlot (c3 3) slot w).
+                  lift5 slot w omega (keep (c3 3) 4 slot (s_c0.vector 0) w omega hs) in
+            let lift3 = λ (slot w : ℕ) (hlt : slot < 3) (hs : FrameSlot (c2 3) slot w).
+                  lift4 slot w omega (keep (c2 3) 3 slot (s_inc.vector 0) w omega hs) in
+            let lift2 = λ (slot w : ℕ) (hlt : slot < 2) (hs : FrameSlot (c1 3) slot w).
+                  lift3 slot w omega (keep (c1 3) 2 slot (s_m8.vector 0) w omega hs) in
+            let hfr_enter : HasInitFrame (c19 3) key nonce (counter + 0 / 64) = record {
+              m16 = lift2 1 rot16_val omega (mk_eq (c0 3) 1 (s0.vector 0) rot16_val (setup_rot16_ok (step_pure [ sub m_rsp (imm 776) ] (registers_at entry))));
+              m8 = lift3 2 rot8_val omega (mk_eq (c1 3) 2 (s_m8.vector 0) rot8_val (setup_rot8_ok s0));
+              inc8 = lift4 3 inc8_val omega (mk_eq (c2 3) 3 (s_inc.vector 0) inc8_val (setup_inc8_ok s_m8));
+              s0 = lift5 4 (bcast32 const0) omega (mk_eq (c3 3) 4 (s_c0.vector 0) (bcast32 const0) (setup_c0_ok s_inc));
+              s1 = lift6 5 (bcast32 const1) omega (mk_eq (c4 3) 5 (s_c1.vector 0) (bcast32 const1) (setup_c1_ok s_c0));
+              s2 = lift7 6 (bcast32 const2) omega (mk_eq (c5 3) 6 (s_c2.vector 0) (bcast32 const2) (setup_c2_ok s_c1));
+              s3 = lift8 7 (bcast32 const3) omega (mk_eq (c6 3) 7 (s_c3.vector 0) (bcast32 const3) (setup_c3_ok s_c2));
+              s4 = lift9 8 (bcast32 (read_le_u32 key 0)) omega (mk_slot (c7 3) 8 (bcast32 (read_le_u32 key 0)));
+              s5 = lift10 9 (bcast32 (read_le_u32 key 4)) omega (mk_slot (c8 3) 9 (bcast32 (read_le_u32 key 4)));
+              s6 = lift11 10 (bcast32 (read_le_u32 key 8)) omega (mk_slot (c9 3) 10 (bcast32 (read_le_u32 key 8)));
+              s7 = lift12 11 (bcast32 (read_le_u32 key 12)) omega (mk_slot (c10 3) 11 (bcast32 (read_le_u32 key 12)));
+              s8 = lift13 12 (bcast32 (read_le_u32 key 16)) omega (mk_slot (c11 3) 12 (bcast32 (read_le_u32 key 16)));
+              s9 = lift14 13 (bcast32 (read_le_u32 key 20)) omega (mk_slot (c12 3) 13 (bcast32 (read_le_u32 key 20)));
+              s10 = lift15 14 (bcast32 (read_le_u32 key 24)) omega (mk_slot (c13 3) 14 (bcast32 (read_le_u32 key 24)));
+              s11 = lift16 15 (bcast32 (read_le_u32 key 28)) omega (mk_slot (c14 3) 15 (bcast32 (read_le_u32 key 28)));
+              ctr_v = s_ctr.vector 0;
+              ctr_lt = joined-lt size32 8 _;
+              ctr_lanes = ctr_lanes_ok;
+              s12 = lift17 16 (s_ctr.vector 0) omega (mk_slot (c15 3) 16 (s_ctr.vector 0));
+              s13 = lift18 17 (bcast32 (read_le_u32 nonce 0)) omega omega (mk_slot (c16 3) 17 (bcast32 (read_le_u32 nonce 0)));
+              s14 = lift19 18 (bcast32 (read_le_u32 nonce 4)) omega (mk_slot (c17 3) 18 (bcast32 (read_le_u32 nonce 4)));
+              s15 = mk_slot (c18 3) 19 (bcast32 (read_le_u32 nonce 8));
+            } in
+            by_outer (suc (length buf)) 0 s_enter c19 omega refl omega (record {
+              callee = record {
+                rbx_eq = refl;
+                rbp_eq = refl;
+                r12_eq = refl;
+                r13_eq = refl;
+                r14_eq = refl;
+                r15_eq = refl;
+              };
+              rsp_eq = hrsp;
+              rdi_eq = refl;
+              rdx_eq = refl;
+              rcx_eq = refl;
+              r8_eq = hr8;
+              r9_eq = refl;
+              ro = (hc0, hc1);
+              frame_ok = hfr_enter;
+              filled = hfill0;
+            }))))))))))))))))))))
+
+  pub implements8x :
+      AreValid arguments
+      → length buf % 512 ≡ 0
+      → Implements kernel8x_body arguments none
+          λ _ left. IsChaCha20Xor key counter nonce buf left.0
+  implements8x valid aligned = record {
+    result = tt;
+    left = (tabulated (length buf) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i hi.
+            rw (get_or-tabulated _ wanted i hi)
+              (bit_xor-lt-two-pow 8 _ _ (valid.1.1.1.0.1 i hi) (ks_byte_lt i))), tt));
+    is_allowed = (length-tabulated _ _, get_or-tabulated _ wanted);
+    is_only = λ _ others _ allow.
+        let same = is_tabulated _ wanted others.0 allow.0 allow.1 in
+        (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        let bounds : EntryBounds entry = record {
+          rdi_fit = omega;
+          rdx_fit = omega;
+          rcx_fit = omega;
+          rsp_lo = omega;
+          rsp_hi = known.are_words rsp;
+        } in
+        prologue_ok entry valid aligned bounds passes.1.0 omega _ refl refl unfilled;
+  }

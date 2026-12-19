@@ -12,16 +12,16 @@
 - Keep `antt check` output completely warning-free (no unused imports, no holes, no rejections).
 - Use `Rattle.<crate>.specs.*` module paths matching Bazel rules. `spec/antt-project.json` and `avx2/antt-project.json` resolve upstream libraries via `../.rattle/`.
 - Avoid `data` as a binder name in AnTT (`data` is a reserved keyword); use `buf`.
-- Keep straight-line register sequences provable via `step_pure` and `Block` definitional equality (`block_double_round`, `block_double_round_6x`).
+- Keep straight-line register sequences provable via `step_pure` and `Block` definitional equality (`block_double_round`, `block_double_round_6x`, `block_double_round_8x`).
 
 ## AVX2 Kernel Conventions
 
 - Target ISA: `x86-64-v3` (AVX2, no AVX-512).
-- Both kernels (`Kernel.antt` 2-block / 128 B stride, `Kernel6x.antt` 6-block / 384 B stride) use zero stack spills, preserve all callee-saved registers, and use data-independent control flow.
-- Note on `RattleAssembly`: `vpxord` and `vpord` encode as `vxorps` and `vorps`. Both `Kernel` and `Kernel6x` replace `vpord` with integer `vpaddd` for disjoint-bit shift rotations (`rotl12`, `rotl7`) to halve float-int bypass crossings on Zen 3, and `Kernel6x` staggers three independent 2-block pairs across `ymm0..ymm11` (keeping rotate masks in `ymm12..ymm13` and scratch in `ymm14..ymm15`) so FP2 shifts and `vpshufd` shuffles overlap with `vpaddd`/`vxorps`.
+- `Kernel.antt` (2-block / 128 B stride) and `Kernel6x.antt` (6-block / 384 B stride) use horizontal layout with zero stack spills. `Kernel8x.antt` (8-block / 512 B stride) uses vertical 8-lane layout across `ymm0..ymm15` with a 776-byte 16-byte-aligned stack frame inside `RattleAssembly.Calls.frame` (1024 B), spilling only `ymm0` during `rotl12`/`rotl7` and `ymm4..5` during Quarter 0 transpose. All three kernels preserve callee-saved registers (including `rsp`) and use data-independent control flow.
+- Note on `RattleAssembly`: `vpxord` and `vpord` encode as `vxorps` and `vorps`. All three AVX2 kernels replace `vpord` with integer `vpaddd` for disjoint-bit shift rotations (`rotl12`, `rotl7`) to halve float-int bypass crossings on Zen 3. `Kernel8x` eliminates all intra-round `vpshufd` shuffles and runs 4 independent quarter-rounds in parallel to hide `vxorps` bypass latency.
 - Every kernel tracked in `avx2/specs/` must carry a complete `RattleAssembly.Body.Implements` proof with zero holes. Do not commit unproved assembly kernels.
 
 ## Performance Changes
 
-- Measure on real silicon before and after any optimization using `bench/verify_kernels <k2.bin> <k6.bin> --bench` and `bench/ref_bench`.
+- Measure on real silicon before and after any optimization using `./scripts/bench`.
 - Record exact before/after GiB/s numbers and measurement conditions in the commit body and PR description.

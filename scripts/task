@@ -239,20 +239,24 @@ cmd_test() {
   say "  -> bench/ref_bench --check-only"
   ./bench/ref_bench --check-only
 
-  say "  -> assembling and verifying AVX2 2x and 6x machine code on silicon"
+  say "  -> assembling and verifying AVX2 2x, 6x, and 8x machine code on silicon"
   tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/sidewinder-test.XXXXXX")
   trap 'rm -rf "$tmpdir"' EXIT
   ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel.antt kernel_bytes > "$tmpdir/k2.txt"
   ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel6x.antt kernel6x_bytes > "$tmpdir/k6.txt"
+  ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel8x.antt kernel8x_bytes > "$tmpdir/k8.txt"
   python3 -c '
 import re, sys, pathlib
-for src, dst in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+for i in range(1, len(sys.argv), 2):
+    src, dst = sys.argv[i], sys.argv[i + 1]
     nums = [int(x) for x in re.findall(r"\d+", pathlib.Path(src).read_text())]
     if not nums or any(n > 255 for n in nums):
         sys.exit(f"invalid assembled bytes in {src}")
     pathlib.Path(dst).write_bytes(bytes(nums))
-' "$tmpdir/k2.txt" "$tmpdir/k2.bin" "$tmpdir/k6.txt" "$tmpdir/k6.bin"
-  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin"
+' "$tmpdir/k2.txt" "$tmpdir/k2.bin" \
+  "$tmpdir/k6.txt" "$tmpdir/k6.bin" \
+  "$tmpdir/k8.txt" "$tmpdir/k8.bin"
+  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" "$tmpdir/k8.bin"
   rm -rf "$tmpdir"
   trap - EXIT
 
