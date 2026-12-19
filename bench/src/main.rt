@@ -28,9 +28,24 @@ fn bench_tier(
         }
         i += 1;
     }
-    let elapsed_ms = start.elapsed().as_millis();
-    let total_mib = (buf.len() / (1024 * 1024)) * iters;
-    println!("{}: {} MiB in {} ms", name, total_mib, elapsed_ms);
+    let elapsed_us = start.elapsed().as_micros();
+    let total_bytes = (buf.len() as u128) * (iters as u128);
+    let total_mib = total_bytes / (1024 * 1024);
+    let elapsed_ms = elapsed_us / 1000;
+    if elapsed_us > 0 && elapsed_us < 1_000_000_000_000 && total_mib < 1_000_000_000_000 {
+        // GiB/s * 100 = (total_bytes * 100 * 1_000_000) / (elapsed_us * 2^30)
+        //             = (total_mib * 100 * 1_000_000) / (elapsed_us * 1024)
+        let gib_x100 = (total_mib * 100_000_000) / (elapsed_us * 1024);
+        let whole = gib_x100 / 100;
+        let frac = gib_x100 % 100;
+        if frac < 10 {
+            println!("{}: {} MiB in {} ms ({}.0{} GiB/s)", name, total_mib, elapsed_ms, whole, frac);
+        } else {
+            println!("{}: {} MiB in {} ms ({}.{} GiB/s)", name, total_mib, elapsed_ms, whole, frac);
+        }
+    } else {
+        println!("{}: {} MiB in {} ms", name, total_mib, elapsed_ms);
+    }
 }
 
 #[unconfined]
@@ -45,23 +60,23 @@ fn main() {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
     ];
 
-    // Cross-check all three tiers on a 1088-byte buffer (non-multiple of 512 and 128).
-    let mut a = Vec::new();
-    let mut b = Vec::new();
-    let mut c = Vec::new();
+    // Cross-check all three tiers on 1599 bytes (2x512B + 384B + 128B + 63B) across u32 wrap.
+    let mut a = [0u8; 1599];
+    let mut b = [0u8; 1599];
+    let mut c = [0u8; 1599];
     let mut idx: usize = 0;
-    while idx < 1088 {
+    while idx < 1599 {
         let v = ((idx * 73 + 19) & 0xff) as u8;
-        a.push(v);
-        b.push(v);
-        c.push(v);
+        a[idx] = v;
+        b[idx] = v;
+        c[idx] = v;
         idx += 1;
     }
-    scalar_xor(&key, 0xfffffffe, &nonce, &mut a);
-    simd8_xor(&key, 0xfffffffe, &nonce, &mut b);
-    avx2_xor(&key, 0xfffffffe, &nonce, &mut c);
+    scalar_xor(&key, 0xffff_fff9, &nonce, &mut a);
+    simd8_xor(&key, 0xffff_fff9, &nonce, &mut b);
+    avx2_xor(&key, 0xffff_fff9, &nonce, &mut c);
     let mut check: usize = 0;
-    while check < 1088 {
+    while check < 1599 {
         if a[check] != b[check] || a[check] != c[check] {
             println!("MISMATCH at byte {}", check);
             return;

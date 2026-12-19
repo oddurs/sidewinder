@@ -3,5 +3,4 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "chacha20_spec",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/core"],
 )
