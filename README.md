@@ -33,16 +33,16 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 
 | Implementation | Throughput | Size | Verification status |
 | --- | ---: | ---: | --- |
-| C scalar (`gcc -O3`) | 0.58 GiB/s | — | Reference baseline |
-| RattleAssembly AVX2 2x (`Kernel.antt`) | 1.04 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
-| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.42 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
-| C AVX2 4x (`gcc -O3 -mavx2`) | 2.52 GiB/s | — | Reference baseline |
-| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.23 GiB/s | — | Reference baseline |
+| C scalar (`gcc -O3`) | 0.56 GiB/s | — | Reference baseline |
+| RattleAssembly AVX2 2x (`Kernel.antt`) | 1.15 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
+| C AVX2 4x (`gcc -O3 -mavx2`) | 2.41 GiB/s | — | Reference baseline |
+| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.63 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
+| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.07 GiB/s | — | Reference baseline |
 
 ## Verification Scope
 
 - The AnTT proofs verify functional equivalence to RFC 8439 §2.3–§2.4 (including 32-bit counter wraparound mod `2^32`), in-bounds memory access, and preservation of callee-saved registers.
-- `RattleAssembly` models architectural correctness and memory safety, not microarchitectural timing side channels. Both AVX2 kernels use data-independent control flow and register-only rotations (`vpshufb`, `vpslld`/`vpsrld`/`vpord`).
+- `RattleAssembly` models architectural correctness and memory safety, not microarchitectural timing side channels. Both AVX2 kernels use data-independent control flow and register-only rotations (`vpshufb`, `vpslld`/`vpsrld`/`vpaddd`).
 - The trusted computing base consists of the AnTT kernel, the `RattleAssembly` x86-64 instruction model and encoder, and the Rattle compiler toolchain.
 
 ## Development
