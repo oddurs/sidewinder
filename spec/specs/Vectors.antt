@@ -1,11 +1,12 @@
--- Machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2).
--- Every theorem below is proved purely by kernel evaluation (`refl`).
+-- Machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2) and counter wraparound.
+-- Test vectors and round-trip checks are proved by kernel evaluation (`refl`); counter wraparound is proved universally.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.chacha20_spec.specs.ChaCha20 use
-    chacha20_block, chacha20_block_words, chacha20_xor, quarter_round, words_to_list
+    chacha20_block, chacha20_block_words, chacha20_xor, keystream_byte, quarter_round, words_to_list
+from native.List use get_or
 from std.List use List, [], ◌∷◌
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- RFC 8439 §2.1.1: Quarter round test vector.
 pub rfc8439_2_1_1 :
@@ -87,3 +88,23 @@ rfc_2_4_2_ciphertext =
 pub rfc8439_2_4_2 :
     chacha20_xor rfc_key 1 rfc_2_4_2_nonce rfc_2_4_2_plaintext ≡ rfc_2_4_2_ciphertext
 rfc8439_2_4_2 = refl
+
+-- Round-trip decryption of the RFC 8439 §2.4.2 ciphertext recovers the plaintext by computation.
+pub rfc8439_2_4_2_decrypt :
+    chacha20_xor rfc_key 1 rfc_2_4_2_nonce rfc_2_4_2_ciphertext ≡ rfc_2_4_2_plaintext
+rfc8439_2_4_2_decrypt = refl
+
+-- RFC 8439 §2.3: 32-bit block counter wraps modulo 2^32 (0xffffffff + 1 == 0) without carrying
+-- into word 13 (the first nonce word), for any key, nonce, and byte offset in the wrapped block.
+pub counter_wrap_block1 : (key nonce : List ℕ) (i : ℕ) → i < 64
+    → keystream_byte key 0xffffffff nonce (64 + i) ≡ keystream_byte key 0 nonce i
+counter_wrap_block1 key nonce i hi =
+    let eq_ctr : (0xffffffff + (64 + i) / 64) % 2 ^ 32 ≡ (0 + i / 64) % 2 ^ 32 = omega in
+    let eq_off : (64 + i) % 64 ≡ i % 64 = omega in
+    ap (λ c. get_or (chacha20_block key c nonce) ((64 + i) % 64) 0) eq_ctr
+    ∙ ap (λ r. get_or (chacha20_block key ((0 + i / 64) % 2 ^ 32) nonce) r 0) eq_off
+
+-- Concrete computation check of the wrapped block boundary at counter 0xffffffff.
+pub rfc8439_counter_wrap_bytes :
+    keystream_byte rfc_key 0xffffffff rfc_2_3_2_nonce 64 ≡ keystream_byte rfc_key 0 rfc_2_3_2_nonce 0
+rfc8439_counter_wrap_bytes = refl

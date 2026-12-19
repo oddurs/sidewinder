@@ -87,7 +87,7 @@ source_files() {
     \( -name '*.antt' -o -name '*.rt' -o -name '*.c' -o -name '*.sh' \
        -o -name '*.md' -o -name '*.yml' -o -name '*.json' -o -name '*.bazel' \
        -o -name 'commit-msg' -o -name 'pre-commit' -o -name 'pre-push' \
-       -o -name 'task' -o -name 'agent' -o -name 'setup' -o -name 'CODEOWNERS' \) \
+       -o -name 'task' -o -name 'agent' -o -name 'setup' -o -name 'bench' -o -name 'CODEOWNERS' \) \
     2>/dev/null | sort
   for top in README.md AGENTS.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md \
              LICENSE MODULE.bazel .gitignore .gitattributes .editorconfig .bazelrc .bazelversion; do
@@ -149,12 +149,12 @@ EOF
 
 cmd_lint_fast() {
   say "==> lint (shell, C warnings, hygiene)"
-  for s in scripts/task scripts/agent scripts/setup scripts/test-agent.sh \
+  for s in scripts/task scripts/agent scripts/setup scripts/bench scripts/test-agent.sh \
            .githooks/commit-msg .githooks/pre-commit .githooks/pre-push; do
     [ -f "$s" ] && sh -n "$s"
   done
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -s sh scripts/task scripts/agent scripts/setup scripts/test-agent.sh \
+    shellcheck -s sh scripts/task scripts/agent scripts/setup scripts/bench scripts/test-agent.sh \
       .githooks/commit-msg .githooks/pre-commit .githooks/pre-push
   fi
   compile_c_tools
