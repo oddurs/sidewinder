@@ -34,15 +34,15 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 
 | Implementation | Throughput | Size | Verification status |
 | --- | ---: | ---: | --- |
-| Rattle scalar (`chacha20_scalar`, O3) | 0.58 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
-| C scalar (`gcc -O3`) | 0.60 GiB/s | — | Reference baseline |
+| Rattle scalar (`chacha20_scalar`, O3) | 0.59 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
+| C scalar (`gcc -O3`) | 0.59 GiB/s | — | Reference baseline |
 | RattleAssembly AVX2 2x (`Kernel.antt`) | 1.20 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
-| Rattle `Simd<u32, 8>` (`chacha20_simd8`, O3) | 2.10 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
 | C AVX2 4x (`gcc -O3 -mavx2`) | 2.53 GiB/s | — | Reference baseline |
-| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.74 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
-| RattleAssembly AVX2 8x (`Kernel8x.antt`) | 3.45 GiB/s | 2295 B | Machine-checked (`Implements`, 0 holes) |
-| Rattle AVX2 `asm fn` (`chacha20_avx2`, O3) | 3.51 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsChaCha20Xor`) |
-| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.23 GiB/s | — | Reference baseline |
+| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.76 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
+| Rattle `Simd<u32, 8>` (`chacha20_simd8`, O3) | 2.96 GiB/s | — | Verified Rattle `#![total]` (`IsChaCha20Xor`) |
+| RattleAssembly AVX2 8x (`Kernel8x.antt`) | 3.49 GiB/s | 2295 B | Machine-checked (`Implements`, 0 holes) |
+| Rattle AVX2 `asm fn` (`chacha20_avx2`, O3) | 3.50 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsChaCha20Xor`) |
+| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.30 GiB/s | — | Reference baseline |
 
 Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`). The compiled whole-program O3 Rattle benchmark (`//bench:chacha20_bench`) cross-checks all three verified tiers byte-for-byte across a 1599-byte buffer spanning `u32` counter wraparound (`0xffff_fff9`) before timing 200 MiB per tier.
 
