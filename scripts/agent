@@ -196,10 +196,13 @@ cmd_pr() {
   [ -n "$cur" ] || die "detached HEAD; checkout a feature branch first"
   [ "$cur" != "$base" ] || die "refusing to open a PR from default branch '$base'"
 
-  say "running checks before opening PR..."
-  "$root/scripts/task" check
+  hooks=$(git config --get core.hooksPath 2>/dev/null || true)
+  if [ "$hooks" != ".githooks" ]; then
+    say "running checks before opening PR..."
+    "$root/scripts/task" check
+  fi
 
-  say "pushing $cur to origin..."
+  say "pushing $cur to origin (pre-push hook verifies full check suite)..."
   git push -u origin "$cur"
 
   title=$(git log -1 --pretty=%s)

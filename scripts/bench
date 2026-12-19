@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+
+# Assemble both verified AVX2 kernels and benchmark against C scalar, C AVX2 4x, and OpenSSL EVP.
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+runs="${1:-3}"
+case "$runs" in
+  ''|*[!0-9]*|0)
+    printf 'usage: %s [runs>=1]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+"$ROOT/scripts/task" build >/dev/null
+
+antt_bin=""
+if [ -n "${ANTT:-}" ] && [ -x "$ANTT" ]; then
+  antt_bin="$ANTT"
+elif [ -x "$ROOT/.rattle/rattle/build/cargo/release/antt" ]; then
+  antt_bin="$ROOT/.rattle/rattle/build/cargo/release/antt"
+elif [ -x "$ROOT/.rattle/antt/target/release/antt" ]; then
+  antt_bin="$ROOT/.rattle/antt/target/release/antt"
+else
+  antt_bin=$(command -v antt 2>/dev/null || true)
+fi
+
+if [ -z "$antt_bin" ] || [ ! -x "$antt_bin" ]; then
+  printf 'error: antt binary not found; run ./scripts/setup or set ANTT\n' >&2
+  exit 1
+fi
+
+cache_dir="${ANTT_CACHE_DIR:-${TMPDIR:-/tmp}/sidewinder-antt-cache}"
+mkdir -p "$cache_dir"
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/sidewinder-bench.XXXXXX")
+trap 'rm -rf "$tmpdir"' EXIT
+
+if ! ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel.antt kernel_bytes \
+  > "$tmpdir/k2.txt" 2>"$tmpdir/k2.err"; then
+  cat "$tmpdir/k2.err" >&2
+  exit 1
+fi
+if ! ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel6x.antt kernel6x_bytes \
+  > "$tmpdir/k6.txt" 2>"$tmpdir/k6.err"; then
+  cat "$tmpdir/k6.err" >&2
+  exit 1
+fi
+
+python3 -c '
+import re, sys, pathlib
+for src, dst in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+    nums = [int(x) for x in re.findall(r"\d+", pathlib.Path(src).read_text())]
+    pathlib.Path(dst).write_bytes(bytes(nums))
+' "$tmpdir/k2.txt" "$tmpdir/k2.bin" "$tmpdir/k6.txt" "$tmpdir/k6.bin"
+
+printf '=== Reference C / OpenSSL (200 MiB) ===\n'
+./bench/ref_bench
+
+printf '\n=== Verified RattleAssembly AVX2 (%s run(s), 200 MiB each) ===\n' "$runs"
+i=1
+while [ "$i" -le "$runs" ]; do
+  printf -- '-- run %d/%d --\n' "$i" "$runs"
+  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" --bench
+  i=$((i + 1))
+done

@@ -27,7 +27,7 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 ./scripts/task check
 ```
 
-`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 13 proof modules (211 declarations), silicon verification of both assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
+`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 13 proof modules (216 declarations), silicon verification of both assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
 
 ## Benchmarks (AMD Ryzen 5 5600X, 200 MiB)
 
@@ -38,6 +38,8 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 | C AVX2 4x (`gcc -O3 -mavx2`) | 2.41 GiB/s | — | Reference baseline |
 | RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.63 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
 | OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.07 GiB/s | — | Reference baseline |
+
+Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`).
 
 ## Verification Scope
 
