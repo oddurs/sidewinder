@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout pinned Rattle logic and AnTT sources
+        uses: actions/checkout@v4
+        with:
+          repository: anthropics/rattle
+          ref: ${{ env.RATTLE_SHA }}
+          path: .rattle
+          sparse-checkout: |
+            antt
+            rattle/logic
+
+      - name: Cache AnTT binary
+        id: cache-antt
+        uses: actions/cache@v4
+        with:
+          path: .rattle/antt/target/release/antt
+          key: antt-${{ runner.os }}-${{ env.RATTLE_SHA }}
+
+      - name: Build AnTT
+        if: steps.cache-antt.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install nightly-2026-08-15 --profile minimal
+          cargo +nightly-2026-08-15 build \
+            --manifest-path .rattle/antt/Cargo.toml \
+            --release --locked --package antt \
+            --config 'profile.release.lto=false' \
+            --config 'profile.release.codegen-units=16'
+
+      - name: Run repository checks
+        run: ./scripts/task check
+
+  required:
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - run: echo "All required checks passed."

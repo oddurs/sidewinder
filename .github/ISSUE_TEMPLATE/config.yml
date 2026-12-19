@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/oddurs/sidewinder/security/advisories/new
+    about: Report cryptographic or soundness issues privately via Security Advisories.

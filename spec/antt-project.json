@@ -1,0 +1,10 @@
+{
+  "name": "chacha20_spec",
+  "src": "specs",
+  "mounts": {
+    "Rattle.chacha20_spec.specs": ".",
+    "std": "../.rattle/antt/lib",
+    "native": "../.rattle/antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

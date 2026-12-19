@@ -1,0 +1,14 @@
+{
+  "name": "chacha20_avx2",
+  "src": "specs",
+  "mounts": {
+    "Rattle.chacha20_avx2.specs": ".",
+    "Rattle.chacha20_spec.specs": "../spec",
+    "RattleAssembly": "../.rattle/rattle/logic/assembly",
+    "RattleIeee": "../.rattle/rattle/logic/semantics/ieee",
+    "RattleIntegers": "../.rattle/rattle/logic/semantics/integers",
+    "std": "../.rattle/antt/lib",
+    "native": "../.rattle/antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

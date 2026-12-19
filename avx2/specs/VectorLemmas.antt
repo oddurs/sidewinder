@@ -1,0 +1,229 @@
+-- Lane-level algebraic lemmas connecting RattleAssembly AVX2 vector ops to ChaCha20 specs.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.chacha20_spec.specs.BitLaws use
+    shl_or_shr_12, shl_or_shr_7, vpshufb_rotl16, vpshufb_rotl8
+from Rattle.chacha20_spec.specs.ChaCha20 use of_little_endian, rotl32, u32_add
+from RattleAssembly.Operands use left, right, shifted
+from RattleAssembly.Proofs.Lanes use joined-bytes, joined-lt, lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use joined, lane, size32, size8
+from RattleAssembly.Vector use in_blocks, look_up, picked
+from native.Bits use bit_or_comm, bit_xor-lt-two-pow
+from native.Nat use mod-eq_of_lt
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The 256-bit vpshufb mask constants built by `setup_constants_code`.
+abbrev pub rot16_lo : ℕ
+rot16_lo = 0x0504070601000302 + 2 ^ 64 * 0x0d0c0f0e09080b0a
+
+abbrev pub rot16_val : ℕ
+rot16_val = rot16_lo + 2 ^ 128 * rot16_lo
+
+abbrev pub rot8_lo : ℕ
+rot8_lo = 0x0605040702010003 + 2 ^ 64 * 0x0e0d0c0f0a09080b
+
+abbrev pub rot8_val : ℕ
+rot8_val = rot8_lo + 2 ^ 128 * rot8_lo
+
+-- ## 1. vpaddd, vpxord, vpshufd on 8 x u32 lanes
+
+pub lane_vpaddd : (a b k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ j. lane size32 j a + lane size32 j b)
+      ≡ u32_add (lane size32 k a) (lane size32 k b)
+lane_vpaddd a b k hk = lane-joined size32 k 8 _ hk
+
+pub lane_vpxord : (a b k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ j. bit_xor (lane size32 j a) (lane size32 j b))
+      ≡ bit_xor (lane size32 k a) (lane size32 k b)
+lane_vpxord a b k hk =
+    lane-joined size32 k 8 _ hk
+    ∙ mod-eq_of_lt (bit_xor-lt-two-pow 32 _ _ (lane-lt size32 k a) (lane-lt size32 k b))
+
+pub lane_vpshufd : (order a k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ j. lane size32 (picked order j) a)
+      ≡ lane size32 (picked order k) a
+lane_vpshufd order a k hk =
+    lane-joined size32 k 8 _ hk
+    ∙ mod-eq_of_lt (lane-lt size32 (picked order k) a)
+
+-- ## 2. vpslld + vpsrld + vpord for 12-bit and 7-bit rotates
+
+pub lane_rotl12 : (a k : ℕ) → k < 8
+    → lane size32 k
+        (joined size32 8 λ j.
+          bit_or
+            (lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) 20))
+            (lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) 12)))
+      ≡ rotl32 (lane size32 k a) 12
+lane_rotl12 a k hk =
+    let x = lane size32 k a in
+    let hx : x < 2 ^ 32 = lane-lt size32 k a in
+    let lr = lane-joined size32 k 8 (λ i. shifted right size32 (lane size32 i a) 20) hk in
+    let ll = lane-joined size32 k 8 (λ i. shifted left size32 (lane size32 i a) 12) hk in
+    let sr : x / 2 ^ 20 % 2 ^ 32 ≡ x / 2 ^ 20 = omega in
+    let sl : x * 2 ^ 12 % 2 ^ 32 % 2 ^ 32 ≡ x * 2 ^ 12 % 2 ^ 32 = omega in
+    let eq_or = bit_or_comm (x / 2 ^ 20) (x * 2 ^ 12 % 2 ^ 32) in
+    lane-joined size32 k 8 _ hk
+    ∙ rw (lr, ll, sr, sl, eq_or, shl_or_shr_12 x hx) omega
+
+pub lane_rotl7 : (a k : ℕ) → k < 8
+    → lane size32 k
+        (joined size32 8 λ j.
+          bit_or
+            (lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) 25))
+            (lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) 7)))
+      ≡ rotl32 (lane size32 k a) 7
+lane_rotl7 a k hk =
+    let x = lane size32 k a in
+    let hx : x < 2 ^ 32 = lane-lt size32 k a in
+    let lr = lane-joined size32 k 8 (λ i. shifted right size32 (lane size32 i a) 25) hk in
+    let ll = lane-joined size32 k 8 (λ i. shifted left size32 (lane size32 i a) 7) hk in
+    let sr : x / 2 ^ 25 % 2 ^ 32 ≡ x / 2 ^ 25 = omega in
+    let sl : x * 2 ^ 7 % 2 ^ 32 % 2 ^ 32 ≡ x * 2 ^ 7 % 2 ^ 32 = omega in
+    let eq_or = bit_or_comm (x / 2 ^ 25) (x * 2 ^ 7 % 2 ^ 32) in
+    lane-joined size32 k 8 _ hk
+    ∙ rw (lr, ll, sr, sl, eq_or, shl_or_shr_7 x hx) omega
+
+-- ## 3. vpshufb for 16-bit and 8-bit rotates
+
+joined4_eq_le : (b0 b1 b2 b3 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → joined size8 4 (λ i.
+        lane size8 i (b0 + 256 * b1 + 2 ^ 16 * b2 + 2 ^ 24 * b3))
+      ≡ of_little_endian [ b0, b1, b2, b3 ]
+unfolding joined lane
+joined4_eq_le b0 b1 b2 b3 h0 h1 h2 h3 = omega
+
+-- Extract byte j (0..3) of u32 lane k from vector a.
+byte_of_u32_lane : (a k j : ℕ) → j < 4
+    → lane size8 (4 * k + j) a ≡ lane size32 k a / 2 ^ (8 * j) % 256
+byte_of_u32_lane a k j hj =
+    let ll = lane-lane size8 size32 4 j k a refl hj in
+    unfold lane in (rw (← ll) refl)
+
+vpshufb_lane_step : (a mask k : ℕ) → k < 8
+    → lane size32 k (joined size8 32 (in_blocks look_up a mask))
+      ≡ joined size8 4 λ j. in_blocks look_up a mask (4 * k + j)
+vpshufb_lane_step a mask k hk =
+    let split = joined-bytes size32 8 (in_blocks look_up a mask) in
+    rw split (lane-joined size32 k 8 _ hk ∙ mod-eq_of_lt (joined-lt size8 4 _))
+
+-- Proved cleanly by finite case split on lane k in 0..7.
+vpshufb_rot16_at : (a k : ℕ) → k < 8
+    → joined size8 4 (λ j. in_blocks look_up a rot16_val (4 * k + j))
+      ≡ rotl32 (lane size32 k a) 16
+unfolding joined lane
+vpshufb_rot16_at a zero _ =
+    let b0 = byte_of_u32_lane a 0 0 omega in
+    let b1 = byte_of_u32_lane a 0 1 omega in
+    let b2 = byte_of_u32_lane a 0 2 omega in
+    let b3 = byte_of_u32_lane a 0 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 0 a) (lane-lt size32 0 a)))
+vpshufb_rot16_at a (suc zero) _ =
+    let b0 = byte_of_u32_lane a 1 0 omega in
+    let b1 = byte_of_u32_lane a 1 1 omega in
+    let b2 = byte_of_u32_lane a 1 2 omega in
+    let b3 = byte_of_u32_lane a 1 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 1 a) (lane-lt size32 1 a)))
+vpshufb_rot16_at a (suc (suc zero)) _ =
+    let b0 = byte_of_u32_lane a 2 0 omega in
+    let b1 = byte_of_u32_lane a 2 1 omega in
+    let b2 = byte_of_u32_lane a 2 2 omega in
+    let b3 = byte_of_u32_lane a 2 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 2 a) (lane-lt size32 2 a)))
+vpshufb_rot16_at a (suc (suc (suc zero))) _ =
+    let b0 = byte_of_u32_lane a 3 0 omega in
+    let b1 = byte_of_u32_lane a 3 1 omega in
+    let b2 = byte_of_u32_lane a 3 2 omega in
+    let b3 = byte_of_u32_lane a 3 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 3 a) (lane-lt size32 3 a)))
+vpshufb_rot16_at a (suc (suc (suc (suc zero)))) _ =
+    let b0 = byte_of_u32_lane a 4 0 omega in
+    let b1 = byte_of_u32_lane a 4 1 omega in
+    let b2 = byte_of_u32_lane a 4 2 omega in
+    let b3 = byte_of_u32_lane a 4 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 4 a) (lane-lt size32 4 a)))
+vpshufb_rot16_at a (suc (suc (suc (suc (suc zero))))) _ =
+    let b0 = byte_of_u32_lane a 5 0 omega in
+    let b1 = byte_of_u32_lane a 5 1 omega in
+    let b2 = byte_of_u32_lane a 5 2 omega in
+    let b3 = byte_of_u32_lane a 5 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 5 a) (lane-lt size32 5 a)))
+vpshufb_rot16_at a (suc (suc (suc (suc (suc (suc zero)))))) _ =
+    let b0 = byte_of_u32_lane a 6 0 omega in
+    let b1 = byte_of_u32_lane a 6 1 omega in
+    let b2 = byte_of_u32_lane a 6 2 omega in
+    let b3 = byte_of_u32_lane a 6 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 6 a) (lane-lt size32 6 a)))
+vpshufb_rot16_at a (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+    let b0 = byte_of_u32_lane a 7 0 omega in
+    let b1 = byte_of_u32_lane a 7 1 omega in
+    let b2 = byte_of_u32_lane a 7 2 omega in
+    let b3 = byte_of_u32_lane a 7 3 omega in
+    rw (b2, b3, b0, b1) (omega (vpshufb_rotl16 (lane size32 7 a) (lane-lt size32 7 a)))
+vpshufb_rot16_at _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk = absurd omega
+
+pub lane_vpshufb_rot16 : (a k : ℕ) → k < 8
+    → lane size32 k (joined size8 32 (in_blocks look_up a rot16_val))
+      ≡ rotl32 (lane size32 k a) 16
+lane_vpshufb_rot16 a k hk = vpshufb_lane_step a rot16_val k hk ∙ vpshufb_rot16_at a k hk
+
+vpshufb_rot8_at : (a k : ℕ) → k < 8
+    → joined size8 4 (λ j. in_blocks look_up a rot8_val (4 * k + j))
+      ≡ rotl32 (lane size32 k a) 8
+unfolding joined lane
+vpshufb_rot8_at a zero _ =
+    let b0 = byte_of_u32_lane a 0 0 omega in
+    let b1 = byte_of_u32_lane a 0 1 omega in
+    let b2 = byte_of_u32_lane a 0 2 omega in
+    let b3 = byte_of_u32_lane a 0 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 0 a) (lane-lt size32 0 a)))
+vpshufb_rot8_at a (suc zero) _ =
+    let b0 = byte_of_u32_lane a 1 0 omega in
+    let b1 = byte_of_u32_lane a 1 1 omega in
+    let b2 = byte_of_u32_lane a 1 2 omega in
+    let b3 = byte_of_u32_lane a 1 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 1 a) (lane-lt size32 1 a)))
+vpshufb_rot8_at a (suc (suc zero)) _ =
+    let b0 = byte_of_u32_lane a 2 0 omega in
+    let b1 = byte_of_u32_lane a 2 1 omega in
+    let b2 = byte_of_u32_lane a 2 2 omega in
+    let b3 = byte_of_u32_lane a 2 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 2 a) (lane-lt size32 2 a)))
+vpshufb_rot8_at a (suc (suc (suc zero))) _ =
+    let b0 = byte_of_u32_lane a 3 0 omega in
+    let b1 = byte_of_u32_lane a 3 1 omega in
+    let b2 = byte_of_u32_lane a 3 2 omega in
+    let b3 = byte_of_u32_lane a 3 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 3 a) (lane-lt size32 3 a)))
+vpshufb_rot8_at a (suc (suc (suc (suc zero)))) _ =
+    let b0 = byte_of_u32_lane a 4 0 omega in
+    let b1 = byte_of_u32_lane a 4 1 omega in
+    let b2 = byte_of_u32_lane a 4 2 omega in
+    let b3 = byte_of_u32_lane a 4 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 4 a) (lane-lt size32 4 a)))
+vpshufb_rot8_at a (suc (suc (suc (suc (suc zero))))) _ =
+    let b0 = byte_of_u32_lane a 5 0 omega in
+    let b1 = byte_of_u32_lane a 5 1 omega in
+    let b2 = byte_of_u32_lane a 5 2 omega in
+    let b3 = byte_of_u32_lane a 5 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 5 a) (lane-lt size32 5 a)))
+vpshufb_rot8_at a (suc (suc (suc (suc (suc (suc zero)))))) _ =
+    let b0 = byte_of_u32_lane a 6 0 omega in
+    let b1 = byte_of_u32_lane a 6 1 omega in
+    let b2 = byte_of_u32_lane a 6 2 omega in
+    let b3 = byte_of_u32_lane a 6 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 6 a) (lane-lt size32 6 a)))
+vpshufb_rot8_at a (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+    let b0 = byte_of_u32_lane a 7 0 omega in
+    let b1 = byte_of_u32_lane a 7 1 omega in
+    let b2 = byte_of_u32_lane a 7 2 omega in
+    let b3 = byte_of_u32_lane a 7 3 omega in
+    rw (b3, b0, b1, b2) (omega (vpshufb_rotl8 (lane size32 7 a) (lane-lt size32 7 a)))
+vpshufb_rot8_at _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk = absurd omega
+
+pub lane_vpshufb_rot8 : (a k : ℕ) → k < 8
+    → lane size32 k (joined size8 32 (in_blocks look_up a rot8_val))
+      ≡ rotl32 (lane size32 k a) 8
+lane_vpshufb_rot8 a k hk = vpshufb_lane_step a rot8_val k hk ∙ vpshufb_rot8_at a k hk

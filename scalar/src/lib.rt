@@ -1,0 +1,238 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Tier 1: pure safe, total RFC 8439 ChaCha20 scalar implementation.
+
+use core::marker::Model;
+
+ghost { from native.List use get_or };
+
+#[derive(Clone, Copy)]
+pub struct State {
+    pub w0: u32,
+    pub w1: u32,
+    pub w2: u32,
+    pub w3: u32,
+    pub w4: u32,
+    pub w5: u32,
+    pub w6: u32,
+    pub w7: u32,
+    pub w8: u32,
+    pub w9: u32,
+    pub w10: u32,
+    pub w11: u32,
+    pub w12: u32,
+    pub w13: u32,
+    pub w14: u32,
+    pub w15: u32,
+}
+
+impl Model for State {
+    ghost Value = { specs.Words };
+    ghost State = {
+        λ w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15.
+            record {
+              w0 = w0; w1 = w1; w2 = w2; w3 = w3;
+              w4 = w4; w5 = w5; w6 = w6; w7 = w7;
+              w8 = w8; w9 = w9; w10 = w10; w11 = w11;
+              w12 = w12; w13 = w13; w14 = w14; w15 = w15;
+            }
+    };
+}
+
+#[inline(always)]
+pub fn quarter_round(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> (u32, u32, u32, u32)
+    ensures { result ≡ specs.quarter_round a b c d }
+{
+    a = a.wrapping_add(b);
+    d = (d ^ a).rotate_left(16);
+    c = c.wrapping_add(d);
+    b = (b ^ c).rotate_left(12);
+    a = a.wrapping_add(b);
+    d = (d ^ a).rotate_left(8);
+    c = c.wrapping_add(d);
+    b = (b ^ c).rotate_left(7);
+    (a, b, c, d)
+}
+
+#[inline(always)]
+pub fn column_round(s: State) -> State
+    ensures { result ≡ specs.column_round s }
+{
+    let (w0, w4, w8, w12) = quarter_round(s.w0, s.w4, s.w8, s.w12);
+    let (w1, w5, w9, w13) = quarter_round(s.w1, s.w5, s.w9, s.w13);
+    let (w2, w6, w10, w14) = quarter_round(s.w2, s.w6, s.w10, s.w14);
+    let (w3, w7, w11, w15) = quarter_round(s.w3, s.w7, s.w11, s.w15);
+    State {
+        w0, w1, w2, w3, w4, w5, w6, w7,
+        w8, w9, w10, w11, w12, w13, w14, w15,
+    }
+}
+
+#[inline(always)]
+pub fn diagonal_round(s: State) -> State
+    ensures { result ≡ specs.diagonal_round s }
+{
+    let (w0, w5, w10, w15) = quarter_round(s.w0, s.w5, s.w10, s.w15);
+    let (w1, w6, w11, w12) = quarter_round(s.w1, s.w6, s.w11, s.w12);
+    let (w2, w7, w8, w13) = quarter_round(s.w2, s.w7, s.w8, s.w13);
+    let (w3, w4, w9, w14) = quarter_round(s.w3, s.w4, s.w9, s.w14);
+    State {
+        w0, w1, w2, w3, w4, w5, w6, w7,
+        w8, w9, w10, w11, w12, w13, w14, w15,
+    }
+}
+
+#[inline(always)]
+pub fn double_round(s: State) -> State
+    ensures { result ≡ specs.double_round s }
+{
+    diagonal_round(column_round(s))
+}
+
+#[inline(always)]
+pub fn add_states(x: State, y: State) -> State
+    ensures { result ≡ specs.add_words x y }
+{
+    State {
+        w0: x.w0.wrapping_add(y.w0),
+        w1: x.w1.wrapping_add(y.w1),
+        w2: x.w2.wrapping_add(y.w2),
+        w3: x.w3.wrapping_add(y.w3),
+        w4: x.w4.wrapping_add(y.w4),
+        w5: x.w5.wrapping_add(y.w5),
+        w6: x.w6.wrapping_add(y.w6),
+        w7: x.w7.wrapping_add(y.w7),
+        w8: x.w8.wrapping_add(y.w8),
+        w9: x.w9.wrapping_add(y.w9),
+        w10: x.w10.wrapping_add(y.w10),
+        w11: x.w11.wrapping_add(y.w11),
+        w12: x.w12.wrapping_add(y.w12),
+        w13: x.w13.wrapping_add(y.w13),
+        w14: x.w14.wrapping_add(y.w14),
+        w15: x.w15.wrapping_add(y.w15),
+    }
+}
+
+#[inline(always)]
+fn read_le(bytes: &[u8], offset: usize) -> u32
+    requires { offset + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.read_le_u32 bytes.now offset }
+{
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[inline(always)]
+pub fn init_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> State
+    ensures { result ≡ specs.init_state key.now counter nonce.now }
+{
+    State {
+        w0: 0x61707865,
+        w1: 0x3320646e,
+        w2: 0x79622d32,
+        w3: 0x6b206574,
+        w4: read_le(key, 0),
+        w5: read_le(key, 4),
+        w6: read_le(key, 8),
+        w7: read_le(key, 12),
+        w8: read_le(key, 16),
+        w9: read_le(key, 20),
+        w10: read_le(key, 24),
+        w11: read_le(key, 28),
+        w12: counter,
+        w13: read_le(nonce, 0),
+        w14: read_le(nonce, 4),
+        w15: read_le(nonce, 8),
+    }
+}
+
+#[inline(always)]
+pub fn chacha20_block_words(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> State
+    ensures { result ≡ specs.chacha20_block_words key.now counter nonce.now }
+{
+    let init = init_state(key, counter, nonce);
+    let mut s = init;
+    let mut r: usize = 0;
+    'rounds: while r < 10 {
+        s = double_round(s);
+        r += 1;
+    }
+    add_states(s, init)
+}
+
+#[inline(always)]
+pub fn state_to_bytes(s: State) -> [u8; 64]
+    ensures { result ≡ specs.words_to_bytes s }
+{
+    let b0 = s.w0.to_le_bytes();
+    let b1 = s.w1.to_le_bytes();
+    let b2 = s.w2.to_le_bytes();
+    let b3 = s.w3.to_le_bytes();
+    let b4 = s.w4.to_le_bytes();
+    let b5 = s.w5.to_le_bytes();
+    let b6 = s.w6.to_le_bytes();
+    let b7 = s.w7.to_le_bytes();
+    let b8 = s.w8.to_le_bytes();
+    let b9 = s.w9.to_le_bytes();
+    let b10 = s.w10.to_le_bytes();
+    let b11 = s.w11.to_le_bytes();
+    let b12 = s.w12.to_le_bytes();
+    let b13 = s.w13.to_le_bytes();
+    let b14 = s.w14.to_le_bytes();
+    let b15 = s.w15.to_le_bytes();
+    [
+        b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3],
+        b2[0], b2[1], b2[2], b2[3], b3[0], b3[1], b3[2], b3[3],
+        b4[0], b4[1], b4[2], b4[3], b5[0], b5[1], b5[2], b5[3],
+        b6[0], b6[1], b6[2], b6[3], b7[0], b7[1], b7[2], b7[3],
+        b8[0], b8[1], b8[2], b8[3], b9[0], b9[1], b9[2], b9[3],
+        b10[0], b10[1], b10[2], b10[3], b11[0], b11[1], b11[2], b11[3],
+        b12[0], b12[1], b12[2], b12[3], b13[0], b13[1], b13[2], b13[3],
+        b14[0], b14[1], b14[2], b14[3], b15[0], b15[1], b15[2], b15[3],
+    ]
+}
+
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64]
+    ensures { result ≡ specs.chacha20_block key.now counter nonce.now }
+{
+    state_to_bytes(chacha20_block_words(key, counter, nonce))
+}
+
+pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8])
+    ensures { specs.IsChaCha20Xor key.now counter nonce.now data.old data.new }
+{
+    let len = data.len();
+    let mut offset: usize = 0;
+    let mut block_counter: u32 = counter;
+    'blocks: while offset < len {
+        let ks = chacha20_block(key, block_counter, nonce);
+        let rem = len - offset;
+        let chunk = if rem < 64 { rem } else { 64 };
+        let mut j: usize = 0;
+        'bytes: while j < chunk {
+            data[offset + j] ^= ks[j];
+            j += 1;
+        }
+        offset += chunk;
+        block_counter = block_counter.wrapping_add(1);
+    }
+}
+
+#[test]
+#[partial]
+fn test_rfc8439_vectors() {
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+    let nonce: [u8; 12] = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+    let block = chacha20_block(&key, 1, &nonce);
+    assert!(block[0] == 0x10 && block[1] == 0xf1 && block[63] == 0x4e);
+}

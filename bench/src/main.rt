@@ -1,0 +1,83 @@
+#![targets("x86_64-linux")]
+
+//! RFC 8439 verification & throughput benchmark across Scalar, Simd<u32, 8>, and AVX2 asm fn.
+
+use chacha20_avx2::chacha20_xor as avx2_xor;
+use chacha20_scalar::chacha20_xor as scalar_xor;
+use chacha20_simd8::chacha20_xor as simd8_xor;
+use std::time::Instant;
+
+#[unconfined]
+fn bench_tier(
+    name: &str,
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    buf: &mut [u8],
+    iters: usize,
+    tier: u8,
+) {
+    let start = Instant::now();
+    let mut i: usize = 0;
+    while i < iters {
+        if tier == 0 {
+            scalar_xor(key, 1, nonce, buf);
+        } else if tier == 1 {
+            simd8_xor(key, 1, nonce, buf);
+        } else {
+            avx2_xor(key, 1, nonce, buf);
+        }
+        i += 1;
+    }
+    let elapsed_ms = start.elapsed().as_millis();
+    let total_mib = (buf.len() / (1024 * 1024)) * iters;
+    println!("{}: {} MiB in {} ms", name, total_mib, elapsed_ms);
+}
+
+#[unconfined]
+fn main() {
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+    let nonce: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    // Cross-check all three tiers on a 1088-byte buffer (non-multiple of 512 and 128).
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut c = Vec::new();
+    let mut idx: usize = 0;
+    while idx < 1088 {
+        let v = ((idx * 73 + 19) & 0xff) as u8;
+        a.push(v);
+        b.push(v);
+        c.push(v);
+        idx += 1;
+    }
+    scalar_xor(&key, 0xfffffffe, &nonce, &mut a);
+    simd8_xor(&key, 0xfffffffe, &nonce, &mut b);
+    avx2_xor(&key, 0xfffffffe, &nonce, &mut c);
+    let mut check: usize = 0;
+    while check < 1088 {
+        if a[check] != b[check] || a[check] != c[check] {
+            println!("MISMATCH at byte {}", check);
+            return;
+        }
+        check += 1;
+    }
+    println!("All three ChaCha20 tiers match byte-for-byte.");
+
+    // Benchmark 200 MiB (200 x 1 MiB) per tier.
+    let mut buf = Vec::new();
+    let mut k: usize = 0;
+    while k < 1024 * 1024 {
+        buf.push(0x42);
+        k += 1;
+    }
+    bench_tier("Rattle scalar", &key, &nonce, &mut buf, 200, 0);
+    bench_tier("Rattle Simd<u32, 8>", &key, &nonce, &mut buf, 200, 1);
+    bench_tier("Rattle AVX2 asm fn", &key, &nonce, &mut buf, 200, 2);
+}

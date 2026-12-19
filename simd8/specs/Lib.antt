@@ -1,0 +1,44 @@
+from Prim.Native.Nat use ℕ
+pub from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, Words, chacha20_block_words, double_round, keystream_byte, little_endian,
+    quarter_round, rotl32, rounds
+from native.List use get_or
+from std.List use List
+
+pub record Words8 : Type 0 where
+  pub v0 : List ℕ
+  pub v1 : List ℕ
+  pub v2 : List ℕ
+  pub v3 : List ℕ
+  pub v4 : List ℕ
+  pub v5 : List ℕ
+  pub v6 : List ℕ
+  pub v7 : List ℕ
+  pub v8 : List ℕ
+  pub v9 : List ℕ
+  pub v10 : List ℕ
+  pub v11 : List ℕ
+  pub v12 : List ℕ
+  pub v13 : List ℕ
+  pub v14 : List ℕ
+  pub v15 : List ℕ
+
+abbrev pub lane_words : Words8 → ℕ → Words
+lane_words s k = record {
+  w0 = get_or s.v0 k 0;
+  w1 = get_or s.v1 k 0;
+  w2 = get_or s.v2 k 0;
+  w3 = get_or s.v3 k 0;
+  w4 = get_or s.v4 k 0;
+  w5 = get_or s.v5 k 0;
+  w6 = get_or s.v6 k 0;
+  w7 = get_or s.v7 k 0;
+  w8 = get_or s.v8 k 0;
+  w9 = get_or s.v9 k 0;
+  w10 = get_or s.v10 k 0;
+  w11 = get_or s.v11 k 0;
+  w12 = get_or s.v12 k 0;
+  w13 = get_or s.v13 k 0;
+  w14 = get_or s.v14 k 0;
+  w15 = get_or s.v15 k 0;
+}

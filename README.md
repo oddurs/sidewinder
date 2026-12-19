@@ -1,0 +1,58 @@
+# sidewinder
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Formally verified ChaCha20 (RFC 8439) stream cipher implementations in Rattle and AnTT, targeting `x86-64-v3` (AVX2).
+
+Every implementation tier proves functional equivalence to the same RFC 8439 specification (`IsChaCha20Xor`) with zero panics and total termination (`#![total]`).
+
+## Crates
+
+- `spec/` (`chacha20_spec`): Pure AnTT specification of RFC 8439 ChaCha20, bit-rotation and `vpshufb` equivalence lemmas, XOR involutivity, and machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2).
+- `scalar/` (`chacha20_scalar`): Tier 1 safe `#![total]` Rattle scalar implementation.
+- `simd8/` (`chacha20_simd8`): Tier 2 safe `#![total]` 8-block parallel implementation using `core::simd::u32x8`.
+- `avx2/` (`chacha20_avx2`): Tier 3 verified AVX2 (`x86-64-v3`) `asm fn` implementation with zero stack spills:
+  - `Kernel6x.antt` (1663 bytes): 6-block (3-pair, 384-byte) interleaved AVX2 kernel using all 16 YMM registers (`Kernel6xProof.antt` proves `RattleAssembly.Body.Implements`).
+  - `Kernel.antt` (639 bytes): 2-block (128-byte) horizontal AVX2 kernel for mid-size remainders (`KernelProof.antt` proves `RattleAssembly.Body.Implements`).
+  - `< 128`-byte tails dispatch to `chacha20_scalar::chacha20_xor`.
+- `bench/`: Rattle cross-tier benchmark binary (`bench/src/main.rt`), C/OpenSSL reference baseline (`bench/ref_bench.c`), and silicon verification harness for assembled AVX2 kernels (`bench/verify_kernels.c`).
+
+## Quickstart
+
+Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RATTLE_DIR`), then configure hooks and run the full verification suite:
+
+```sh
+./scripts/setup
+./scripts/task check
+```
+
+`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 13 proof modules (211 declarations), silicon verification of both assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
+
+## Benchmarks (AMD Ryzen 5 5600X, 200 MiB)
+
+| Implementation | Throughput | Size | Verification status |
+| --- | ---: | ---: | --- |
+| C scalar (`gcc -O3`) | 0.58 GiB/s | — | Reference baseline |
+| RattleAssembly AVX2 2x (`Kernel.antt`) | 1.04 GiB/s | 639 B | Machine-checked (`Implements`, 0 holes) |
+| RattleAssembly AVX2 6x (`Kernel6x.antt`) | 2.42 GiB/s | 1663 B | Machine-checked (`Implements`, 0 holes) |
+| C AVX2 4x (`gcc -O3 -mavx2`) | 2.52 GiB/s | — | Reference baseline |
+| OpenSSL `EVP_chacha20` (8x vertical AVX2) | 4.23 GiB/s | — | Reference baseline |
+
+## Verification Scope
+
+- The AnTT proofs verify functional equivalence to RFC 8439 §2.3–§2.4 (including 32-bit counter wraparound mod `2^32`), in-bounds memory access, and preservation of callee-saved registers.
+- `RattleAssembly` models architectural correctness and memory safety, not microarchitectural timing side channels. Both AVX2 kernels use data-independent control flow and register-only rotations (`vpshufb`, `vpslld`/`vpsrld`/`vpord`).
+- The trusted computing base consists of the AnTT kernel, the `RattleAssembly` x86-64 instruction model and encoder, and the Rattle compiler toolchain.
+
+## Development
+
+Run `./scripts/setup` once after cloning. All day-to-day branch, worktree, and PR work goes through `scripts/agent` (see [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/conventions.md](docs/conventions.md)):
+
+```sh
+./scripts/agent doctor
+./scripts/agent start feat/my-change
+./scripts/agent check
+./scripts/agent commit "feat: describe change"
+./scripts/agent pr
+./scripts/agent done
+```

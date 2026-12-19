@@ -1,0 +1,297 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+say() {
+  printf '%s\n' "$*"
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+ensure_rattle() {
+  if [ -e "$ROOT/.rattle/antt/lib" ] && [ -e "$ROOT/.rattle/rattle/logic/assembly" ]; then
+    return 0
+  fi
+  if [ -n "${RATTLE_DIR:-}" ] && [ -e "$RATTLE_DIR/antt/lib" ]; then
+    ln -sfn "$RATTLE_DIR" "$ROOT/.rattle"
+    return 0
+  fi
+  if [ -e "$ROOT/../rattle/antt/lib" ]; then
+    ln -sfn "$(CDPATH='' cd -- "$ROOT/../rattle" && pwd)" "$ROOT/.rattle"
+    return 0
+  fi
+  if command -v git >/dev/null 2>&1 && git rev-parse --git-common-dir >/dev/null 2>&1; then
+    common=$(git rev-parse --git-common-dir)
+    case "$common" in
+      /*) ;;
+      *) common="$ROOT/$common" ;;
+    esac
+    primary=$(CDPATH='' cd -- "$common/.." && pwd)
+    if [ -e "$primary/.rattle/antt/lib" ]; then
+      ln -sfn "$(CDPATH='' cd -- "$primary/.rattle" && pwd)" "$ROOT/.rattle"
+      return 0
+    fi
+    if [ -e "$primary/../rattle/antt/lib" ]; then
+      ln -sfn "$(CDPATH='' cd -- "$primary/../rattle" && pwd)" "$ROOT/.rattle"
+      return 0
+    fi
+  fi
+  die "cannot locate Rattle checkout; set RATTLE_DIR or symlink .rattle at repo root"
+}
+
+find_antt() {
+  if [ -n "${ANTT:-}" ] && [ -x "$ANTT" ]; then
+    printf '%s\n' "$ANTT"
+    return 0
+  fi
+  for cand in \
+    "$ROOT/.rattle/rattle/build/cargo/release/antt" \
+    "$ROOT/.rattle/antt/target/release/antt" \
+    "$(command -v antt 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  die "antt binary not found; set ANTT or build antt in .rattle"
+}
+
+has_openssl() {
+  printf '#include <openssl/evp.h>\nint main(void){return EVP_chacha20()==0;}\n' \
+    | gcc -x c - -o /dev/null -lcrypto 2>/dev/null
+}
+
+compile_c_tools() {
+  cflags="-std=c11 -O3 -mavx2 -Wall -Wextra -Werror"
+  if has_openssl; then
+    # shellcheck disable=SC2086
+    gcc $cflags -DHAVE_OPENSSL bench/ref_bench.c -o bench/ref_bench -lcrypto
+    # shellcheck disable=SC2086
+    gcc $cflags -DHAVE_OPENSSL bench/verify_kernels.c -o bench/verify_kernels -lcrypto
+  else
+    # shellcheck disable=SC2086
+    gcc $cflags bench/ref_bench.c -o bench/ref_bench
+    # shellcheck disable=SC2086
+    gcc $cflags bench/verify_kernels.c -o bench/verify_kernels
+  fi
+}
+
+source_files() {
+  find spec scalar simd8 avx2 bench scripts .githooks .github docs \
+    -maxdepth 4 -type f \
+    \( -name '*.antt' -o -name '*.rt' -o -name '*.c' -o -name '*.sh' \
+       -o -name '*.md' -o -name '*.yml' -o -name '*.json' -o -name '*.bazel' \
+       -o -name 'commit-msg' -o -name 'pre-commit' -o -name 'pre-push' \
+       -o -name 'task' -o -name 'agent' -o -name 'setup' -o -name 'CODEOWNERS' \) \
+    2>/dev/null | sort
+  for top in README.md AGENTS.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md \
+             LICENSE MODULE.bazel .gitignore .gitattributes .editorconfig .bazelrc .bazelversion; do
+    [ -f "$top" ] && printf '%s\n' "$top"
+  done
+}
+
+cmd_fmt() {
+  say "==> fmt"
+  python3 -c '
+import sys, pathlib
+for raw in sys.stdin:
+    p = pathlib.Path(raw.strip())
+    if not p.is_file():
+        continue
+    data = p.read_bytes()
+    text = data.decode("utf-8")
+    lines = [line.rstrip(" \t\r") for line in text.replace("\r\n", "\n").split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    fixed = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
+    if fixed != data:
+        p.write_bytes(fixed)
+        print(f"formatted {p}")
+' <<EOF
+$(source_files)
+EOF
+}
+
+cmd_fmt_check() {
+  say "==> fmt:check"
+  python3 -c '
+import sys, pathlib
+errors = []
+no_tabs_ext = {".antt", ".rt", ".yml", ".json", ".bazel"}
+for raw in sys.stdin:
+    p = pathlib.Path(raw.strip())
+    if not p.is_file():
+        continue
+    data = p.read_bytes()
+    if b"\r" in data:
+        errors.append(f"{p}: contains CR/CRLF line endings")
+    if data and not data.endswith(b"\n"):
+        errors.append(f"{p}: missing trailing newline")
+    text = data.decode("utf-8")
+    for idx, line in enumerate(text.splitlines(), 1):
+        if line.endswith(" ") or line.endswith("\t"):
+            errors.append(f"{p}:{idx}: trailing whitespace")
+        if p.suffix in no_tabs_ext and "\t" in line:
+            errors.append(f"{p}:{idx}: tab character not allowed")
+if errors:
+    for e in errors:
+        print(e, file=sys.stderr)
+    sys.exit(1)
+' <<EOF
+$(source_files)
+EOF
+}
+
+cmd_lint_fast() {
+  say "==> lint (shell, C warnings, hygiene)"
+  for s in scripts/task scripts/agent scripts/setup scripts/test-agent.sh \
+           .githooks/commit-msg .githooks/pre-commit .githooks/pre-push; do
+    [ -f "$s" ] && sh -n "$s"
+  done
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -s sh scripts/task scripts/agent scripts/setup scripts/test-agent.sh \
+      .githooks/commit-msg .githooks/pre-commit .githooks/pre-push
+  fi
+  compile_c_tools
+  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    bad_paths=$(git ls-files | grep -iE '(^|/)(claude|cursor|copilot|gemini)' || true)
+    if [ -n "$bad_paths" ]; then
+      printf '%s\n' "$bad_paths" >&2
+      die "tool-named paths must not be tracked in git"
+    fi
+  fi
+  python3 -c '
+import re, sys, pathlib
+skip = {
+    ".githooks/commit-msg",
+    "scripts/task",
+    "scripts/agent",
+    "scripts/test-agent.sh",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+}
+pat = re.compile(
+    r"(co-authored-by:.*(claude|anthropic|copilot|cursor|gemini|openai|chatgpt)"
+    r"|generated (with|by).*(claude|anthropic|copilot|ai\b|assistant)"
+    r"|\bclaude\b|\banthropic\b|\bas an ai\b|\U0001f916)",
+    re.IGNORECASE,
+)
+bad = []
+for raw in sys.stdin:
+    rel = raw.strip()
+    if not rel or rel in skip:
+        continue
+    p = pathlib.Path(rel)
+    if not p.is_file():
+        continue
+    for idx, line in enumerate(p.read_text("utf-8").splitlines(), 1):
+        if pat.search(line):
+            bad.append(f"{rel}:{idx}: disallowed attribution reference")
+if bad:
+    for b in bad:
+        print(b, file=sys.stderr)
+    sys.exit(1)
+' <<EOF
+$(source_files)
+EOF
+}
+
+run_antt_checks() {
+  ensure_rattle
+  antt_bin=$(find_antt)
+  cache_dir="${ANTT_CACHE_DIR:-${TMPDIR:-/tmp}/sidewinder-antt-cache}"
+  mkdir -p "$cache_dir"
+  for proj in spec/specs avx2/specs; do
+    out=$(ANTT_CACHE_DIR="$cache_dir" "$antt_bin" check --no-cache "$proj" 2>&1) || {
+      printf '%s\n' "$out" >&2
+      die "antt check failed for $proj"
+    }
+    printf '%s\n' "$out"
+    if printf '%s\n' "$out" | grep -qiE '(warning:|with holes|rejected)'; then
+      if printf '%s\n' "$out" | grep -qE '0 rejected, 0 with holes' && ! printf '%s\n' "$out" | grep -qi 'warning:'; then
+        :
+      else
+        die "antt check reported warnings, holes, or rejections in $proj"
+      fi
+    fi
+  done
+}
+
+cmd_lint() {
+  say "==> lint"
+  cmd_lint_fast
+  run_antt_checks
+}
+
+cmd_test() {
+  say "==> test"
+  ensure_rattle
+  antt_bin=$(find_antt)
+  cache_dir="${ANTT_CACHE_DIR:-${TMPDIR:-/tmp}/sidewinder-antt-cache}"
+  mkdir -p "$cache_dir"
+  compile_c_tools
+
+  say "  -> bench/ref_bench --check-only"
+  ./bench/ref_bench --check-only
+
+  say "  -> assembling and verifying AVX2 2x and 6x machine code on silicon"
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/sidewinder-test.XXXXXX")
+  trap 'rm -rf "$tmpdir"' EXIT
+  ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel.antt kernel_bytes > "$tmpdir/k2.txt"
+  ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Kernel6x.antt kernel6x_bytes > "$tmpdir/k6.txt"
+  python3 -c '
+import re, sys, pathlib
+for src, dst in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+    nums = [int(x) for x in re.findall(r"\d+", pathlib.Path(src).read_text())]
+    if not nums or any(n > 255 for n in nums):
+        sys.exit(f"invalid assembled bytes in {src}")
+    pathlib.Path(dst).write_bytes(bytes(nums))
+' "$tmpdir/k2.txt" "$tmpdir/k2.bin" "$tmpdir/k6.txt" "$tmpdir/k6.bin"
+  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin"
+  rm -rf "$tmpdir"
+  trap - EXIT
+
+  say "  -> scripts/test-agent.sh"
+  sh "$ROOT/scripts/test-agent.sh"
+
+  if [ -x "$ROOT/.rattle/rattle/build/rattle" ] && command -v bazel >/dev/null 2>&1; then
+    say "  -> bazel test (Rattle crates)"
+    bazel test //scalar:chacha20_scalar_test //simd8:chacha20_simd8_test //avx2:chacha20_avx2_test
+  fi
+}
+
+cmd_build() {
+  say "==> build"
+  compile_c_tools
+  if [ -x "$ROOT/.rattle/rattle/build/rattle" ] && command -v bazel >/dev/null 2>&1; then
+    say "  -> bazel build (Rattle crates)"
+    bazel build //spec:chacha20_spec //scalar:chacha20_scalar //simd8:chacha20_simd8 //avx2:chacha20_avx2 //bench:chacha20_bench
+  fi
+}
+
+cmd_check() {
+  cmd_fmt_check
+  cmd_lint
+  cmd_test
+  cmd_build
+  say "OK: all checks passed"
+}
+
+case "${1:-}" in
+  fmt)       cmd_fmt ;;
+  fmt:check) cmd_fmt_check ;;
+  lint)      cmd_lint ;;
+  lint:fast) cmd_lint_fast ;;
+  test)      cmd_test ;;
+  build)     cmd_build ;;
+  check)     cmd_check ;;
+  *)
+    printf 'usage: %s {fmt|fmt:check|lint|test|build|check}\n' "$0" >&2
+    exit 2
+    ;;
+esac

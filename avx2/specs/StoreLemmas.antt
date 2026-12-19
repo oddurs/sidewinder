@@ -1,0 +1,345 @@
+-- Byte/word packing, setup, and 16-byte XOR-store lemmas for the AVX2 ChaCha20 kernel proof.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel use setup_constants_code
+from Rattle.chacha20_avx2.specs.RoundLemmas use
+    HasRows, by8, row0_word, row1_word, row2_word, row3_word, step_pure, two_of
+from Rattle.chacha20_avx2.specs.VectorLemmas use lane_vpaddd, rot16_val, rot8_val
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    Words, add_words, const0, const1, const2, const3, init_state, of_little_endian, read_le_u32,
+    words_to_bytes
+from RattleAssembly.Proofs.Lanes use joined-bytes, joined-lt, lane-joined, lane-lane, lane-lt
+from RattleAssembly.State use Registers, joined, lane, size32, size64, size8
+from RattleAssembly.Vector use bits128, bits256, cut, in_blocks, interleave
+from native.Bits use bit_xor-div-two-pow, bit_xor-lt-two-pow, bit_xor-mod-two-pow, mul-two-pow-bit_or
+from native.List use drop, get_or, length, take
+from native.Nat use mod-eq_of_lt
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Byte extraction distributes over bit_xor
+
+pub bit_xor_mod_256 : (a b : ℕ) → bit_xor a b % 256 ≡ bit_xor (a % 256) (b % 256)
+bit_xor_mod_256 = bit_xor-mod-two-pow 8
+
+pub lane8_bit_xor : (m a b : ℕ) → lane size8 m (bit_xor a b) ≡ bit_xor (lane size8 m a) (lane size8 m b)
+unfolding lane
+lane8_bit_xor m a b =
+    ap (λ x. x % 256) (bit_xor-div-two-pow (8 * m) a b) ∙ bit_xor_mod_256 _ _
+
+-- ## 2. Connecting `joined size8 4` to `of_little_endian` and `read_le_u32`
+
+pub joined4_eq_of_le : (b0 b1 b2 b3 : ℕ)
+    → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → joined size8 4 (λ j.
+        elim j [
+          | zero ↦ b0
+          | suc zero ↦ b1
+          | suc (suc zero) ↦ b2
+          | _ ↦ b3
+        ])
+      ≡ of_little_endian [ b0, b1, b2, b3 ]
+unfolding joined
+joined4_eq_of_le b0 b1 b2 b3 h0 h1 h2 h3 = omega
+
+pub take4_drop : (xs : List ℕ) (off : ℕ)
+    → off + 4 ≤ length xs
+    → take 4 (drop off xs)
+      ≡ [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0 ]
+take4_drop [] off h = absurd omega
+take4_drop (x ∷ rest) zero h =
+    elim rest as (λ r. 4 ≤ suc (length r) →
+        x ∷ take 3 r ≡ [ x, get_or r 0 0, get_or r 1 0, get_or r 2 0 ]) [
+      | [] ↦ λ h'. absurd omega
+      | y ∷ rest2 ↦ λ h'.
+        elim rest2 as (λ r2. 4 ≤ suc (suc (length r2)) →
+            x ∷ y ∷ take 2 r2 ≡ [ x, y, get_or r2 0 0, get_or r2 1 0 ]) [
+          | [] ↦ λ h''. absurd omega
+          | z ∷ rest3 ↦ λ h''.
+            elim rest3 as (λ r3. 4 ≤ suc (suc (suc (length r3))) →
+                x ∷ y ∷ z ∷ take 1 r3 ≡ [ x, y, z, get_or r3 0 0 ]) [
+              | [] ↦ λ h'''. absurd omega
+              | w ∷ _ ↦ λ _. refl
+            ] h''
+        ] h'
+    ] h
+take4_drop (x ∷ rest) (suc off) h =
+    let e1 : suc off + 1 ≡ suc (off + 1) = omega in
+    let e2 : suc off + 2 ≡ suc (off + 2) = omega in
+    let e3 : suc off + 3 ≡ suc (off + 3) = omega in
+    take4_drop rest off omega
+    ∙ sym (λ i. [ get_or rest off 0,
+                  get_or (x ∷ rest) (e1 i) 0,
+                  get_or (x ∷ rest) (e2 i) 0,
+                  get_or (x ∷ rest) (e3 i) 0 ])
+
+pub joined_bytes4_eq_read_le : (xs : List ℕ) (off : ℕ)
+    → off + 4 ≤ length xs
+    → ((i : ℕ) → i < length xs → get_or xs i 0 < 256)
+    → joined size8 4 (λ k. get_or xs (off + k) 0) ≡ read_le_u32 xs off
+unfolding joined
+joined_bytes4_eq_read_le xs off fit bytes_ok =
+    let b0 = bytes_ok off omega in
+    let b1 = bytes_ok (off + 1) omega in
+    let b2 = bytes_ok (off + 2) omega in
+    let b3 = bytes_ok (off + 3) omega in
+    let e0 : off + 0 ≡ off = omega in
+    let eq_val :
+          of_little_endian
+            [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0 ]
+          ≡ joined size8 4 (λ k. get_or xs (off + k) 0) =
+      rw e0 omega in
+    sym eq_val ∙ ap of_little_endian (sym (take4_drop xs off fit))
+
+-- ## 3. Indexing `words_to_bytes` by row (0..3), word-in-row (0..3), byte-in-word (0..3)
+
+by4 : {P : ℕ → Type 0} → P 0 → P 1 → P 2 → P 3 → (i : ℕ) → i < 4 → P i
+by4 p0 _ _ _ zero _ = p0
+by4 _ p1 _ _ (suc zero) _ = p1
+by4 _ _ p2 _ (suc (suc zero)) _ = p2
+by4 _ _ _ p3 (suc (suc (suc zero))) _ = p3
+by4 _ _ _ _ (suc (suc (suc (suc _)))) h = absurd omega
+
+by16 : {P : ℕ → Type 0}
+    → P 0 → P 1 → P 2 → P 3 → P 4 → P 5 → P 6 → P 7
+    → P 8 → P 9 → P 10 → P 11 → P 12 → P 13 → P 14 → P 15
+    → (i : ℕ) → i < 16 → P i
+by16 p0 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ zero _ = p0
+by16 _ p1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) _ = p1
+by16 _ _ p2 _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc zero)) _ = p2
+by16 _ _ _ p3 _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc zero))) _ = p3
+by16 _ _ _ _ p4 _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc zero)))) _ = p4
+by16 _ _ _ _ _ p5 _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) _ = p5
+by16 _ _ _ _ _ _ p6 _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = p6
+by16 _ _ _ _ _ _ _ p7 _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = p7
+by16 _ _ _ _ _ _ _ _ p8 _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = p8
+by16 _ _ _ _ _ _ _ _ _ p9 _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = p9
+by16 _ _ _ _ _ _ _ _ _ _ p10 _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = p10
+by16 _ _ _ _ _ _ _ _ _ _ _ p11 _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = p11
+by16 _ _ _ _ _ _ _ _ _ _ _ _ p12 _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ = p12
+by16 _ _ _ _ _ _ _ _ _ _ _ _ _ p13 _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ = p13
+by16 _ _ _ _ _ _ _ _ _ _ _ _ _ _ p14 _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ = p14
+by16 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ p15 (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) _ = p15
+by16 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))))))) h = absurd omega
+
+pub get_or_words_to_bytes_r0 : (w : Words) (j : ℕ) → j < 16
+    → get_or (words_to_bytes w) j 0 ≡ lane size8 (j % 4) (row0_word w (j / 4))
+unfolding lane
+get_or_words_to_bytes_r0 w = by16
+    omega omega omega omega omega omega omega omega
+    omega omega omega omega omega omega omega omega
+
+pub get_or_words_to_bytes_r1 : (w : Words) (j : ℕ) → j < 16
+    → get_or (words_to_bytes w) (16 + j) 0 ≡ lane size8 (j % 4) (row1_word w (j / 4))
+unfolding lane
+get_or_words_to_bytes_r1 w = by16
+    omega omega omega omega omega omega omega omega
+    omega omega omega omega omega omega omega omega
+
+pub get_or_words_to_bytes_r2 : (w : Words) (j : ℕ) → j < 16
+    → get_or (words_to_bytes w) (32 + j) 0 ≡ lane size8 (j % 4) (row2_word w (j / 4))
+unfolding lane
+get_or_words_to_bytes_r2 w = by16
+    omega omega omega omega omega omega omega omega
+    omega omega omega omega omega omega omega omega
+
+pub get_or_words_to_bytes_r3 : (w : Words) (j : ℕ) → j < 16
+    → get_or (words_to_bytes w) (48 + j) 0 ≡ lane size8 (j % 4) (row3_word w (j / 4))
+unfolding lane
+get_or_words_to_bytes_r3 w = by16
+    omega omega omega omega omega omega omega omega
+    omega omega omega omega omega omega omega omega
+
+-- ## 4. One 16-byte XOR step: `vpxord xmm12 (loaded 16 bytes) xmm_row`
+
+pub xor16_byte : (bytes : ℕ → ℕ) (row_vec j : ℕ)
+    → ((m : ℕ) → m < 16 → bytes m < 256)
+    → j < 16
+    → lane size8 j
+        (joined size32 4 λ q.
+          bit_xor (lane size32 q (joined size8 16 bytes)) (lane size32 q row_vec))
+      ≡ bit_xor (bytes j) (lane size8 (j % 4) (lane size32 (j / 4) row_vec))
+xor16_byte bytes row_vec j bytes_ok hj =
+    let q = j / 4 in
+    let m = j % 4 in
+    let hq : q < 4 = omega in
+    let hm : m < 4 = omega in
+    let eq_j : 4 * q + m ≡ j = omega in
+    let v_in = joined size8 16 bytes in
+    let v_out = joined size32 4 λ i. bit_xor (lane size32 i v_in) (lane size32 i row_vec) in
+    let split_in : lane size32 q v_in ≡ joined size8 4 (λ b. bytes (4 * q + b)) =
+      rw (joined-bytes size32 4 bytes)
+        (lane-joined size32 q 4 _ hq ∙ mod-eq_of_lt (joined-lt size8 4 _)) in
+    let b_in : lane size8 m (lane size32 q v_in) ≡ bytes j =
+      ap (lane size8 m) split_in
+      ∙ lane-joined size8 m 4 (λ b. bytes (4 * q + b)) hm
+      ∙ rw eq_j (mod-eq_of_lt (bytes_ok j hj)) in
+    let lane_out : lane size32 q v_out ≡ bit_xor (lane size32 q v_in) (lane size32 q row_vec) =
+      lane-joined size32 q 4 _ hq
+      ∙ mod-eq_of_lt (bit_xor-lt-two-pow 32 _ _ (lane-lt size32 q v_in) (lane-lt size32 q row_vec)) in
+    ap (λ idx. lane size8 idx v_out) (sym eq_j)
+    ∙ sym (lane-lane size8 size32 4 m q v_out refl hm)
+    ∙ ap (lane size8 m) lane_out
+    ∙ lane8_bit_xor m (lane size32 q v_in) (lane size32 q row_vec)
+    ∙ ap (λ x. bit_xor x (lane size8 m (lane size32 q row_vec))) b_in
+
+-- ## 5. Low/high 128-bit lane extraction for `vextracti128` and `vinserti128`
+
+pub lane32_high_half : (vec q : ℕ) → q < 4
+    → lane size32 q (cut bits128 (vec / 2 ^ 128)) ≡ lane size32 (4 + q) vec
+unfolding lane
+lane32_high_half vec = by4 omega omega omega omega
+
+pub lane32_cut128 : (vec q : ℕ) → q < 4
+    → lane size32 q (cut bits128 vec) ≡ lane size32 q vec
+unfolding lane
+lane32_cut128 vec = by4 omega omega omega omega
+
+pub lane32_join_halves : (low high k : ℕ) → k < 8
+    → lane size32 k (cut bits128 low + 2 ^ 128 * cut bits128 high)
+      ≡ two_of (λ q. lane size32 q low) (λ q. lane size32 q high) k
+unfolding lane
+lane32_join_halves low high = by8 omega omega omega omega omega omega omega omega
+
+pub lane32_cut256 : (vec k : ℕ) → k < 8 → lane size32 k (cut bits256 vec) ≡ lane size32 k vec
+unfolding lane
+lane32_cut256 vec = by8 omega omega omega omega omega omega omega omega
+
+-- ## 6. Final state addition (`vpaddd ymm0..3 ymm0..3 ymm4..7`) and counter +2 step
+
+pub add_rows_ok : (v0 v1 v2 v3 u0 u1 u2 u3 : ℕ) (xL xH yL yH : Words)
+    → HasRows v0 v1 v2 v3 xL xH
+    → HasRows u0 u1 u2 u3 yL yH
+    → HasRows
+        (joined size32 8 λ k. lane size32 k v0 + lane size32 k u0)
+        (joined size32 8 λ k. lane size32 k v1 + lane size32 k u1)
+        (joined size32 8 λ k. lane size32 k v2 + lane size32 k u2)
+        (joined size32 8 λ k. lane size32 k v3 + lane size32 k u3)
+        (add_words xL yL) (add_words xH yH)
+add_rows_ok v0 v1 v2 v3 u0 u1 u2 u3 xL xH yL yH hx hy = record {
+  h0 = by8
+    (lane_vpaddd v0 u0 0 omega ∙ rw (hx.h0 0 omega, hy.h0 0 omega) refl)
+    (lane_vpaddd v0 u0 1 omega ∙ rw (hx.h0 1 omega, hy.h0 1 omega) refl)
+    (lane_vpaddd v0 u0 2 omega ∙ rw (hx.h0 2 omega, hy.h0 2 omega) refl)
+    (lane_vpaddd v0 u0 3 omega ∙ rw (hx.h0 3 omega, hy.h0 3 omega) refl)
+    (lane_vpaddd v0 u0 4 omega ∙ rw (hx.h0 4 omega, hy.h0 4 omega) refl)
+    (lane_vpaddd v0 u0 5 omega ∙ rw (hx.h0 5 omega, hy.h0 5 omega) refl)
+    (lane_vpaddd v0 u0 6 omega ∙ rw (hx.h0 6 omega, hy.h0 6 omega) refl)
+    (lane_vpaddd v0 u0 7 omega ∙ rw (hx.h0 7 omega, hy.h0 7 omega) refl);
+  h1 = by8
+    (lane_vpaddd v1 u1 0 omega ∙ rw (hx.h1 0 omega, hy.h1 0 omega) refl)
+    (lane_vpaddd v1 u1 1 omega ∙ rw (hx.h1 1 omega, hy.h1 1 omega) refl)
+    (lane_vpaddd v1 u1 2 omega ∙ rw (hx.h1 2 omega, hy.h1 2 omega) refl)
+    (lane_vpaddd v1 u1 3 omega ∙ rw (hx.h1 3 omega, hy.h1 3 omega) refl)
+    (lane_vpaddd v1 u1 4 omega ∙ rw (hx.h1 4 omega, hy.h1 4 omega) refl)
+    (lane_vpaddd v1 u1 5 omega ∙ rw (hx.h1 5 omega, hy.h1 5 omega) refl)
+    (lane_vpaddd v1 u1 6 omega ∙ rw (hx.h1 6 omega, hy.h1 6 omega) refl)
+    (lane_vpaddd v1 u1 7 omega ∙ rw (hx.h1 7 omega, hy.h1 7 omega) refl);
+  h2 = by8
+    (lane_vpaddd v2 u2 0 omega ∙ rw (hx.h2 0 omega, hy.h2 0 omega) refl)
+    (lane_vpaddd v2 u2 1 omega ∙ rw (hx.h2 1 omega, hy.h2 1 omega) refl)
+    (lane_vpaddd v2 u2 2 omega ∙ rw (hx.h2 2 omega, hy.h2 2 omega) refl)
+    (lane_vpaddd v2 u2 3 omega ∙ rw (hx.h2 3 omega, hy.h2 3 omega) refl)
+    (lane_vpaddd v2 u2 4 omega ∙ rw (hx.h2 4 omega, hy.h2 4 omega) refl)
+    (lane_vpaddd v2 u2 5 omega ∙ rw (hx.h2 5 omega, hy.h2 5 omega) refl)
+    (lane_vpaddd v2 u2 6 omega ∙ rw (hx.h2 6 omega, hy.h2 6 omega) refl)
+    (lane_vpaddd v2 u2 7 omega ∙ rw (hx.h2 7 omega, hy.h2 7 omega) refl);
+  h3 = by8
+    (lane_vpaddd v3 u3 0 omega ∙ rw (hx.h3 0 omega, hy.h3 0 omega) refl)
+    (lane_vpaddd v3 u3 1 omega ∙ rw (hx.h3 1 omega, hy.h3 1 omega) refl)
+    (lane_vpaddd v3 u3 2 omega ∙ rw (hx.h3 2 omega, hy.h3 2 omega) refl)
+    (lane_vpaddd v3 u3 3 omega ∙ rw (hx.h3 3 omega, hy.h3 3 omega) refl)
+    (lane_vpaddd v3 u3 4 omega ∙ rw (hx.h3 4 omega, hy.h3 4 omega) refl)
+    (lane_vpaddd v3 u3 5 omega ∙ rw (hx.h3 5 omega, hy.h3 5 omega) refl)
+    (lane_vpaddd v3 u3 6 omega ∙ rw (hx.h3 6 omega, hy.h3 6 omega) refl)
+    (lane_vpaddd v3 u3 7 omega ∙ rw (hx.h3 7 omega, hy.h3 7 omega) refl);
+}
+
+abbrev pub step2_val : ℕ
+step2_val = 2 + 2 ^ 128 * 2
+
+abbrev pub row0_lo : ℕ
+row0_lo = const0 + 2 ^ 32 * const1 + 2 ^ 64 * const2 + 2 ^ 96 * const3
+
+abbrev pub row0_val : ℕ
+row0_val = row0_lo + 2 ^ 128 * row0_lo
+
+-- Closed evaluation of `setup_constants_code` on any initial register state `s`.
+pub setup_constants_ok : (s : Registers)
+    → let s' = step_pure setup_constants_code s in
+      (s'.vector 4 ≡ row0_val)
+      × (s'.vector 9 ≡ rot16_val)
+      × (s'.vector 10 ≡ rot8_val)
+      × (s'.vector 11 ≡ step2_val)
+unfolding joined lane
+setup_constants_ok _ = (refl, refl, refl, refl)
+
+pub row0_val_lanes : (k : ℕ) → k < 8
+    → lane size32 k row0_val
+      ≡ two_of
+          (λ q. elim q [ | zero ↦ const0 | suc zero ↦ const1 | suc (suc zero) ↦ const2 | _ ↦ const3 ])
+          (λ q. elim q [ | zero ↦ const0 | suc zero ↦ const1 | suc (suc zero) ↦ const2 | _ ↦ const3 ])
+          k
+unfolding lane
+row0_val_lanes = by8 refl refl refl refl refl refl refl refl
+
+-- Packing `(ctr, n0, n1, n2)` into `ymm7 = [ctr, n0, n1, n2 | (ctr+1) % 2^32, n0, n1, n2]`.
+pub pack_row3_ok : (ctr n0 n1 n2 : ℕ)
+    → ctr < 2 ^ 32 → n0 < 2 ^ 32 → n1 < 2 ^ 32 → n2 < 2 ^ 32
+    → let lo64 = bit_or ctr (n0 * 2 ^ 32 % 2 ^ 64) in
+      let hi64 = bit_or n1 (n2 * 2 ^ 32 % 2 ^ 64) in
+      let x7 = joined size64 2 (in_blocks (interleave false size64) lo64 hi64) in
+      let x8 = joined size32 4 (λ q. lane size32 q x7 + lane size32 q 1) in
+      let y7 = cut bits128 x7 + 2 ^ 128 * cut bits128 x8 in
+      (k : ℕ) → k < 8
+      → lane size32 k y7
+        ≡ two_of
+            (λ q. elim q [ | zero ↦ ctr % 2 ^ 32 | suc zero ↦ n0 | suc (suc zero) ↦ n1 | _ ↦ n2 ])
+            (λ q. elim q [ | zero ↦ (ctr + 1) % 2 ^ 32 | suc zero ↦ n0 | suc (suc zero) ↦ n1 | _ ↦ n2 ])
+            k
+unfolding joined lane
+pack_row3_ok ctr n0 n1 n2 hc h0 h1 h2 =
+    let eq_lo : bit_or ctr (n0 * 2 ^ 32 % 2 ^ 64) ≡ n0 * 2 ^ 32 + ctr =
+      let m0 : n0 * 2 ^ 32 % 2 ^ 64 ≡ n0 * 2 ^ 32 = omega in
+      rw m0 (ap (λ z. z) (native.Bits.bit_or_comm ctr (n0 * 2 ^ 32) ∙ mul-two-pow-bit_or 32 n0 ctr hc)) in
+    let eq_hi : bit_or n1 (n2 * 2 ^ 32 % 2 ^ 64) ≡ n2 * 2 ^ 32 + n1 =
+      let m2 : n2 * 2 ^ 32 % 2 ^ 64 ≡ n2 * 2 ^ 32 = omega in
+      rw m2 (ap (λ z. z) (native.Bits.bit_or_comm n1 (n2 * 2 ^ 32) ∙ mul-two-pow-bit_or 32 n2 n1 h1)) in
+    by8
+      (rw (eq_lo, eq_hi) omega) (rw (eq_lo, eq_hi) omega)
+      (rw (eq_lo, eq_hi) omega) (rw (eq_lo, eq_hi) omega)
+      (rw (eq_lo, eq_hi) omega) (rw (eq_lo, eq_hi) omega)
+      (rw (eq_lo, eq_hi) omega) (rw (eq_lo, eq_hi) omega)
+
+pub advance_init_rows : (key nonce : List ℕ) (c : ℕ) (v4 v5 v6 v7 : ℕ)
+    → ((i : ℕ) → i < length nonce → get_or nonce i 0 < 256)
+    → length nonce ≡ 12
+    → HasRows v4 v5 v6 v7 (init_state key (c % 2 ^ 32) nonce) (init_state key ((c + 1) % 2 ^ 32) nonce)
+    → HasRows v4 v5 v6 (joined size32 8 λ k. lane size32 k v7 + lane size32 k step2_val)
+        (init_state key ((c + 2) % 2 ^ 32) nonce) (init_state key ((c + 3) % 2 ^ 32) nonce)
+advance_init_rows key nonce c v4 v5 v6 v7 nonce_ok nonce_len h =
+    let n0_lt : read_le_u32 nonce 0 < 2 ^ 32 =
+      rw (← joined_bytes4_eq_read_le nonce 0 omega nonce_ok) (joined-lt size8 4 _) in
+    let n1_lt : read_le_u32 nonce 4 < 2 ^ 32 =
+      rw (← joined_bytes4_eq_read_le nonce 4 omega nonce_ok) (joined-lt size8 4 _) in
+    let n2_lt : read_le_u32 nonce 8 < 2 ^ 32 =
+      rw (← joined_bytes4_eq_read_le nonce 8 omega nonce_ok) (joined-lt size8 4 _) in
+    let step_lane : (k : ℕ) → k < 8 → lane size32 k step2_val ≡
+          (elim k [ | zero ↦ 2 | suc (suc (suc (suc zero))) ↦ 2 | _ ↦ 0 ]) =
+      by8 (unfold lane in refl) (unfold lane in refl) (unfold lane in refl) (unfold lane in refl)
+          (unfold lane in refl) (unfold lane in refl) (unfold lane in refl) (unfold lane in refl) in
+    record {
+      h0 = h.h0;
+      h1 = h.h1;
+      h2 = h.h2;
+      h3 = by8
+        (lane_vpaddd v7 step2_val 0 omega ∙ rw (h.h3 0 omega, step_lane 0 omega) omega)
+        (lane_vpaddd v7 step2_val 1 omega ∙ rw (h.h3 1 omega, step_lane 1 omega) omega)
+        (lane_vpaddd v7 step2_val 2 omega ∙ rw (h.h3 2 omega, step_lane 2 omega) omega)
+        (lane_vpaddd v7 step2_val 3 omega ∙ rw (h.h3 3 omega, step_lane 3 omega) omega)
+        (lane_vpaddd v7 step2_val 4 omega ∙ rw (h.h3 4 omega, step_lane 4 omega) omega)
+        (lane_vpaddd v7 step2_val 5 omega ∙ rw (h.h3 5 omega, step_lane 5 omega) omega)
+        (lane_vpaddd v7 step2_val 6 omega ∙ rw (h.h3 6 omega, step_lane 6 omega) omega)
+        (lane_vpaddd v7 step2_val 7 omega ∙ rw (h.h3 7 omega, step_lane 7 omega) omega);
+    }

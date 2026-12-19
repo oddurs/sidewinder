@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a correctness, proof, build, or benchmark defect
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the defect and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Exact command, input bytes, counter, or proof module that triggers the issue.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: CPU model, OS, GCC version, and Rattle/AnTT commit SHA.
+    validations:
+      required: true

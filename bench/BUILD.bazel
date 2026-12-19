@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "chacha20_bench",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//avx2:chacha20_avx2",
+        "//scalar:chacha20_scalar",
+        "//simd8:chacha20_simd8",
+        "//spec:chacha20_spec",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "chacha20_bench_unproved",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = [
+        "//avx2:chacha20_avx2",
+        "//scalar:chacha20_scalar",
+        "//simd8:chacha20_simd8",
+        "//spec:chacha20_spec",
+        "@rattle//library/std",
+    ],
+)

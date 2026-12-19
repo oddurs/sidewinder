@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+say() {
+  printf '%s\n' "$*"
+}
+
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git config core.hooksPath .githooks
+  say "configured git core.hooksPath = .githooks"
+fi
+
+if [ ! -e "$ROOT/.rattle" ]; then
+  if [ -n "${RATTLE_DIR:-}" ] && [ -e "$RATTLE_DIR/antt/lib" ]; then
+    ln -sfn "$RATTLE_DIR" "$ROOT/.rattle"
+    say "linked .rattle -> $RATTLE_DIR"
+  elif [ -e "$ROOT/../rattle/antt/lib" ]; then
+    target=$(CDPATH='' cd -- "$ROOT/../rattle" && pwd)
+    ln -sfn "$target" "$ROOT/.rattle"
+    say "linked .rattle -> $target"
+  else
+    say "note: .rattle not found; clone Rattle into ../rattle or set RATTLE_DIR and re-run scripts/setup"
+  fi
+fi
+
+missing=0
+for tool in git gcc python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf 'missing required tool: %s\n' "$tool" >&2
+    missing=1
+  fi
+done
+
+if [ -n "${ANTT:-}" ] && [ -x "$ANTT" ]; then
+  say "found antt: $ANTT"
+elif [ -x "$ROOT/.rattle/rattle/build/cargo/release/antt" ]; then
+  say "found antt: $ROOT/.rattle/rattle/build/cargo/release/antt"
+elif [ -x "$ROOT/.rattle/antt/target/release/antt" ]; then
+  say "found antt: $ROOT/.rattle/antt/target/release/antt"
+elif command -v antt >/dev/null 2>&1; then
+  say "found antt: $(command -v antt)"
+else
+  printf 'missing antt binary (build it in .rattle/antt or set ANTT=/path/to/antt)\n' >&2
+  missing=1
+fi
+
+if [ "$missing" -ne 0 ]; then
+  exit 1
+fi
+
+say "setup complete"

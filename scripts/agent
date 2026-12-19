@@ -1,0 +1,292 @@
+#!/bin/sh
+set -eu
+
+say() {
+  printf '%s\n' "$*"
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+git_root() {
+  git rev-parse --show-toplevel 2>/dev/null || die "not inside a git repository"
+}
+
+git_common_dir() {
+  c=$(git rev-parse --git-common-dir 2>/dev/null) || die "not inside a git repository"
+  case "$c" in
+    /*) printf '%s\n' "$c" ;;
+    *) printf '%s\n' "$(pwd)/$c" ;;
+  esac
+}
+
+primary_root() {
+  common=$(git_common_dir)
+  CDPATH='' cd -- "$common/.." && pwd
+}
+
+default_branch() {
+  ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  if [ -n "$ref" ]; then
+    printf '%s\n' "${ref#origin/}"
+    return 0
+  fi
+  cfg=$(git config --get init.defaultBranch 2>/dev/null || true)
+  if [ -n "$cfg" ]; then
+    printf '%s\n' "$cfg"
+    return 0
+  fi
+  printf 'main\n'
+}
+
+link_local() {
+  common=$(git_common_dir)
+  root=$(primary_root)
+  exclude="$common/info/exclude"
+  if [ -f "$exclude" ]; then
+    grep -v '^[[:space:]]*#' "$exclude" | while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      path=${entry#/}
+      path=${path%/}
+      # A pattern names no file that exists, so only literal paths are linked.
+      if [ ! -e "$root/$path" ] || [ -e "$1/$path" ] || [ -L "$1/$path" ]; then
+        continue
+      fi
+      mkdir -p "$(dirname -- "$1/$path")"
+      ln -s "$root/$path" "$1/$path"
+      say "linked $path from the primary checkout"
+    done
+  fi
+  if [ -e "$root/.rattle" ] && [ ! -e "$1/.rattle" ] && [ ! -L "$1/.rattle" ]; then
+    target=$(CDPATH='' cd -- "$root/.rattle" && pwd)
+    ln -s "$target" "$1/.rattle"
+    say "linked .rattle from the primary checkout"
+  fi
+}
+
+cmd_doctor() {
+  root=$(git_root)
+  problems=0
+
+  for tool in git gh gcc python3; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      say "ok: $tool ($(command -v "$tool"))"
+    else
+      printf 'problem: missing %s\n' "$tool" >&2
+      problems=$((problems + 1))
+    fi
+  done
+
+  if command -v gh >/dev/null 2>&1; then
+    if gh auth status >/dev/null 2>&1; then
+      say "ok: gh authenticated"
+    else
+      printf 'problem: gh is not authenticated (run: gh auth login)\n' >&2
+      problems=$((problems + 1))
+    fi
+  fi
+
+  hooks=$(git config --get core.hooksPath 2>/dev/null || true)
+  if [ "$hooks" = ".githooks" ]; then
+    say "ok: core.hooksPath = .githooks"
+  else
+    git config core.hooksPath .githooks
+    say "fixed: set core.hooksPath = .githooks"
+  fi
+
+  if [ -e "$root/.rattle/antt/lib" ]; then
+    say "ok: .rattle linked"
+  else
+    printf 'problem: .rattle not found (run scripts/setup or set RATTLE_DIR)\n' >&2
+    problems=$((problems + 1))
+  fi
+
+  if [ -n "${ANTT:-}" ] && [ -x "$ANTT" ]; then
+    say "ok: antt ($ANTT)"
+  elif [ -x "$root/.rattle/rattle/build/cargo/release/antt" ]; then
+    say "ok: antt ($root/.rattle/rattle/build/cargo/release/antt)"
+  elif [ -x "$root/.rattle/antt/target/release/antt" ]; then
+    say "ok: antt ($root/.rattle/antt/target/release/antt)"
+  elif command -v antt >/dev/null 2>&1; then
+    say "ok: antt ($(command -v antt))"
+  else
+    printf 'problem: antt binary not found\n' >&2
+    problems=$((problems + 1))
+  fi
+
+  if [ -z "$(git status --porcelain)" ]; then
+    say "ok: working tree clean"
+  else
+    printf 'problem: working tree has uncommitted changes\n' >&2
+    problems=$((problems + 1))
+  fi
+
+  if [ "$problems" -ne 0 ]; then
+    die "doctor found $problems problem(s)"
+  fi
+  say "doctor: clean"
+}
+
+cmd_start() {
+  branch="${1:-}"
+  [ -n "$branch" ] || die "usage: scripts/agent start <type>/<slug>"
+  printf '%s\n' "$branch" | grep -qE '^(feat|fix|chore|docs|perf|refactor|test)/[a-z0-9][a-z0-9._-]*$' \
+    || die "invalid branch name '$branch' (expected <type>/<slug>, type in feat|fix|chore|docs|perf|refactor|test)"
+
+  root=$(primary_root)
+  repo=$(basename -- "$root")
+  base=$(default_branch)
+  wt_dir="$(dirname -- "$root")/.worktrees/$repo/$branch"
+
+  if git show-ref --verify --quiet "refs/heads/$branch"; then
+    die "branch '$branch' already exists"
+  fi
+  if [ -e "$wt_dir" ]; then
+    die "worktree path '$wt_dir' already exists"
+  fi
+
+  say "fetching origin..."
+  git fetch origin
+  if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    die "remote branch 'origin/$branch' already exists"
+  fi
+  mkdir -p "$(dirname -- "$wt_dir")"
+  say "creating worktree $wt_dir from origin/$base..."
+  git worktree add -b "$branch" "$wt_dir" "origin/$base"
+  link_local "$wt_dir"
+  say "ready: cd $wt_dir"
+}
+
+cmd_check() {
+  root=$(git_root)
+  exec "$root/scripts/task" check
+}
+
+cmd_commit() {
+  msg="${1:-}"
+  [ -n "$msg" ] || die "usage: scripts/agent commit <message>"
+  root=$(git_root)
+  cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  base=$(default_branch)
+  if [ "$cur" = "$base" ]; then
+    die "refusing to commit on default branch '$base'; run scripts/agent start <type>/<slug>"
+  fi
+  tmp=$(mktemp "${TMPDIR:-/tmp}/agent-commit-msg.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  printf '%s\n' "$msg" > "$tmp"
+  "$root/.githooks/commit-msg" "$tmp"
+  rm -f "$tmp"
+  trap - EXIT
+  say "committing on $cur..."
+  git commit -m "$msg"
+}
+
+cmd_pr() {
+  draft=""
+  if [ "${1:-}" = "--draft" ]; then
+    draft="--draft"
+  elif [ -n "${1:-}" ]; then
+    die "usage: scripts/agent pr [--draft]"
+  fi
+  root=$(git_root)
+  cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  base=$(default_branch)
+  [ -n "$cur" ] || die "detached HEAD; checkout a feature branch first"
+  [ "$cur" != "$base" ] || die "refusing to open a PR from default branch '$base'"
+
+  say "running checks before opening PR..."
+  "$root/scripts/task" check
+
+  say "pushing $cur to origin..."
+  git push -u origin "$cur"
+
+  title=$(git log -1 --pretty=%s)
+  body=""
+  if [ -f "$root/.github/PULL_REQUEST_TEMPLATE.md" ]; then
+    body=$(cat "$root/.github/PULL_REQUEST_TEMPLATE.md")
+  else
+    body=$(git log -1 --pretty=%b)
+  fi
+  body=$(printf '%s\n' "$body" | grep -viE '(co-authored-by:.*(claude|anthropic|copilot|cursor|gemini|openai)|generated (with|by).*(claude|anthropic|copilot|ai\b|assistant))' || true)
+
+  say "opening pull request against $base..."
+  if [ -n "$draft" ]; then
+    gh pr create --base "$base" --head "$cur" --title "$title" --body "$body" --draft
+  else
+    gh pr create --base "$base" --head "$cur" --title "$title" --body "$body"
+  fi
+}
+
+cmd_sync() {
+  cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  base=$(default_branch)
+  [ -n "$cur" ] || die "detached HEAD"
+  [ "$cur" != "$base" ] || die "run sync on a feature branch, not '$base'"
+  say "rebasing $cur onto origin/$base..."
+  git fetch origin
+  git rebase "origin/$base"
+}
+
+cmd_done() {
+  root=$(primary_root)
+  repo=$(basename -- "$root")
+  base=$(default_branch)
+  branch="${1:-$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)}"
+  [ -n "$branch" ] || die "usage: scripts/agent done [branch]"
+  [ "$branch" != "$base" ] || die "cannot run done on default branch '$base'"
+
+  state=$(gh pr view "$branch" --json state --jq .state 2>/dev/null || true)
+  if [ "$state" != "MERGED" ]; then
+    die "PR for '$branch' is not merged (state: ${state:-none})"
+  fi
+
+  wt_dir="$(dirname -- "$root")/.worktrees/$repo/$branch"
+  cur_top=$(git_root)
+  if [ "$cur_top" = "$wt_dir" ]; then
+    die "cannot remove current working directory; cd $root and re-run: scripts/agent done $branch"
+  fi
+
+  if [ -d "$wt_dir" ]; then
+    say "removing worktree $wt_dir..."
+    git worktree remove "$wt_dir"
+  fi
+  if git show-ref --verify --quiet "refs/heads/$branch"; then
+    say "deleting local branch $branch..."
+    git branch -D "$branch"
+  fi
+  git worktree prune
+  git fetch --prune origin
+  say "updating $base to origin/$base..."
+  if [ "$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)" = "$base" ]; then
+    git merge --ff-only "origin/$base"
+  fi
+  say "done: cleaned up $branch"
+}
+
+cmd_list() {
+  git worktree list
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    say ""
+    say "Open PRs:"
+    gh pr list --state open --limit 20
+  fi
+}
+
+case "${1:-}" in
+  doctor) shift; cmd_doctor "$@" ;;
+  start)  shift; cmd_start "$@" ;;
+  check)  shift; cmd_check "$@" ;;
+  commit) shift; cmd_commit "$@" ;;
+  pr)     shift; cmd_pr "$@" ;;
+  sync)   shift; cmd_sync "$@" ;;
+  done)   shift; cmd_done "$@" ;;
+  list)   shift; cmd_list "$@" ;;
+  --help|-h|"")
+    printf 'usage: %s {doctor|start|check|commit|pr|sync|done|list}\n' "$0"
+    ;;
+  *)
+    die "unknown subcommand '$1' (expected doctor|start|check|commit|pr|sync|done|list)"
+    ;;
+esac

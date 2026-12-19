@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "chacha20_avx2",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//scalar:chacha20_scalar",
+        "//spec:chacha20_spec",
+        "@rattle//library/core",
+    ],
+)
+
+rattle_test(
+    name = "chacha20_avx2_test",
+    crate = ":chacha20_avx2",
+)

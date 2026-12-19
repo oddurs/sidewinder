@@ -1,0 +1,5 @@
+pub from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Block, IsChaCha20Xor, Words, add_words, chacha20_block, chacha20_block_words,
+    chacha20_xor, column_round, diagonal_round, double_round, init_state, keystream_byte,
+    little_endian, of_little_endian, quarter_round, read_le_u32, rotl32, rounds, u32_add,
+    words_to_bytes, words_to_list

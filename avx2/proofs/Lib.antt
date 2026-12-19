@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.chacha20_avx2.crate.assembly use chacha20_xor_avx2_6x, chacha20_xor_avx2_blocks
+from Rattle.chacha20_avx2.specs.Kernel6xProof use implements6x
+from Rattle.chacha20_avx2.specs.KernelProof use implements
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use elements, lengths
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+pub chacha20_xor_avx2_6x-asm-by_hand {𝓁} : chacha20_xor_avx2_6x {𝓁}
+chacha20_xor_avx2_6x-asm-by_hand _ key counter nonce data valid aligned =
+    implements6x key.now counter nonce.now data.old valid aligned
+
+pub chacha20_xor_avx2_blocks-asm-by_hand {𝓁} : chacha20_xor_avx2_blocks {𝓁}
+chacha20_xor_avx2_blocks-asm-by_hand _ key counter nonce data valid aligned =
+    implements key.now counter nonce.now data.old valid aligned

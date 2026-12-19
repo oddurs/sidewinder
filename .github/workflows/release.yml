@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RATTLE_SHA: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout pinned Rattle logic and AnTT sources
+        uses: actions/checkout@v4
+        with:
+          repository: anthropics/rattle
+          ref: ${{ env.RATTLE_SHA }}
+          path: .rattle
+          sparse-checkout: |
+            antt
+            rattle/logic
+
+      - name: Cache AnTT binary
+        id: cache-antt
+        uses: actions/cache@v4
+        with:
+          path: .rattle/antt/target/release/antt
+          key: antt-${{ runner.os }}-${{ env.RATTLE_SHA }}
+
+      - name: Build AnTT
+        if: steps.cache-antt.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install nightly-2026-08-15 --profile minimal
+          cargo +nightly-2026-08-15 build \
+            --manifest-path .rattle/antt/Cargo.toml \
+            --release --locked --package antt \
+            --config 'profile.release.lto=false' \
+            --config 'profile.release.codegen-units=16'
+
+      - name: Run repository checks
+        run: ./scripts/task check
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --generate-notes
+          notes=$(gh release view "${GITHUB_REF_NAME}" --json body --jq .body)
+          clean=$(printf '%s\n' "$notes" | grep -viE '(co-authored-by:.*(claude|anthropic|copilot|cursor|gemini|openai)|generated (with|by).*(claude|anthropic|copilot|ai\b|assistant))' || true)
+          if [ "$notes" != "$clean" ]; then
+            gh release edit "${GITHUB_REF_NAME}" --notes "$clean"
+          fi

@@ -1,0 +1,14 @@
+bazel-*
+/target/
+/build/
+.antt-cache/
+.rattle
+.worktrees/
+*.o
+*.bin
+bench/ref_bench
+bench/verify_kernels
+.DS_Store
+Thumbs.db
+*~
+*.swp

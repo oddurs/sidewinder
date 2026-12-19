@@ -1,0 +1,455 @@
+-- End-to-end `RattleAssembly.Body.Implements` proof that the 639-byte AVX2 ChaCha20 kernel
+-- (`kernel_body`) satisfies the RFC 8439 `IsChaCha20Xor` specification on every buffer whose
+-- length is a multiple of 128, with zero out-of-bounds accesses and preserved callee-saved registers.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel use
+    double_round_code, kernel_body, kernel_code, lbl_done, lbl_outer, lbl_round, xor_store_code
+from Rattle.chacha20_avx2.specs.RoundLemmas use
+    HasRows, block_double_round, by8, double_round_ok, row0_word, row1_word, row2_word, row3_word,
+    step_pure, two_of
+from Rattle.chacha20_avx2.specs.StoreLemmas use
+    add_rows_ok, advance_init_rows, get_or_words_to_bytes_r0, get_or_words_to_bytes_r1,
+    get_or_words_to_bytes_r2, get_or_words_to_bytes_r3, joined_bytes4_eq_read_le,
+    lane32_cut256, lane32_high_half, lane32_join_halves, pack_row3_ok, row0_val_lanes,
+    setup_constants_ok, step2_val, xor16_byte
+from Rattle.chacha20_avx2.specs.VectorLemmas use rot16_val, rot8_val
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, Words, chacha20_block, chacha20_block_words, double_round, init_state,
+    keystream_byte, read_le_u32, rounds, words_to_bytes
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, array, by_value, passed, shared, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    add, dec, imm, jmp, jnz, label, mov, r10 as m_r10, r11, r9, rcx, ret, vpaddd, vzeroupper, ymm0,
+    ymm1, ymm11, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use joined-bytes, joined-cong, joined-lt, lane-joined
+from RattleAssembly.Proofs.Running use Block, Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, joined, lane, r10, r8, rdi, rdx, size32, size8
+from RattleAssembly.Vector use bits256, cut
+from native.Bits use bit_xor-lt-two-pow
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, zero-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Shared instruction tail after `double_round_code` in `kernel_code`.
+abbrev finish_block_code : List Instruction
+finish_block_code =
+    vpaddd ymm0 ymm0 ymm4
+    ∷ vpaddd ymm1 ymm1 ymm5
+    ∷ vpaddd ymm2 ymm2 ymm6
+    ∷ vpaddd ymm3 ymm3 ymm7
+    ∷ mov r11 rcx
+    ∷ add r11 r9
+    ∷ xor_store_code
+    ++ [ add r9 (imm 128)
+       , vpaddd ymm7 ymm7 ymm11
+       , jmp lbl_outer
+       , label lbl_done
+       , vzeroupper
+       , ret
+       ]
+
+abbrev after_double_round_code : List Instruction
+after_double_round_code = dec m_r10 ∷ jnz lbl_round ∷ finish_block_code
+
+two_of_low : (fL fH : ℕ → ℕ) (q : ℕ) → q < 4 → two_of fL fH q ≡ fL q
+two_of_low fL fH q hq = grind_qf
+
+two_of_high : (fL fH : ℕ → ℕ) (q : ℕ) → q < 4 → two_of fL fH (4 + q) ≡ fH q
+two_of_high fL fH q hq = grind_qf
+
+mod _ (key : List ℕ) (counter : ℕ) (nonce buf : List ℕ) where
+  abbrev pub wanted : ℕ → ℕ
+  wanted i = bit_xor (get_or buf i 0) (keystream_byte key counter nonce i)
+
+  abbrev pub arguments : List Argument
+  arguments =
+      [ shared (array (unsigned size8) 32) key
+      , by_value (unsigned size32) counter
+      , shared (array (unsigned size8) 12) nonce
+      , unique_slice (unsigned size8) buf
+      ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length buf) wanted, tt)
+
+  -- Invariant at the head of `lbl_outer`.
+  record Progress (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general RattleAssembly.State.rcx ≡ entry.general RattleAssembly.State.rcx)
+        × (s.general r8 ≡ length buf)
+        × (s.general RattleAssembly.State.r9 ≡ i)
+        × i ≤ length buf
+        × (i % 128 ≡ 0)
+    masks :
+        (s.vector 9 ≡ rot16_val)
+        × (s.vector 10 ≡ rot8_val)
+        × (s.vector 11 ≡ step2_val)
+    init_rows :
+        HasRows (s.vector 4) (s.vector 5) (s.vector 6) (s.vector 7)
+          (init_state key ((counter + i / 64) % 2 ^ 32) nonce)
+          (init_state key ((counter + i / 64 + 1) % 2 ^ 32) nonce)
+    filled : IsFilled i (λ j. get_or buf j 0) wanted (c 2)
+
+  -- Keystream bytes are always valid bytes (< 256).
+  ks_byte_lt : (i : ℕ) → keystream_byte key counter nonce i < 256
+  unfolding lane
+  ks_byte_lt i =
+      let w = chacha20_block_words key ((counter + i / 64) % 2 ^ 32) nonce in
+      let p = i % 64 in
+      let row_case : (p < 16) ⊎ (16 ≤ p × p < 32) ⊎ (32 ≤ p × p < 48) ⊎ (48 ≤ p × p < 64) = omega in
+      elim row_case [
+        | inl h0 ↦ rw (get_or_words_to_bytes_r0 w p h0) omega
+        | inr (inl h1) ↦
+            let eq : p ≡ 16 + (p - 16) = omega in
+            rw (ap (λ q. get_or (words_to_bytes w) q 0) eq ∙ get_or_words_to_bytes_r1 w (p - 16) omega) omega
+        | inr (inr (inl h2)) ↦
+            let eq : p ≡ 32 + (p - 32) = omega in
+            rw (ap (λ q. get_or (words_to_bytes w) q 0) eq ∙ get_or_words_to_bytes_r2 w (p - 32) omega) omega
+        | inr (inr (inr h3)) ↦
+            let eq : p ≡ 48 + (p - 48) = omega in
+            rw (ap (λ q. get_or (words_to_bytes w) q 0) eq ∙ get_or_words_to_bytes_r3 w (p - 48) omega) omega
+      ]
+
+  mod _
+      (entry : Entry)
+      (valid : AreValid arguments)
+      (aligned : length buf % 128 ≡ 0)
+      (bounds :
+          entry.general rdi + 32 < 2 ^ 64
+          × entry.general rdx + 12 < 2 ^ 64
+          × entry.general RattleAssembly.State.rcx + length buf < 2 ^ 64) where
+    abbrev this : Job
+    this = job kernel_code call none entry
+
+    key_len : length key ≡ 32
+    key_len = valid.0.0
+
+    key_ok : (j : ℕ) → j < 32 → get_or key j 0 < 256
+    key_ok = valid.0.1
+
+    ctr_lt : counter < 2 ^ 32
+    ctr_lt = valid.1.0
+
+    nonce_len : length nonce ≡ 12
+    nonce_len = valid.1.1.0.0
+
+    nonce_ok : (j : ℕ) → j < length nonce → get_or nonce j 0 < 256
+    nonce_ok j hj = valid.1.1.0.1 j (rw (← nonce_len) hj)
+
+    buf_ok : (j : ℕ) → j < length buf → get_or buf j 0 < 256
+    buf_ok = valid.1.1.1.0.1
+
+    -- One 16-byte XOR-store row proof at arbitrary `base = i + blk_off + row_off`.
+    xor_row_fill :
+        (base i row_off blk_off : ℕ) (w : Words) (row_vec : ℕ) (els : ℕ → ℕ)
+        → base ≡ i + blk_off + row_off
+        → i + 128 ≤ length buf
+        → i % 128 ≡ 0
+        → (row_off ≡ 0 ⊎ row_off ≡ 16 ⊎ row_off ≡ 32 ⊎ row_off ≡ 48)
+        → (blk_off ≡ 0 ⊎ blk_off ≡ 64)
+        → w ≡ chacha20_block_words key ((counter + (i + blk_off) / 64) % 2 ^ 32) nonce
+        → ((j : ℕ) → j < 16 → get_or (words_to_bytes w) (row_off + j) 0 ≡ lane size8 (j % 4) (lane size32 (j / 4) row_vec))
+        → IsFilled base (λ j. get_or buf j 0) wanted els
+        → ((k : ℕ) → k < 16 →
+            lane size8 k
+              (joined size32 4 λ q.
+                bit_xor (lane size32 q (joined size8 16 λ m. els (base + m)))
+                  (lane size32 q row_vec))
+            ≡ wanted (base + k))
+    xor_row_fill base i row_off blk_off w row_vec els hbase fit al hrow hblk hw hks filled k hk =
+        let els_ok : (m : ℕ) → m < 16 → els (base + m) < 256 =
+          λ m hm. rw (filled.above (base + m) omega) (buf_ok (base + m) omega) in
+        let step1 = xor16_byte (λ m. els (base + m)) row_vec k els_ok hk in
+        let step2 = filled.above (base + k) omega in
+        let eq_div : (base + k) / 64 ≡ (i + blk_off) / 64 = omega in
+        let eq_mod : (base + k) % 64 ≡ row_off + k = omega in
+        let step3 : keystream_byte key counter nonce (base + k) ≡ lane size8 (k % 4) (lane size32 (k / 4) row_vec) =
+          ap (λ q. get_or (chacha20_block key ((counter + q) % 2 ^ 32) nonce) ((base + k) % 64) 0) eq_div
+          ∙ ap (λ r. get_or (chacha20_block key ((counter + (i + blk_off) / 64) % 2 ^ 32) nonce) r 0) eq_mod
+          ∙ ap (λ x. get_or (words_to_bytes x) (row_off + k) 0) (sym hw)
+          ∙ hks k hk in
+        step1 ∙ (λ t. bit_xor (step2 t) (sym step3 t))
+
+    -- Execute the 8 x 16-byte XOR-stores + counter advance after the 10 double-rounds finish.
+    finish_block : (i : ℕ) (s : Registers) (c : Contents)
+        → i + 128 ≤ length buf
+        → Progress entry i s c
+        → HasRows (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3)
+            (rounds 10 (init_state key ((counter + i / 64) % 2 ^ 32) nonce))
+            (rounds 10 (init_state key ((counter + i / 64 + 1) % 2 ^ 32) nonce))
+        → ((s' : Registers) (c' : Contents) → Progress entry (i + 128) s' c' → From this lbl_outer s' c')
+        → Block this finish_block_code s c
+    finish_block i s c fit now finished_rows next_outer =
+        let cL = (counter + i / 64) % 2 ^ 32 in
+        let cH = (counter + i / 64 + 1) % 2 ^ 32 in
+        let wL = chacha20_block_words key cL nonce in
+        let wH = chacha20_block_words key cH nonce in
+        let regs = now.registers in
+        let masks = now.masks in
+        let sum_rows = add_rows_ok
+              (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3)
+              (s.vector 4) (s.vector 5) (s.vector 6) (s.vector 7)
+              _ _ _ _ finished_rows now.init_rows in
+        let eq_cL : (counter + (i + 0) / 64) % 2 ^ 32 ≡ cL = omega in
+        let eq_cH : (counter + (i + 64) / 64) % 2 ^ 32 ≡ cH = omega in
+        let f0 = now.filled in
+        within 2 i omega (within 2 i omega (
+          let f1 = fills f0 (xor_row_fill i i 0 0 wL _ _ omega fit omega (inl refl) (inl refl)
+                (ap (λ x. chacha20_block_words key x nonce) (sym eq_cL))
+                (λ j hj. rw (zero-add j) (get_or_words_to_bytes_r0 wL j hj)
+                  ∙ ap (lane size8 (j % 4)) (sym (sum_rows.h0 (j / 4) omega ∙ two_of_low (row0_word wL) (row0_word wH) (j / 4) omega)))
+                f0) in
+          within 2 (i + 16) omega (within 2 (i + 16) omega (
+            let f2 = fills f1 (xor_row_fill (i + 16) i 16 0 wL _ _ omega fit omega (inr (inl refl)) (inl refl)
+                  (ap (λ x. chacha20_block_words key x nonce) (sym eq_cL))
+                  (λ j hj. get_or_words_to_bytes_r1 wL j hj
+                    ∙ ap (lane size8 (j % 4)) (sym (sum_rows.h1 (j / 4) omega ∙ two_of_low (row1_word wL) (row1_word wH) (j / 4) omega)))
+                  f1) in
+            within 2 (i + 16 + 16) omega (within 2 (i + 16 + 16) omega (
+              let f3 = fills f2 (xor_row_fill (i + 16 + 16) i 32 0 wL _ _ omega fit omega (inr (inr (inl refl))) (inl refl)
+                    (ap (λ x. chacha20_block_words key x nonce) (sym eq_cL))
+                    (λ j hj. get_or_words_to_bytes_r2 wL j hj
+                      ∙ ap (lane size8 (j % 4)) (sym (sum_rows.h2 (j / 4) omega ∙ two_of_low (row2_word wL) (row2_word wH) (j / 4) omega)))
+                    f2) in
+              within 2 (i + 16 + 16 + 16) omega (within 2 (i + 16 + 16 + 16) omega (
+                let f4 = fills f3 (xor_row_fill (i + 16 + 16 + 16) i 48 0 wL _ _ omega fit omega (inr (inr (inr refl))) (inl refl)
+                      (ap (λ x. chacha20_block_words key x nonce) (sym eq_cL))
+                      (λ j hj. get_or_words_to_bytes_r3 wL j hj
+                        ∙ ap (lane size8 (j % 4)) (sym (sum_rows.h3 (j / 4) omega ∙ two_of_low (row3_word wL) (row3_word wH) (j / 4) omega)))
+                      f3) in
+                within 2 (i + 16 + 16 + 16 + 16) omega (within 2 (i + 16 + 16 + 16 + 16) omega (
+                  let f5 = fills f4 (xor_row_fill (i + 16 + 16 + 16 + 16) i 0 64 wH _ _ omega fit omega (inl refl) (inr refl)
+                        (ap (λ x. chacha20_block_words key x nonce) (sym eq_cH))
+                        (λ j hj. rw (zero-add j) (get_or_words_to_bytes_r0 wH j hj)
+                          ∙ ap (lane size8 (j % 4)) (sym (lane32_high_half _ (j / 4) omega ∙ sum_rows.h0 (4 + j / 4) omega ∙ two_of_high (row0_word wL) (row0_word wH) (j / 4) omega)))
+                        f4) in
+                  within 2 (i + 16 + 16 + 16 + 16 + 16) omega (within 2 (i + 16 + 16 + 16 + 16 + 16) omega (
+                    let f6 = fills f5 (xor_row_fill (i + 16 + 16 + 16 + 16 + 16) i 16 64 wH _ _ omega fit omega (inr (inl refl)) (inr refl)
+                          (ap (λ x. chacha20_block_words key x nonce) (sym eq_cH))
+                          (λ j hj. get_or_words_to_bytes_r1 wH j hj
+                            ∙ ap (lane size8 (j % 4)) (sym (lane32_high_half _ (j / 4) omega ∙ sum_rows.h1 (4 + j / 4) omega ∙ two_of_high (row1_word wL) (row1_word wH) (j / 4) omega)))
+                          f5) in
+                    within 2 (i + 16 + 16 + 16 + 16 + 16 + 16) omega (within 2 (i + 16 + 16 + 16 + 16 + 16 + 16) omega (
+                      let f7 = fills f6 (xor_row_fill (i + 16 + 16 + 16 + 16 + 16 + 16) i 32 64 wH _ _ omega fit omega (inr (inr (inl refl))) (inr refl)
+                            (ap (λ x. chacha20_block_words key x nonce) (sym eq_cH))
+                            (λ j hj. get_or_words_to_bytes_r2 wH j hj
+                              ∙ ap (lane size8 (j % 4)) (sym (lane32_high_half _ (j / 4) omega ∙ sum_rows.h2 (4 + j / 4) omega ∙ two_of_high (row2_word wL) (row2_word wH) (j / 4) omega)))
+                            f6) in
+                      within 2 (i + 16 + 16 + 16 + 16 + 16 + 16 + 16) omega (within 2 (i + 16 + 16 + 16 + 16 + 16 + 16 + 16) omega (
+                        let f8 = fills f7 (xor_row_fill (i + 16 + 16 + 16 + 16 + 16 + 16 + 16) i 48 64 wH _ _ omega fit omega (inr (inr (inr refl))) (inr refl)
+                              (ap (λ x. chacha20_block_words key x nonce) (sym eq_cH))
+                              (λ j hj. get_or_words_to_bytes_r3 wH j hj
+                                ∙ ap (lane size8 (j % 4)) (sym (lane32_high_half _ (j / 4) omega ∙ sum_rows.h3 (4 + j / 4) omega ∙ two_of_high (row3_word wL) (row3_word wH) (j / 4) omega)))
+                              f7) in
+                        let adv = advance_init_rows key nonce (counter + i / 64)
+                              (s.vector 4) (s.vector 5) (s.vector 6) (s.vector 7)
+                              nonce_ok nonce_len now.init_rows in
+                        let eq2 : (counter + (i + 128) / 64) % 2 ^ 32 ≡ (counter + i / 64 + 2) % 2 ^ 32 = omega in
+                        let eq3 : (counter + (i + 128) / 64 + 1) % 2 ^ 32 ≡ (counter + i / 64 + 3) % 2 ^ 32 = omega in
+                        let f8_128 : IsFilled (i + 128) (λ j. get_or buf j 0) wanted _ =
+                          let eq128 : i + 16 + 16 + 16 + 16 + 16 + 16 + 16 + 16 ≡ i + 128 = omega in
+                          rw (← eq128) f8 in
+                        next_outer _ _ (record {
+                          kept = now.kept;
+                          registers = omega;
+                          masks = masks;
+                          init_rows = rw (masks.2, eq2, eq3) adv;
+                          filled = f8_128;
+                        })))))))))))))))))
+
+    -- Inner 10-round loop at `lbl_round`.
+    by_rounds : (rem i : ℕ) (sL sH : Words) (s : Registers) (c : Contents)
+        → i + 128 ≤ length buf
+        → Progress entry i s c
+        → s.general r10 ≡ suc rem
+        → rem < 10
+        → HasRows (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) sL sH
+        → rounds (suc rem) sL ≡ rounds 10 (init_state key ((counter + i / 64) % 2 ^ 32) nonce)
+        → rounds (suc rem) sH ≡ rounds 10 (init_state key ((counter + i / 64 + 1) % 2 ^ 32) nonce)
+        → ((s' : Registers) (c' : Contents) → Progress entry (i + 128) s' c' → From this lbl_outer s' c')
+        → From this lbl_round s c
+    by_rounds zero i sL sH s c fit now r10_eq _ rows eqL eqH next_outer =
+        let dr = double_round_ok s sL sH now.masks.0 now.masks.1 rows in
+        let s1 = step_pure double_round_code s in
+        let s_dec = step_pure [ dec m_r10 ] s1 in
+        run (block_double_round this after_double_round_code s c (
+          let r10_0 : s1.general r10 ≡ 1 = rw dr.1 r10_eq in
+          (λ taken. absurd (grind_qf only (taken, r10_0)),
+           λ _.
+             let now' : Progress entry i s_dec c = record {
+               kept = rw dr.1 now.kept;
+               registers = rw dr.1 now.registers;
+               masks = rw (dr.7, dr.8, dr.9) now.masks;
+               init_rows = rw (dr.3, dr.4, dr.5, dr.6) now.init_rows;
+               filled = now.filled;
+             } in
+             finish_block i s_dec c fit now' (rw (← eqL, ← eqH) dr.0) next_outer)))
+    by_rounds (suc rem) i sL sH s c fit now r10_eq rem_lt rows eqL eqH next_outer =
+        let dr = double_round_ok s sL sH now.masks.0 now.masks.1 rows in
+        let s1 = step_pure double_round_code s in
+        let s_dec = step_pure [ dec m_r10 ] s1 in
+        run (block_double_round this after_double_round_code s c (
+          let r10_s : s1.general r10 ≡ suc (suc rem) = rw dr.1 r10_eq in
+          (λ _.
+             let now' : Progress entry i s_dec c = record {
+               kept = rw dr.1 now.kept;
+               registers = rw dr.1 now.registers;
+               masks = rw (dr.7, dr.8, dr.9) now.masks;
+               init_rows = rw (dr.3, dr.4, dr.5, dr.6) now.init_rows;
+               filled = now.filled;
+             } in
+             by_rounds rem i (double_round sL) (double_round sH) s_dec c fit now'
+               (rw r10_s omega) omega dr.0 eqL eqH next_outer,
+           λ not_taken. absurd (grind_qf only (not_taken, r10_s, rem_lt)))))
+
+    -- Outer loop at `lbl_outer` processing 128 bytes (2 blocks) per iteration.
+    by_outer : (left i : ℕ) (s : Registers) (c : Contents)
+        → length buf < i + left
+        → Progress entry i s c
+        → From this lbl_outer s c
+    by_outer zero i s c is_enough now = absurd (omega now.registers)
+    by_outer (suc left) i s c is_enough now =
+        let regs = now.registers in
+        run
+          (λ is_done.
+             let eq_len : i ≡ length buf = grind_qf only (is_done, regs) in
+             run (now.kept, tt,
+               (λ j hj. now.filled.below j omega ∙ sym (get_or-tabulated _ wanted j hj), tt)),
+           λ has_more.
+             let fit : i + 128 ≤ length buf = grind_qf only (has_more, regs, aligned) in
+             let init_l = init_state key ((counter + i / 64) % 2 ^ 32) nonce in
+             let init_h = init_state key ((counter + i / 64 + 1) % 2 ^ 32) nonce in
+             let copied : HasRows (cut bits256 (s.vector 4))
+                   (cut bits256 (s.vector 5))
+                   (cut bits256 (s.vector 6))
+                   (cut bits256 (s.vector 7))
+                   init_l init_h = record {
+               h0 = λ k hk. lane32_cut256 (s.vector 4) k hk ∙ now.init_rows.h0 k hk;
+               h1 = λ k hk. lane32_cut256 (s.vector 5) k hk ∙ now.init_rows.h1 k hk;
+               h2 = λ k hk. lane32_cut256 (s.vector 6) k hk ∙ now.init_rows.h2 k hk;
+               h3 = λ k hk. lane32_cut256 (s.vector 7) k hk ∙ now.init_rows.h3 k hk;
+             } in
+             by_rounds 9 i init_l init_h _ c fit
+               (record {
+                 kept = now.kept;
+                 registers = regs;
+                 masks = now.masks;
+                 init_rows = now.init_rows;
+                 filled = now.filled;
+               })
+               refl omega copied refl refl
+               (λ s' c' p'. by_outer left (i + 128) s' c' omega p'))
+
+  pub implements :
+      AreValid arguments
+      → length buf % 128 ≡ 0
+      → Implements kernel_body arguments none
+          λ _ left. IsChaCha20Xor key counter nonce buf left.0
+  implements valid aligned = record {
+    result = tt;
+    left = (tabulated (length buf) wanted, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _,
+          λ i hi.
+            rw (get_or-tabulated _ wanted i hi)
+              (bit_xor-lt-two-pow 8 _ _ (valid.1.1.1.0.1 i hi) (ks_byte_lt i))), tt));
+    is_allowed = (length-tabulated _ _, get_or-tabulated _ wanted);
+    is_only = λ _ others _ allow.
+        let same = is_tabulated _ wanted others.0 allow.0 allow.1 in
+        (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        let bounds :
+              entry.general rdi + 32 < 2 ^ 64
+              × entry.general rdx + 12 < 2 ^ 64
+              × entry.general RattleAssembly.State.rcx + length buf < 2 ^ 64 = omega in
+        let key_len = valid.0.0 in
+        let key_ok = valid.0.1 in
+        let ctr_lt = valid.1.0 in
+        let nonce_len = valid.1.1.0.0 in
+        let nonce_ok : (j : ℕ) → j < length nonce → get_or nonce j 0 < 256 =
+          λ j hj. valid.1.1.0.1 j (rw (← nonce_len) hj) in
+        let consts = setup_constants_ok (registers_at entry) in
+        within 0 0 omega (
+          within 0 16 omega (
+            within 1 0 omega (
+              within 1 4 omega (
+                within 1 8 omega (
+                  let key0_lane : (q : ℕ) → q < 4 →
+                        lane size32 q (joined size8 16 λ m. get_or key (0 + m) 0)
+                        ≡ read_le_u32 key (4 * q) =
+                    λ q hq.
+                      rw (joined-bytes size32 4 λ m. get_or key (0 + m) 0)
+                        (lane-joined size32 q 4 _ hq
+                          ∙ mod-eq_of_lt (joined-lt size8 4 _)
+                          ∙ joined-cong size8 4 _ _ (λ k _. ap (λ idx. get_or key idx 0) (zero-add (4 * q + k)))
+                          ∙ joined_bytes4_eq_read_le key (4 * q) omega (λ j hj. key_ok j (rw (← key_len) hj))) in
+                  let key1_lane : (q : ℕ) → q < 4 →
+                        lane size32 q (joined size8 16 λ m. get_or key (16 + m) 0)
+                        ≡ read_le_u32 key (16 + 4 * q) =
+                    λ q hq.
+                      rw (joined-bytes size32 4 λ m. get_or key (16 + m) 0)
+                        (lane-joined size32 q 4 _ hq
+                          ∙ mod-eq_of_lt (joined-lt size8 4 _)
+                          ∙ joined-cong size8 4 _ _
+                              (λ k _. let eq : 16 + (4 * q + k) ≡ 16 + 4 * q + k = omega in
+                                ap (λ idx. get_or key idx 0) eq)
+                          ∙ joined_bytes4_eq_read_le key (16 + 4 * q) omega (λ j hj. key_ok j (rw (← key_len) hj))) in
+                  let n0 = joined size8 4 (λ k. get_or nonce (0 + k) 0) in
+                  let n1 = joined size8 4 (λ k. get_or nonce (4 + k) 0) in
+                  let n2 = joined size8 4 (λ k. get_or nonce (8 + k) 0) in
+                  let n0_eq : n0 ≡ read_le_u32 nonce 0 = joined_bytes4_eq_read_le nonce 0 omega nonce_ok in
+                  let n1_eq : n1 ≡ read_le_u32 nonce 4 = joined_bytes4_eq_read_le nonce 4 omega nonce_ok in
+                  let n2_eq : n2 ≡ read_le_u32 nonce 8 = joined_bytes4_eq_read_le nonce 8 omega nonce_ok in
+                  let n0_lt : n0 < 2 ^ 32 = joined-lt size8 4 _ in
+                  let n1_lt : n1 < 2 ^ 32 = joined-lt size8 4 _ in
+                  let n2_lt : n2 < 2 ^ 32 = joined-lt size8 4 _ in
+                  let c_raw = entry.general RattleAssembly.State.rsi % 2 ^ 32 in
+                  let ctr_eq : c_raw ≡ counter = omega in
+                  let r3_ok = pack_row3_ok c_raw n0 n1 n2 omega n0_lt n1_lt n2_lt in
+                  let init_rows :
+                        HasRows _ _ _ _
+                          (init_state key ((counter + 0 / 64) % 2 ^ 32) nonce)
+                          (init_state key ((counter + 0 / 64 + 1) % 2 ^ 32) nonce) = record {
+                    h0 = λ k hk. rw consts.0 (row0_val_lanes k hk);
+                    h1 = by8
+                      (lane32_join_halves _ _ 0 omega ∙ key0_lane 0 omega)
+                      (lane32_join_halves _ _ 1 omega ∙ key0_lane 1 omega)
+                      (lane32_join_halves _ _ 2 omega ∙ key0_lane 2 omega)
+                      (lane32_join_halves _ _ 3 omega ∙ key0_lane 3 omega)
+                      (lane32_join_halves _ _ 4 omega ∙ key0_lane 0 omega)
+                      (lane32_join_halves _ _ 5 omega ∙ key0_lane 1 omega)
+                      (lane32_join_halves _ _ 6 omega ∙ key0_lane 2 omega)
+                      (lane32_join_halves _ _ 7 omega ∙ key0_lane 3 omega);
+                    h2 = by8
+                      (lane32_join_halves _ _ 0 omega ∙ key1_lane 0 omega)
+                      (lane32_join_halves _ _ 1 omega ∙ key1_lane 1 omega)
+                      (lane32_join_halves _ _ 2 omega ∙ key1_lane 2 omega)
+                      (lane32_join_halves _ _ 3 omega ∙ key1_lane 3 omega)
+                      (lane32_join_halves _ _ 4 omega ∙ key1_lane 0 omega)
+                      (lane32_join_halves _ _ 5 omega ∙ key1_lane 1 omega)
+                      (lane32_join_halves _ _ 6 omega ∙ key1_lane 2 omega)
+                      (lane32_join_halves _ _ 7 omega ∙ key1_lane 3 omega);
+                    h3 = by8
+                      (r3_ok 0 omega ∙ rw ctr_eq omega) (r3_ok 1 omega ∙ n0_eq)
+                      (r3_ok 2 omega ∙ n1_eq) (r3_ok 3 omega ∙ n2_eq)
+                      (r3_ok 4 omega ∙ rw ctr_eq omega) (r3_ok 5 omega ∙ n0_eq)
+                      (r3_ok 6 omega ∙ n1_eq) (r3_ok 7 omega ∙ n2_eq);
+                  } in
+                  by_outer entry valid aligned bounds (suc (length buf)) 0 _ _ omega (record {
+                    kept = refl;
+                    registers = omega;
+                    masks = (consts.1, consts.2, consts.3);
+                    init_rows = init_rows;
+                    filled = unfilled;
+                  }))))) )
+  }

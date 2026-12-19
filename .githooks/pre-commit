@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(git rev-parse --show-toplevel)
+cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+
+# Allow only the initial commit on an unborn default branch.
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+  base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  base=${base#origin/}
+  : "${base:=$(git config --get init.defaultBranch 2>/dev/null || echo main)}"
+  if [ "$cur" = "$base" ]; then
+    printf 'pre-commit: refusing to commit directly to %s; use scripts/agent start <type>/<slug>\n' "$base" >&2
+    exit 1
+  fi
+fi
+
+"$ROOT/scripts/task" fmt:check
+"$ROOT/scripts/task" lint:fast

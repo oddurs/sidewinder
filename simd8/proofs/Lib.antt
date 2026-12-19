@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.chacha20_spec.specs.BitLaws use shl_or_shr_12, shl_or_shr_16, shl_or_shr_7, shl_or_shr_8
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from native.List use elements, lengths
+
+pub ruleset default_tactic =
+    (auto, with_elements, elements, lengths, lanes,
+      shl_or_shr_16, shl_or_shr_12, shl_or_shr_8, shl_or_shr_7)

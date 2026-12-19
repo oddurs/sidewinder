@@ -1,0 +1,365 @@
+-- Proof that executing `double_round_code` in RattleAssembly performs one ChaCha20 double-round
+-- simultaneously on both 128-bit lanes of ymm0..ymm3 without touching ymm4..ymm7, ymm9..ymm11,
+-- or any general register.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.chacha20_avx2.specs.Kernel use double_round_code, quarter_step_code
+from Rattle.chacha20_avx2.specs.VectorLemmas use
+    lane_rotl12, lane_rotl7, lane_vpaddd, lane_vpshufb_rot16, lane_vpshufb_rot8, lane_vpshufd,
+    lane_vpxord, rot16_val, rot8_val
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    Words, column_round, diagonal_round, double_round, quarter_round, rotl32, u32_add
+from RattleAssembly.Machine use Instruction, perform
+from RattleAssembly.Mnemonics use vpshufd, ymm1, ymm2, ymm3
+from RattleAssembly.Operands use left, right, shifted
+from RattleAssembly.Operations use step_of
+from RattleAssembly.Proofs.Running use Block, Contents, Job
+from RattleAssembly.State use Registers, done, joined, lane, size32, size8
+from RattleAssembly.Vector use in_blocks, look_up
+from native.Bool use ltb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Row view of a pair of ChaCha20 states packed into 2 x 128-bit lanes of ymm0..ymm3
+
+abbrev pub row0_word : Words → ℕ → ℕ
+row0_word s zero = s.w0
+row0_word s (suc zero) = s.w1
+row0_word s (suc (suc zero)) = s.w2
+row0_word s _ = s.w3
+
+abbrev pub row1_word : Words → ℕ → ℕ
+row1_word s zero = s.w4
+row1_word s (suc zero) = s.w5
+row1_word s (suc (suc zero)) = s.w6
+row1_word s _ = s.w7
+
+abbrev pub row2_word : Words → ℕ → ℕ
+row2_word s zero = s.w8
+row2_word s (suc zero) = s.w9
+row2_word s (suc (suc zero)) = s.w10
+row2_word s _ = s.w11
+
+abbrev pub row3_word : Words → ℕ → ℕ
+row3_word s zero = s.w12
+row3_word s (suc zero) = s.w13
+row3_word s (suc (suc zero)) = s.w14
+row3_word s _ = s.w15
+
+abbrev pub two_of : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+two_of fL fH k = cond (ltb k 4) (fL k) (fH (k - 4))
+
+pub record HasRows (v0 v1 v2 v3 : ℕ) (sL sH : Words) : Type 0 where
+  pub h0 : (k : ℕ) → k < 8 → lane size32 k v0 ≡ two_of (row0_word sL) (row0_word sH) k
+  pub h1 : (k : ℕ) → k < 8 → lane size32 k v1 ≡ two_of (row1_word sL) (row1_word sH) k
+  pub h2 : (k : ℕ) → k < 8 → lane size32 k v2 ≡ two_of (row2_word sL) (row2_word sH) k
+  pub h3 : (k : ℕ) → k < 8 → lane size32 k v3 ≡ two_of (row3_word sL) (row3_word sH) k
+
+-- ## Pure register-only execution helper for straight-line ALU blocks
+
+abbrev pub step_pure : List Instruction → Registers → Registers
+step_pure [] s = s
+step_pure (perform op ∷ rest) s =
+    elim (step_of op s) [
+      | done s' ↦ step_pure rest s'
+      | _ ↦ s
+    ]
+step_pure (_ ∷ _) s = s
+
+-- Concrete vector-level step matching a ChaCha20 quarter-round on 8 u32 lanes.
+abbrev pub v_add : ℕ → ℕ → ℕ
+v_add a b = joined size32 8 λ j. lane size32 j a + lane size32 j b
+
+abbrev pub v_xor : ℕ → ℕ → ℕ
+v_xor a b = joined size32 8 λ j. bit_xor (lane size32 j a) (lane size32 j b)
+
+abbrev pub v_shufb : ℕ → ℕ → ℕ
+v_shufb a m = joined size8 32 (in_blocks look_up a m)
+
+abbrev pub v_rotl : ℕ → ℕ → ℕ → ℕ
+v_rotl a l r =
+    joined size32 8 λ j.
+      bit_or
+        (lane size32 j (joined size32 8 λ i. shifted right size32 (lane size32 i a) r))
+        (lane size32 j (joined size32 8 λ i. shifted left size32 (lane size32 i a) l))
+
+-- Reusable lane theorem for one SIMD quarter-round on any 4 vector registers and rotate masks.
+pub qr_vec_lanes : (r0 r1 r2 r3 m16v m8v k : ℕ)
+    → k < 8
+    → m16v ≡ rot16_val
+    → m8v ≡ rot8_val
+    → let a1v = v_add r0 r1 in
+      let d1v = v_shufb (v_xor r3 a1v) m16v in
+      let c1v = v_add r2 d1v in
+      let b1v = v_rotl (v_xor r1 c1v) 12 20 in
+      let a2v = v_add a1v b1v in
+      let d2v = v_shufb (v_xor d1v a2v) m8v in
+      let c2v = v_add c1v d2v in
+      let b2v = v_rotl (v_xor b1v c2v) 7 25 in
+      (lane size32 k a2v, lane size32 k b2v, lane size32 k c2v, lane size32 k d2v)
+      ≡ quarter_round (lane size32 k r0) (lane size32 k r1) (lane size32 k r2) (lane size32 k r3)
+qr_vec_lanes r0 r1 r2 r3 m16v m8v k hk m16 m8 =
+    let a1v = v_add r0 r1 in
+    let d1xv = v_xor r3 a1v in
+    let d1v = v_shufb d1xv m16v in
+    let c1v = v_add r2 d1v in
+    let b1xv = v_xor r1 c1v in
+    let b1v = v_rotl b1xv 12 20 in
+    let a2v = v_add a1v b1v in
+    let d2xv = v_xor d1v a2v in
+    let d2v = v_shufb d2xv m8v in
+    let c2v = v_add c1v d2v in
+    let b2xv = v_xor b1v c2v in
+    let b2v = v_rotl b2xv 7 25 in
+    let a0 = lane size32 k r0 in
+    let b0 = lane size32 k r1 in
+    let c0 = lane size32 k r2 in
+    let d0 = lane size32 k r3 in
+    let a1 = u32_add a0 b0 in
+    let ea1 : lane size32 k a1v ≡ a1 = lane_vpaddd r0 r1 k hk in
+    let d1 = rotl32 (bit_xor d0 a1) 16 in
+    let ed1x : lane size32 k d1xv ≡ bit_xor d0 a1 =
+      lane_vpxord r3 a1v k hk ∙ ap (bit_xor d0) ea1 in
+    let ed1 : lane size32 k d1v ≡ d1 =
+      ap (λ m. lane size32 k (v_shufb d1xv m)) m16
+      ∙ lane_vpshufb_rot16 d1xv k hk
+      ∙ ap (λ x. rotl32 x 16) ed1x in
+    let c1 = u32_add c0 d1 in
+    let ec1 : lane size32 k c1v ≡ c1 =
+      lane_vpaddd r2 d1v k hk ∙ ap (u32_add c0) ed1 in
+    let b1 = rotl32 (bit_xor b0 c1) 12 in
+    let eb1x : lane size32 k b1xv ≡ bit_xor b0 c1 =
+      lane_vpxord r1 c1v k hk ∙ ap (bit_xor b0) ec1 in
+    let eb1 : lane size32 k b1v ≡ b1 =
+      lane_rotl12 b1xv k hk ∙ ap (λ x. rotl32 x 12) eb1x in
+    let a2 = u32_add a1 b1 in
+    let ea2 : lane size32 k a2v ≡ a2 =
+      lane_vpaddd a1v b1v k hk ∙ rw (ea1, eb1) refl in
+    let d2 = rotl32 (bit_xor d1 a2) 8 in
+    let ed2x : lane size32 k d2xv ≡ bit_xor d1 a2 =
+      lane_vpxord d1v a2v k hk ∙ rw (ed1, ea2) refl in
+    let ed2 : lane size32 k d2v ≡ d2 =
+      ap (λ m. lane size32 k (v_shufb d2xv m)) m8
+      ∙ lane_vpshufb_rot8 d2xv k hk
+      ∙ ap (λ x. rotl32 x 8) ed2x in
+    let c2 = u32_add c1 d2 in
+    let ec2 : lane size32 k c2v ≡ c2 =
+      lane_vpaddd c1v d2v k hk ∙ rw (ec1, ed2) refl in
+    let b2 = rotl32 (bit_xor b1 c2) 7 in
+    let eb2x : lane size32 k b2xv ≡ bit_xor b1 c2 =
+      lane_vpxord b1v c2v k hk ∙ rw (eb1, ec2) refl in
+    let eb2 : lane size32 k b2v ≡ b2 =
+      lane_rotl7 b2xv k hk ∙ ap (λ x. rotl32 x 7) eb2x in
+    λ i. (ea2 i, eb2 i, ec2 i, ed2 i)
+
+-- Core lane theorem: `quarter_step_code` computes `quarter_round` independently in all 8 u32 lanes.
+pub quarter_step_lanes : (s : Registers) (k : ℕ)
+    → k < 8
+    → s.vector 9 ≡ rot16_val
+    → s.vector 10 ≡ rot8_val
+    → let s' = step_pure quarter_step_code s in
+      (lane size32 k (s'.vector 0),
+        lane size32 k (s'.vector 1),
+        lane size32 k (s'.vector 2),
+        lane size32 k (s'.vector 3))
+      ≡ quarter_round (lane size32 k (s.vector 0))
+          (lane size32 k (s.vector 1))
+          (lane size32 k (s.vector 2))
+          (lane size32 k (s.vector 3))
+quarter_step_lanes s k hk m16 m8 =
+    qr_vec_lanes (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) (s.vector 9) (s.vector 10) k hk m16 m8
+
+-- Finite 8-lane splitter for `column_round_ok`.
+pub col_at : (sL sH : Words) (v0 v1 v2 v3 : ℕ) (k : ℕ)
+    → k < 8
+    → (lane size32 k v0, lane size32 k v1, lane size32 k v2, lane size32 k v3)
+      ≡ quarter_round (two_of (row0_word sL) (row0_word sH) k)
+          (two_of (row1_word sL) (row1_word sH) k)
+          (two_of (row2_word sL) (row2_word sH) k)
+          (two_of (row3_word sL) (row3_word sH) k)
+    → (lane size32 k v0 ≡ two_of (row0_word (column_round sL)) (row0_word (column_round sH)) k)
+      × (lane size32 k v1 ≡ two_of (row1_word (column_round sL)) (row1_word (column_round sH)) k)
+      × (lane size32 k v2 ≡ two_of (row2_word (column_round sL)) (row2_word (column_round sH)) k)
+      × (lane size32 k v3 ≡ two_of (row3_word (column_round sL)) (row3_word (column_round sH)) k)
+col_at _ _ _ _ _ _ zero _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc zero) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc zero)) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc (suc zero))) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc (suc (suc zero)))) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc (suc (suc (suc zero))))) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ p = (ap (λ t. t.0) p, ap (λ t. t.1) p, ap (λ t. t.2) p, ap (λ t. t.3) p)
+col_at _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk _ = absurd omega
+
+pub column_round_ok : (s : Registers) (sL sH : Words)
+    → s.vector 9 ≡ rot16_val
+    → s.vector 10 ≡ rot8_val
+    → HasRows (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) sL sH
+    → let s' = step_pure quarter_step_code s in
+      HasRows (s'.vector 0) (s'.vector 1) (s'.vector 2) (s'.vector 3)
+        (column_round sL) (column_round sH)
+column_round_ok s sL sH m16 m8 rows =
+    let step = λ (k : ℕ) (hk : k < 8).
+      col_at sL sH _ _ _ _ k hk
+        (quarter_step_lanes s k hk m16 m8
+          ∙ (λ i. quarter_round (rows.h0 k hk i) (rows.h1 k hk i) (rows.h2 k hk i) (rows.h3 k hk i))) in
+    record {
+      h0 = λ k hk. (step k hk).0;
+      h1 = λ k hk. (step k hk).1;
+      h2 = λ k hk. (step k hk).2;
+      h3 = λ k hk. (step k hk).3;
+    }
+
+-- Shuffled state for diagonal round: rows 1, 2, 3 rotated left by 1, 2, 3 words.
+abbrev pub diag_rot_words : Words → Words
+diag_rot_words s = record {
+  w0 = s.w0; w1 = s.w1; w2 = s.w2; w3 = s.w3;
+  w4 = s.w5; w5 = s.w6; w6 = s.w7; w7 = s.w4;
+  w8 = s.w10; w9 = s.w11; w10 = s.w8; w11 = s.w9;
+  w12 = s.w15; w13 = s.w12; w14 = s.w13; w15 = s.w14;
+}
+
+abbrev pub diag_unrot_words : Words → Words
+diag_unrot_words s = record {
+  w0 = s.w0; w1 = s.w1; w2 = s.w2; w3 = s.w3;
+  w4 = s.w7; w5 = s.w4; w6 = s.w5; w7 = s.w6;
+  w8 = s.w10; w9 = s.w11; w10 = s.w8; w11 = s.w9;
+  w12 = s.w13; w13 = s.w14; w14 = s.w15; w15 = s.w12;
+}
+
+pub diag_eq_unrot_col_rot : (s : Words) → diag_unrot_words (column_round (diag_rot_words s)) ≡ diagonal_round s
+diag_eq_unrot_col_rot _ = refl
+
+-- 8-lane permutation helpers for `vpshufd` (0x39 = left1, 0x4e = swap2, 0x93 = right1).
+pub shuf_left1 : {v : ℕ} (fL fH : ℕ → ℕ)
+    → ((k : ℕ) → k < 8 → lane size32 k v ≡ two_of fL fH k)
+    → (k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ j. lane size32 (RattleAssembly.Vector.picked 0x39 j) v)
+      ≡ two_of (λ i. fL (cond (ltb i 3) (suc i) 0)) (λ i. fH (cond (ltb i 3) (suc i) 0)) k
+shuf_left1 {v} _ _ h zero _ = lane_vpshufd 0x39 v 0 omega ∙ h 1 omega
+shuf_left1 {v} _ _ h (suc zero) _ = lane_vpshufd 0x39 v 1 omega ∙ h 2 omega
+shuf_left1 {v} _ _ h (suc (suc zero)) _ = lane_vpshufd 0x39 v 2 omega ∙ h 3 omega
+shuf_left1 {v} _ _ h (suc (suc (suc zero))) _ = lane_vpshufd 0x39 v 3 omega ∙ h 0 omega
+shuf_left1 {v} _ _ h (suc (suc (suc (suc zero)))) _ = lane_vpshufd 0x39 v 4 omega ∙ h 5 omega
+shuf_left1 {v} _ _ h (suc (suc (suc (suc (suc zero))))) _ = lane_vpshufd 0x39 v 5 omega ∙ h 6 omega
+shuf_left1 {v} _ _ h (suc (suc (suc (suc (suc (suc zero)))))) _ = lane_vpshufd 0x39 v 6 omega ∙ h 7 omega
+shuf_left1 {v} _ _ h (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = lane_vpshufd 0x39 v 7 omega ∙ h 4 omega
+shuf_left1 _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk = absurd omega
+
+pub shuf_swap2 : {v : ℕ} (fL fH : ℕ → ℕ)
+    → ((k : ℕ) → k < 8 → lane size32 k v ≡ two_of fL fH k)
+    → (k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ j. lane size32 (RattleAssembly.Vector.picked 0x4e j) v)
+      ≡ two_of (λ i. fL (cond (ltb i 2) (i + 2) (i - 2))) (λ i. fH (cond (ltb i 2) (i + 2) (i - 2))) k
+shuf_swap2 {v} _ _ h zero _ = lane_vpshufd 0x4e v 0 omega ∙ h 2 omega
+shuf_swap2 {v} _ _ h (suc zero) _ = lane_vpshufd 0x4e v 1 omega ∙ h 3 omega
+shuf_swap2 {v} _ _ h (suc (suc zero)) _ = lane_vpshufd 0x4e v 2 omega ∙ h 0 omega
+shuf_swap2 {v} _ _ h (suc (suc (suc zero))) _ = lane_vpshufd 0x4e v 3 omega ∙ h 1 omega
+shuf_swap2 {v} _ _ h (suc (suc (suc (suc zero)))) _ = lane_vpshufd 0x4e v 4 omega ∙ h 6 omega
+shuf_swap2 {v} _ _ h (suc (suc (suc (suc (suc zero))))) _ = lane_vpshufd 0x4e v 5 omega ∙ h 7 omega
+shuf_swap2 {v} _ _ h (suc (suc (suc (suc (suc (suc zero)))))) _ = lane_vpshufd 0x4e v 6 omega ∙ h 4 omega
+shuf_swap2 {v} _ _ h (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = lane_vpshufd 0x4e v 7 omega ∙ h 5 omega
+shuf_swap2 _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk = absurd omega
+
+pub shuf_right1 : {v : ℕ} (fL fH : ℕ → ℕ)
+    → ((k : ℕ) → k < 8 → lane size32 k v ≡ two_of fL fH k)
+    → (k : ℕ) → k < 8
+    → lane size32 k (joined size32 8 λ j. lane size32 (RattleAssembly.Vector.picked 0x93 j) v)
+      ≡ two_of (λ i. fL (cond (ltb i 1) 3 (i - 1))) (λ i. fH (cond (ltb i 1) 3 (i - 1))) k
+shuf_right1 {v} _ _ h zero _ = lane_vpshufd 0x93 v 0 omega ∙ h 3 omega
+shuf_right1 {v} _ _ h (suc zero) _ = lane_vpshufd 0x93 v 1 omega ∙ h 0 omega
+shuf_right1 {v} _ _ h (suc (suc zero)) _ = lane_vpshufd 0x93 v 2 omega ∙ h 1 omega
+shuf_right1 {v} _ _ h (suc (suc (suc zero))) _ = lane_vpshufd 0x93 v 3 omega ∙ h 2 omega
+shuf_right1 {v} _ _ h (suc (suc (suc (suc zero)))) _ = lane_vpshufd 0x93 v 4 omega ∙ h 7 omega
+shuf_right1 {v} _ _ h (suc (suc (suc (suc (suc zero))))) _ = lane_vpshufd 0x93 v 5 omega ∙ h 4 omega
+shuf_right1 {v} _ _ h (suc (suc (suc (suc (suc (suc zero)))))) _ = lane_vpshufd 0x93 v 6 omega ∙ h 5 omega
+shuf_right1 {v} _ _ h (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = lane_vpshufd 0x93 v 7 omega ∙ h 6 omega
+shuf_right1 _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk = absurd omega
+
+-- Clauses for checking `two_of` equality across `k = 0..7` where both sides compute identically on numerals.
+pub by8 : {P : ℕ → Type 0}
+    → P 0 → P 1 → P 2 → P 3 → P 4 → P 5 → P 6 → P 7
+    → (k : ℕ) → k < 8 → P k
+by8 p0 _ _ _ _ _ _ _ zero _ = p0
+by8 _ p1 _ _ _ _ _ _ (suc zero) _ = p1
+by8 _ _ p2 _ _ _ _ _ (suc (suc zero)) _ = p2
+by8 _ _ _ p3 _ _ _ _ (suc (suc (suc zero))) _ = p3
+by8 _ _ _ _ p4 _ _ _ (suc (suc (suc (suc zero)))) _ = p4
+by8 _ _ _ _ _ p5 _ _ (suc (suc (suc (suc (suc zero))))) _ = p5
+by8 _ _ _ _ _ _ p6 _ (suc (suc (suc (suc (suc (suc zero)))))) _ = p6
+by8 _ _ _ _ _ _ _ p7 (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = p7
+by8 _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) hk = absurd omega
+
+-- Full double-round theorem on registers!
+pub double_round_ok : (s : Registers) (sL sH : Words)
+    → s.vector 9 ≡ rot16_val
+    → s.vector 10 ≡ rot8_val
+    → HasRows (s.vector 0) (s.vector 1) (s.vector 2) (s.vector 3) sL sH
+    → let s' = step_pure double_round_code s in
+      HasRows (s'.vector 0) (s'.vector 1) (s'.vector 2) (s'.vector 3)
+        (double_round sL) (double_round sH)
+      × (s'.general ≡ s.general)
+      × (s'.flags ≡ s.flags)
+      × (s'.vector 4 ≡ s.vector 4)
+      × (s'.vector 5 ≡ s.vector 5)
+      × (s'.vector 6 ≡ s.vector 6)
+      × (s'.vector 7 ≡ s.vector 7)
+      × (s'.vector 9 ≡ s.vector 9)
+      × (s'.vector 10 ≡ s.vector 10)
+      × (s'.vector 11 ≡ s.vector 11)
+double_round_ok s sL sH m16 m8 rows =
+    let s1 = step_pure quarter_step_code s in
+    let rows1 = column_round_ok s sL sH m16 m8 rows in
+    let cL = column_round sL in
+    let cH = column_round sH in
+    let shuf_code : List Instruction =
+      [ vpshufd ymm1 ymm1 0x39
+      , vpshufd ymm2 ymm2 0x4e
+      , vpshufd ymm3 ymm3 0x93
+      ] in
+    let s2 = step_pure shuf_code s1 in
+    let p1 = shuf_left1 (row1_word cL) (row1_word cH) rows1.h1 in
+    let p2 = shuf_swap2 (row2_word cL) (row2_word cH) rows1.h2 in
+    let p3 = shuf_right1 (row3_word cL) (row3_word cH) rows1.h3 in
+    let rows2 : HasRows (s2.vector 0) (s2.vector 1) (s2.vector 2) (s2.vector 3)
+          (diag_rot_words cL) (diag_rot_words cH) = record {
+      h0 = rows1.h0;
+      h1 = by8 (p1 0 omega) (p1 1 omega) (p1 2 omega) (p1 3 omega)
+        (p1 4 omega) (p1 5 omega) (p1 6 omega) (p1 7 omega);
+      h2 = by8 (p2 0 omega) (p2 1 omega) (p2 2 omega) (p2 3 omega)
+        (p2 4 omega) (p2 5 omega) (p2 6 omega) (p2 7 omega);
+      h3 = by8 (p3 0 omega) (p3 1 omega) (p3 2 omega) (p3 3 omega)
+        (p3 4 omega) (p3 5 omega) (p3 6 omega) (p3 7 omega);
+    } in
+    let s3 = step_pure quarter_step_code s2 in
+    let rows3 = column_round_ok s2 _ _ m16 m8 rows2 in
+    let dL = column_round (diag_rot_words cL) in
+    let dH = column_round (diag_rot_words cH) in
+    let unshuf_code : List Instruction =
+      [ vpshufd ymm1 ymm1 0x93
+      , vpshufd ymm2 ymm2 0x4e
+      , vpshufd ymm3 ymm3 0x39
+      ] in
+    let s4 = step_pure unshuf_code s3 in
+    let q1 = shuf_right1 (row1_word dL) (row1_word dH) rows3.h1 in
+    let q2 = shuf_swap2 (row2_word dL) (row2_word dH) rows3.h2 in
+    let q3 = shuf_left1 (row3_word dL) (row3_word dH) rows3.h3 in
+    let rows4 : HasRows (s4.vector 0) (s4.vector 1) (s4.vector 2) (s4.vector 3)
+          (double_round sL) (double_round sH) = record {
+      h0 = rows3.h0;
+      h1 = by8 (q1 0 omega) (q1 1 omega) (q1 2 omega) (q1 3 omega)
+        (q1 4 omega) (q1 5 omega) (q1 6 omega) (q1 7 omega);
+      h2 = by8 (q2 0 omega) (q2 1 omega) (q2 2 omega) (q2 3 omega)
+        (q2 4 omega) (q2 5 omega) (q2 6 omega) (q2 7 omega);
+      h3 = by8 (q3 0 omega) (q3 1 omega) (q3 2 omega) (q3 3 omega)
+        (q3 4 omega) (q3 5 omega) (q3 6 omega) (q3 7 omega);
+    } in
+    (rows4, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- ## Connecting `step_pure` to `Block` for `double_round_code`
+
+pub block_double_round : (it : Job) (rest : List Instruction) (s : Registers) (c : Contents)
+    → Block it rest (step_pure double_round_code s) c
+    → Block it (double_round_code ++ rest) s c
+block_double_round it rest s c next = next

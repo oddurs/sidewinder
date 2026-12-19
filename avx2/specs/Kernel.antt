@@ -1,0 +1,201 @@
+-- Hand-tuned AVX2 ("x86-64-v3") 2-block horizontal ChaCha20 XOR kernel.
+--
+-- Processes 128 bytes (2 blocks) per outer iteration in 13 YMM registers with zero spills:
+--   ymm0..ymm3 : working state rows 0..3 (low 128b = block c, high 128b = block c+1)
+--   ymm4..ymm7 : initial state rows 0..3 (ymm7 counter lanes advance by +2 each iteration)
+--   ymm8       : scratch for shift-right / extract / constant setup
+--   ymm9       : vpshufb mask for 16-bit rotate ([2,3,0,1, 6,7,4,5, 10,11,8,9, 14,15,12,13])
+--   ymm10      : vpshufb mask for 8-bit rotate  ([3,0,1,2, 7,4,5,6, 11,8,9,10, 15,12,13,14])
+--   ymm11      : counter increment [2, 0, 0, 0 | 2, 0, 0, 0]
+--   ymm12      : scratch for 128-bit plaintext load/XOR/store
+--
+-- ABI arguments:
+--   rdi = key (&[u8; 32]), esi = counter (u32), rdx = nonce (&[u8; 12]),
+--   rcx = data ptr (&mut [u8]), r8 = data len (multiple of 128).
+
+from Prim.Native.Nat use ℕ
+from RattleAssembly.Body use Body
+from RattleAssembly.Encoding use assemble, can_encode_all
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    add, at, cmp, dec, eax, esi, imm, jae, jmp, jnz, label, machine_code, mov, or, r10, r10d,
+    r11, r11d, r8, r9, r9d, rax, rcx, rdi, rdx, ret, shl, vextracti128, vinserti128, vmovd, vmovdqa,
+    vmovdqu, vmovq, vpaddd, vpord, vpshufb, vpshufd, vpslld, vpsrld, vpunpcklqdq, vpxord,
+    vzeroupper, xmm0, xmm1, xmm10, xmm11, xmm12, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9,
+    ymm0, ymm1, ymm10, ymm11, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use refl, ◌≡◌
+
+abbrev pub lbl_outer : ℕ
+lbl_outer = 0
+
+abbrev pub lbl_round : ℕ
+lbl_round = 1
+
+abbrev pub lbl_done : ℕ
+lbl_done = 2
+
+-- One quarter-round across all 4 columns of both 128-bit blocks in ymm0..ymm3.
+abbrev pub quarter_step_code : List Instruction
+quarter_step_code =
+    [ vpaddd ymm0 ymm0 ymm1
+    , vpxord ymm3 ymm3 ymm0
+    , vpshufb ymm3 ymm3 ymm9
+    , vpaddd ymm2 ymm2 ymm3
+    , vpxord ymm1 ymm1 ymm2
+    , vpslld ymm8 ymm1 12
+    , vpsrld ymm1 ymm1 20
+    , vpord ymm1 ymm1 ymm8
+    , vpaddd ymm0 ymm0 ymm1
+    , vpxord ymm3 ymm3 ymm0
+    , vpshufb ymm3 ymm3 ymm10
+    , vpaddd ymm2 ymm2 ymm3
+    , vpxord ymm1 ymm1 ymm2
+    , vpslld ymm8 ymm1 7
+    , vpsrld ymm1 ymm1 25
+    , vpord ymm1 ymm1 ymm8
+    ]
+
+-- Full ChaCha20 double-round (column round + diagonal shuffle + diagonal round + unshuffle).
+abbrev pub double_round_code : List Instruction
+double_round_code =
+    quarter_step_code
+    ++ [ vpshufd ymm1 ymm1 0x39
+       , vpshufd ymm2 ymm2 0x4e
+       , vpshufd ymm3 ymm3 0x93
+       ]
+    ++ quarter_step_code
+    ++ [ vpshufd ymm1 ymm1 0x93
+       , vpshufd ymm2 ymm2 0x4e
+       , vpshufd ymm3 ymm3 0x39
+       ]
+
+-- Load 128-bit constants into both lanes of ymm4 (row 0), ymm9 (rotl16), ymm10 (rotl8), ymm11 (+2).
+abbrev pub setup_constants_code : List Instruction
+setup_constants_code =
+    [ mov rax (imm 0x3320646e61707865)
+    , vmovq xmm4 rax
+    , mov rax (imm 0x6b20657479622d32)
+    , vmovq xmm8 rax
+    , vpunpcklqdq xmm4 xmm4 xmm8
+    , vinserti128 ymm4 ymm4 xmm4 1
+    , mov rax (imm 0x0504070601000302)
+    , vmovq xmm9 rax
+    , mov rax (imm 0x0d0c0f0e09080b0a)
+    , vmovq xmm8 rax
+    , vpunpcklqdq xmm9 xmm9 xmm8
+    , vinserti128 ymm9 ymm9 xmm9 1
+    , mov rax (imm 0x0605040702010003)
+    , vmovq xmm10 rax
+    , mov rax (imm 0x0e0d0c0f0a09080b)
+    , vmovq xmm8 rax
+    , vpunpcklqdq xmm10 xmm10 xmm8
+    , vinserti128 ymm10 ymm10 xmm10 1
+    , mov rax (imm 2)
+    , vmovq xmm11 rax
+    , vinserti128 ymm11 ymm11 xmm11 1
+    ]
+
+-- Load key (rdi, 32B) into ymm5/ymm6 and [counter, n0, n1, n2 | counter+1, n0, n1, n2] into ymm7.
+abbrev pub setup_state_code : List Instruction
+setup_state_code =
+    [ vmovdqu xmm5 (at rdi 0)
+    , vinserti128 ymm5 ymm5 xmm5 1
+    , vmovdqu xmm6 (at rdi 16)
+    , vinserti128 ymm6 ymm6 xmm6 1
+    , mov r9d (at rdx 0)
+    , shl r9 32
+    , mov eax esi
+    , or rax r9
+    , vmovq xmm7 rax
+    , mov r10d (at rdx 4)
+    , mov r11d (at rdx 8)
+    , shl r11 32
+    , or r10 r11
+    , vmovq xmm8 r10
+    , vpunpcklqdq xmm7 xmm7 xmm8
+    , mov eax (imm 1)
+    , vmovd xmm8 eax
+    , vpaddd xmm8 xmm7 xmm8
+    , vinserti128 ymm7 ymm7 xmm8 1
+    ]
+
+-- XOR 128 bytes at r11 with the 2 finished ChaCha20 blocks in ymm0..ymm3.
+abbrev pub xor_store_code : List Instruction
+xor_store_code =
+    [ vmovdqu xmm12 (at r11 0)
+    , vpxord xmm12 xmm12 xmm0
+    , vmovdqu (at r11 0) xmm12
+    , vmovdqu xmm12 (at r11 16)
+    , vpxord xmm12 xmm12 xmm1
+    , vmovdqu (at r11 16) xmm12
+    , vmovdqu xmm12 (at r11 32)
+    , vpxord xmm12 xmm12 xmm2
+    , vmovdqu (at r11 32) xmm12
+    , vmovdqu xmm12 (at r11 48)
+    , vpxord xmm12 xmm12 xmm3
+    , vmovdqu (at r11 48) xmm12
+    , vextracti128 xmm8 ymm0 1
+    , vmovdqu xmm12 (at r11 64)
+    , vpxord xmm12 xmm12 xmm8
+    , vmovdqu (at r11 64) xmm12
+    , vextracti128 xmm8 ymm1 1
+    , vmovdqu xmm12 (at r11 80)
+    , vpxord xmm12 xmm12 xmm8
+    , vmovdqu (at r11 80) xmm12
+    , vextracti128 xmm8 ymm2 1
+    , vmovdqu xmm12 (at r11 96)
+    , vpxord xmm12 xmm12 xmm8
+    , vmovdqu (at r11 96) xmm12
+    , vextracti128 xmm8 ymm3 1
+    , vmovdqu xmm12 (at r11 112)
+    , vpxord xmm12 xmm12 xmm8
+    , vmovdqu (at r11 112) xmm12
+    ]
+
+abbrev pub kernel_code : List Instruction
+kernel_code =
+    setup_constants_code
+    ++ setup_state_code
+    ++ [ mov r9 (imm 0)
+       , label lbl_outer
+       , cmp r9 r8
+       , jae lbl_done
+       , vmovdqa ymm0 ymm4
+       , vmovdqa ymm1 ymm5
+       , vmovdqa ymm2 ymm6
+       , vmovdqa ymm3 ymm7
+       , mov r10 (imm 10)
+       , label lbl_round
+       ]
+    ++ double_round_code
+    ++ [ dec r10
+       , jnz lbl_round
+       , vpaddd ymm0 ymm0 ymm4
+       , vpaddd ymm1 ymm1 ymm5
+       , vpaddd ymm2 ymm2 ymm6
+       , vpaddd ymm3 ymm3 ymm7
+       , mov r11 rcx
+       , add r11 r9
+       ]
+    ++ xor_store_code
+    ++ [ add r9 (imm 128)
+       , vpaddd ymm7 ymm7 ymm11
+       , jmp lbl_outer
+       , label lbl_done
+       , vzeroupper
+       , ret
+       ]
+
+abbrev pub kernel_body : Body
+kernel_body = machine_code kernel_code
+
+-- Proof by computation that every instruction in `kernel_code` is a valid x86-64-v3 (non-AVX512)
+-- instruction and every jump target label exists uniquely.
+pub kernel_encodes : can_encode_all false kernel_code kernel_code ≡ true
+kernel_encodes = refl
+
+abbrev pub kernel_bytes : Option (List ℕ)
+kernel_bytes = assemble false kernel_code

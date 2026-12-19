@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_scalar.crate.given use chacha20_block_words-given, chacha20_xor-given
+from Rattle.chacha20_spec.specs.ChaCha20 use keystream_byte, rounds
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub chacha20_block_words {𝓁} : chacha20_block_words-given {𝓁, _}
+chacha20_block_words = record {
+  rounds = λ now.
+      (now.r ≤ 10)
+      × (rounds (10 - now.r) now.s ≡ rounds 10 now.init);
+  rounds-measure = λ now. 10 - now.r;
+}
+
+abbrev pub chacha20_xor {𝓁} : chacha20_xor-given {𝓁, _}
+chacha20_xor = record {
+  blocks = λ now.
+      (length now.data.old ≡ length now.args.data.old)
+      × (now.offset ≤ now.len)
+      × (now.offset < now.len → now.offset % 64 ≡ 0)
+      × (now.offset < now.len → now.block_counter ≡ (now.args.counter + now.offset / 64) % 2 ^ 32)
+      × ((i : ℕ) → i < now.offset
+          → get_or now.data.old i 0
+            ≡ bit_xor (get_or now.args.data.old i 0)
+                (keystream_byte now.args.key.now now.args.counter now.args.nonce.now i))
+      × ((i : ℕ) → now.offset ≤ i → i < now.len
+          → get_or now.data.old i 0 ≡ get_or now.args.data.old i 0);
+  blocks-measure = λ now. now.len - now.offset;
+  bytes = λ now.
+      (length now.data.old ≡ length now.args.data.old)
+      × (now.j ≤ now.chunk)
+      × ((i : ℕ) → i < now.offset + now.j
+          → get_or now.data.old i 0
+            ≡ bit_xor (get_or now.args.data.old i 0)
+                (keystream_byte now.args.key.now now.args.counter now.args.nonce.now i))
+      × ((i : ℕ) → now.offset + now.j ≤ i → i < now.len
+          → get_or now.data.old i 0 ≡ get_or now.args.data.old i 0);
+  bytes-measure = λ now. now.chunk - now.j;
+}

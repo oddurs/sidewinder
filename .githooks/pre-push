@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(git rev-parse --show-toplevel)
+base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+base=${base#origin/}
+: "${base:=$(git config --get init.defaultBranch 2>/dev/null || echo main)}"
+
+while read -r local_ref _ remote_ref remote_sha; do
+  [ -n "$local_ref" ] || continue
+  if [ "$remote_ref" = "refs/heads/$base" ] && [ "$remote_sha" != "0000000000000000000000000000000000000000" ]; then
+    printf 'pre-push: refusing direct push to %s; open a pull request via scripts/agent pr\n' "$base" >&2
+    exit 1
+  fi
+done
+
+"$ROOT/scripts/task" check

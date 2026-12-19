@@ -1,0 +1,333 @@
+-- Hand-tuned AVX2 ("x86-64-v3") 6-block (3-pair) interleaved horizontal ChaCha20 XOR kernel.
+--
+-- Processes 384 bytes (6 blocks) per outer iteration using all 16 YMM registers with zero spills:
+--   ymm0..ymm3   : working state rows 0..3 for Pair A (blocks c,   c+1)
+--   ymm4..ymm7   : working state rows 0..3 for Pair B (blocks c+2, c+3)
+--   ymm8..ymm11  : working state rows 0..3 for Pair C (blocks c+4, c+5)
+--   ymm12        : vpshufb mask for 16-bit rotate
+--   ymm13        : vpshufb mask for 8-bit rotate
+--   ymm14, ymm15 : scratch (shift-right / init state reload / plaintext XOR-store)
+--
+-- ABI arguments:
+--   rdi = key (&[u8; 32]), esi = counter (u32), rdx = nonce (&[u8; 12]),
+--   rcx = data ptr (&mut [u8]), r8 = data len (multiple of 384).
+
+from Prim.Native.Nat use ℕ
+from RattleAssembly.Body use Body
+from RattleAssembly.Encoding use assemble, can_encode_all
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    add, at, cmp, dec, eax, esi, imm, jae, jmp, jnz, label, machine_code, mov, or, r10, r10d, r11,
+    r11d, r8, r9, rax, rcx, rdi, rdx, ret, shl, vextracti128, vinserti128, vmovd, vmovdqa, vmovdqu,
+    vmovq, vpaddd, vpord, vpshufb, vpshufd, vpslld, vpsrld, vpunpcklqdq, vpxord, vzeroupper, xmm0,
+    xmm1, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9,
+    ymm0, ymm1, ymm10, ymm11, ymm12, ymm13, ymm14, ymm15, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8,
+    ymm9
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use refl, ◌≡◌
+
+abbrev pub lbl6_outer : ℕ
+lbl6_outer = 0
+
+abbrev pub lbl6_round : ℕ
+lbl6_round = 1
+
+abbrev pub lbl6_done : ℕ
+lbl6_done = 2
+
+-- Interleaved quarter-round across 3 pairs: A (ymm0..3), B (ymm4..7), C (ymm8..11).
+abbrev pub quarter_step_6x_code : List Instruction
+quarter_step_6x_code =
+    [ vpaddd ymm0 ymm0 ymm1
+    , vpaddd ymm4 ymm4 ymm5
+    , vpaddd ymm8 ymm8 ymm9
+    , vpxord ymm3 ymm3 ymm0
+    , vpxord ymm7 ymm7 ymm4
+    , vpxord ymm11 ymm11 ymm8
+    , vpshufb ymm3 ymm3 ymm12
+    , vpshufb ymm7 ymm7 ymm12
+    , vpshufb ymm11 ymm11 ymm12
+    , vpaddd ymm2 ymm2 ymm3
+    , vpaddd ymm6 ymm6 ymm7
+    , vpaddd ymm10 ymm10 ymm11
+    , vpxord ymm1 ymm1 ymm2
+    , vpxord ymm5 ymm5 ymm6
+    , vpxord ymm9 ymm9 ymm10
+    , vpslld ymm14 ymm1 12
+    , vpslld ymm15 ymm5 12
+    , vpsrld ymm1 ymm1 20
+    , vpsrld ymm5 ymm5 20
+    , vpord ymm1 ymm1 ymm14
+    , vpslld ymm14 ymm9 12
+    , vpord ymm5 ymm5 ymm15
+    , vpsrld ymm9 ymm9 20
+    , vpord ymm9 ymm9 ymm14
+    , vpaddd ymm0 ymm0 ymm1
+    , vpaddd ymm4 ymm4 ymm5
+    , vpaddd ymm8 ymm8 ymm9
+    , vpxord ymm3 ymm3 ymm0
+    , vpxord ymm7 ymm7 ymm4
+    , vpxord ymm11 ymm11 ymm8
+    , vpshufb ymm3 ymm3 ymm13
+    , vpshufb ymm7 ymm7 ymm13
+    , vpshufb ymm11 ymm11 ymm13
+    , vpaddd ymm2 ymm2 ymm3
+    , vpaddd ymm6 ymm6 ymm7
+    , vpaddd ymm10 ymm10 ymm11
+    , vpxord ymm1 ymm1 ymm2
+    , vpxord ymm5 ymm5 ymm6
+    , vpxord ymm9 ymm9 ymm10
+    , vpslld ymm14 ymm1 7
+    , vpslld ymm15 ymm5 7
+    , vpsrld ymm1 ymm1 25
+    , vpsrld ymm5 ymm5 25
+    , vpord ymm1 ymm1 ymm14
+    , vpslld ymm14 ymm9 7
+    , vpord ymm5 ymm5 ymm15
+    , vpsrld ymm9 ymm9 25
+    , vpord ymm9 ymm9 ymm14
+    ]
+
+abbrev pub double_round_6x_code : List Instruction
+double_round_6x_code =
+    quarter_step_6x_code
+    ++ [ vpshufd ymm1 ymm1 0x39
+       , vpshufd ymm5 ymm5 0x39
+       , vpshufd ymm9 ymm9 0x39
+       , vpshufd ymm2 ymm2 0x4e
+       , vpshufd ymm6 ymm6 0x4e
+       , vpshufd ymm10 ymm10 0x4e
+       , vpshufd ymm3 ymm3 0x93
+       , vpshufd ymm7 ymm7 0x93
+       , vpshufd ymm11 ymm11 0x93
+       ]
+    ++ quarter_step_6x_code
+    ++ [ vpshufd ymm1 ymm1 0x93
+       , vpshufd ymm5 ymm5 0x93
+       , vpshufd ymm9 ymm9 0x93
+       , vpshufd ymm2 ymm2 0x4e
+       , vpshufd ymm6 ymm6 0x4e
+       , vpshufd ymm10 ymm10 0x4e
+       , vpshufd ymm3 ymm3 0x39
+       , vpshufd ymm7 ymm7 0x39
+       , vpshufd ymm11 ymm11 0x39
+       ]
+
+-- Load rot16 mask into ymm12 and rot8 mask into ymm13 once before the outer loop.
+abbrev pub setup_masks_6x_code : List Instruction
+setup_masks_6x_code =
+    [ mov rax (imm 0x0504070601000302)
+    , vmovq xmm12 rax
+    , mov rax (imm 0x0d0c0f0e09080b0a)
+    , vmovq xmm14 rax
+    , vpunpcklqdq xmm12 xmm12 xmm14
+    , vinserti128 ymm12 ymm12 xmm12 1
+    , mov rax (imm 0x0605040702010003)
+    , vmovq xmm13 rax
+    , mov rax (imm 0x0e0d0c0f0a09080b)
+    , vmovq xmm14 rax
+    , vpunpcklqdq xmm13 xmm13 xmm14
+    , vinserti128 ymm13 ymm13 xmm13 1
+    ]
+
+-- Materialize row 0 constants ("expand 32-byte k") in both 128-bit lanes of ymm14.
+abbrev pub load_row0_14_code : List Instruction
+load_row0_14_code =
+    [ mov rax (imm 0x3320646e61707865)
+    , vmovq xmm14 rax
+    , mov rax (imm 0x6b20657479622d32)
+    , vmovq xmm15 rax
+    , vpunpcklqdq xmm14 xmm14 xmm15
+    , vinserti128 ymm14 ymm14 xmm14 1
+    ]
+
+-- Materialize row 3 Pair A [esi, n0, n1, n2 | esi+1, n0, n1, n2] in ymm14 and step2 [2,0,0,0|2,0,0,0] in ymm15.
+-- Clobbers rax, r10, r11, ymm14, ymm15. Preserves rdi, esi, rdx, rcx, r8, r9, ymm0..ymm13.
+abbrev pub load_row3_and_step2_code : List Instruction
+load_row3_and_step2_code =
+    [ mov r10d (at rdx 0)
+    , shl r10 32
+    , mov eax esi
+    , or rax r10
+    , vmovq xmm14 rax
+    , mov r10d (at rdx 4)
+    , mov r11d (at rdx 8)
+    , shl r11 32
+    , or r10 r11
+    , vmovq xmm15 r10
+    , vpunpcklqdq xmm14 xmm14 xmm15
+    , mov eax (imm 1)
+    , vmovd xmm15 eax
+    , vpaddd xmm15 xmm14 xmm15
+    , vinserti128 ymm14 ymm14 xmm15 1
+    , mov eax (imm 2)
+    , vmovd xmm15 eax
+    , vinserti128 ymm15 ymm15 xmm15 1
+    ]
+
+-- XOR 384 bytes at r11 with the 6 finished blocks in ymm0..3 (0,1), ymm4..7 (2,3), ymm8..11 (4,5).
+abbrev pub xor_store_6x_code : List Instruction
+xor_store_6x_code =
+    [ vmovdqu xmm14 (at r11 0)
+    , vpxord xmm14 xmm14 xmm0
+    , vmovdqu (at r11 0) xmm14
+    , vmovdqu xmm14 (at r11 16)
+    , vpxord xmm14 xmm14 xmm1
+    , vmovdqu (at r11 16) xmm14
+    , vmovdqu xmm14 (at r11 32)
+    , vpxord xmm14 xmm14 xmm2
+    , vmovdqu (at r11 32) xmm14
+    , vmovdqu xmm14 (at r11 48)
+    , vpxord xmm14 xmm14 xmm3
+    , vmovdqu (at r11 48) xmm14
+    , vextracti128 xmm15 ymm0 1
+    , vmovdqu xmm14 (at r11 64)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 64) xmm14
+    , vextracti128 xmm15 ymm1 1
+    , vmovdqu xmm14 (at r11 80)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 80) xmm14
+    , vextracti128 xmm15 ymm2 1
+    , vmovdqu xmm14 (at r11 96)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 96) xmm14
+    , vextracti128 xmm15 ymm3 1
+    , vmovdqu xmm14 (at r11 112)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 112) xmm14
+    , vmovdqu xmm14 (at r11 128)
+    , vpxord xmm14 xmm14 xmm4
+    , vmovdqu (at r11 128) xmm14
+    , vmovdqu xmm14 (at r11 144)
+    , vpxord xmm14 xmm14 xmm5
+    , vmovdqu (at r11 144) xmm14
+    , vmovdqu xmm14 (at r11 160)
+    , vpxord xmm14 xmm14 xmm6
+    , vmovdqu (at r11 160) xmm14
+    , vmovdqu xmm14 (at r11 176)
+    , vpxord xmm14 xmm14 xmm7
+    , vmovdqu (at r11 176) xmm14
+    , vextracti128 xmm15 ymm4 1
+    , vmovdqu xmm14 (at r11 192)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 192) xmm14
+    , vextracti128 xmm15 ymm5 1
+    , vmovdqu xmm14 (at r11 208)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 208) xmm14
+    , vextracti128 xmm15 ymm6 1
+    , vmovdqu xmm14 (at r11 224)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 224) xmm14
+    , vextracti128 xmm15 ymm7 1
+    , vmovdqu xmm14 (at r11 240)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 240) xmm14
+    , vmovdqu xmm14 (at r11 256)
+    , vpxord xmm14 xmm14 xmm8
+    , vmovdqu (at r11 256) xmm14
+    , vmovdqu xmm14 (at r11 272)
+    , vpxord xmm14 xmm14 xmm9
+    , vmovdqu (at r11 272) xmm14
+    , vmovdqu xmm14 (at r11 288)
+    , vpxord xmm14 xmm14 xmm10
+    , vmovdqu (at r11 288) xmm14
+    , vmovdqu xmm14 (at r11 304)
+    , vpxord xmm14 xmm14 xmm11
+    , vmovdqu (at r11 304) xmm14
+    , vextracti128 xmm15 ymm8 1
+    , vmovdqu xmm14 (at r11 320)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 320) xmm14
+    , vextracti128 xmm15 ymm9 1
+    , vmovdqu xmm14 (at r11 336)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 336) xmm14
+    , vextracti128 xmm15 ymm10 1
+    , vmovdqu xmm14 (at r11 352)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 352) xmm14
+    , vextracti128 xmm15 ymm11 1
+    , vmovdqu xmm14 (at r11 368)
+    , vpxord xmm14 xmm14 xmm15
+    , vmovdqu (at r11 368) xmm14
+    ]
+
+abbrev pub kernel6x_code : List Instruction
+kernel6x_code =
+    setup_masks_6x_code
+    ++ [ mov r9 (imm 0)
+       , label lbl6_outer
+       , cmp r9 r8
+       , jae lbl6_done
+       ]
+    ++ load_row0_14_code
+    ++ [ vmovdqa ymm0 ymm14
+       , vmovdqa ymm4 ymm14
+       , vmovdqa ymm8 ymm14
+       , vmovdqu xmm14 (at rdi 0)
+       , vinserti128 ymm14 ymm14 xmm14 1
+       , vmovdqa ymm1 ymm14
+       , vmovdqa ymm5 ymm14
+       , vmovdqa ymm9 ymm14
+       , vmovdqu xmm14 (at rdi 16)
+       , vinserti128 ymm14 ymm14 xmm14 1
+       , vmovdqa ymm2 ymm14
+       , vmovdqa ymm6 ymm14
+       , vmovdqa ymm10 ymm14
+       ]
+    ++ load_row3_and_step2_code
+    ++ [ vmovdqa ymm3 ymm14
+       , vpaddd ymm7 ymm14 ymm15
+       , vpaddd ymm11 ymm7 ymm15
+       , mov r10 (imm 10)
+       , label lbl6_round
+       ]
+    ++ double_round_6x_code
+    ++ [ dec r10
+       , jnz lbl6_round
+       ]
+    ++ load_row0_14_code
+    ++ [ vpaddd ymm0 ymm0 ymm14
+       , vpaddd ymm4 ymm4 ymm14
+       , vpaddd ymm8 ymm8 ymm14
+       , vmovdqu xmm14 (at rdi 0)
+       , vinserti128 ymm14 ymm14 xmm14 1
+       , vpaddd ymm1 ymm1 ymm14
+       , vpaddd ymm5 ymm5 ymm14
+       , vpaddd ymm9 ymm9 ymm14
+       , vmovdqu xmm14 (at rdi 16)
+       , vinserti128 ymm14 ymm14 xmm14 1
+       , vpaddd ymm2 ymm2 ymm14
+       , vpaddd ymm6 ymm6 ymm14
+       , vpaddd ymm10 ymm10 ymm14
+       ]
+    ++ load_row3_and_step2_code
+    ++ [ vpaddd ymm3 ymm3 ymm14
+       , vpaddd ymm14 ymm14 ymm15
+       , vpaddd ymm7 ymm7 ymm14
+       , vpaddd ymm14 ymm14 ymm15
+       , vpaddd ymm11 ymm11 ymm14
+       , mov r11 rcx
+       , add r11 r9
+       ]
+    ++ xor_store_6x_code
+    ++ [ add esi (imm 6)
+       , add r9 (imm 384)
+       , jmp lbl6_outer
+       , label lbl6_done
+       , vzeroupper
+       , ret
+       ]
+
+abbrev pub kernel6x_body : Body
+kernel6x_body = machine_code kernel6x_code
+
+pub kernel6x_encodes : can_encode_all false kernel6x_code kernel6x_code ≡ true
+kernel6x_encodes = refl
+
+abbrev pub kernel6x_bytes : Option (List ℕ)
+kernel6x_bytes = assemble false kernel6x_code

@@ -1,0 +1,276 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Tier 2: pure safe, total 8-block parallel ChaCha20 using portable `Simd<u32, 8>` (AVX2).
+
+use chacha20_scalar::{chacha20_xor as scalar_xor, init_state as scalar_init};
+use core::marker::Model;
+use core::simd::u32x8;
+
+ghost { from native.List use get_or };
+
+#[derive(Clone, Copy)]
+pub struct State8 {
+    pub v0: u32x8,
+    pub v1: u32x8,
+    pub v2: u32x8,
+    pub v3: u32x8,
+    pub v4: u32x8,
+    pub v5: u32x8,
+    pub v6: u32x8,
+    pub v7: u32x8,
+    pub v8: u32x8,
+    pub v9: u32x8,
+    pub v10: u32x8,
+    pub v11: u32x8,
+    pub v12: u32x8,
+    pub v13: u32x8,
+    pub v14: u32x8,
+    pub v15: u32x8,
+}
+
+impl Model for State8 {
+    ghost Value = { specs.Words8 };
+    ghost State8 = {
+        λ v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15.
+            record {
+              v0 = v0; v1 = v1; v2 = v2; v3 = v3;
+              v4 = v4; v5 = v5; v6 = v6; v7 = v7;
+              v8 = v8; v9 = v9; v10 = v10; v11 = v11;
+              v12 = v12; v13 = v13; v14 = v14; v15 = v15;
+            }
+    };
+}
+
+#[inline(always)]
+fn rotl16_x8(x: u32x8) -> u32x8
+    ensures { (k : ℕ) → k < 8 → get_or result k 0 ≡ specs.rotl32 (get_or x k 0) 16 }
+{
+    (x << u32x8::splat(16)) | (x >> u32x8::splat(16))
+}
+
+#[inline(always)]
+fn rotl12_x8(x: u32x8) -> u32x8
+    ensures { (k : ℕ) → k < 8 → get_or result k 0 ≡ specs.rotl32 (get_or x k 0) 12 }
+{
+    (x << u32x8::splat(12)) | (x >> u32x8::splat(20))
+}
+
+#[inline(always)]
+fn rotl8_x8(x: u32x8) -> u32x8
+    ensures { (k : ℕ) → k < 8 → get_or result k 0 ≡ specs.rotl32 (get_or x k 0) 8 }
+{
+    (x << u32x8::splat(8)) | (x >> u32x8::splat(24))
+}
+
+#[inline(always)]
+fn rotl7_x8(x: u32x8) -> u32x8
+    ensures { (k : ℕ) → k < 8 → get_or result k 0 ≡ specs.rotl32 (get_or x k 0) 7 }
+{
+    (x << u32x8::splat(7)) | (x >> u32x8::splat(25))
+}
+
+#[inline(always)]
+pub fn quarter_round_x8(
+    mut a: u32x8,
+    mut b: u32x8,
+    mut c: u32x8,
+    mut d: u32x8,
+) -> (u32x8, u32x8, u32x8, u32x8)
+    ensures {
+        (k : ℕ) → k < 8 →
+            (get_or result.0 k 0, get_or result.1 k 0, get_or result.2 k 0, get_or result.3 k 0)
+            ≡ specs.quarter_round (get_or a k 0) (get_or b k 0) (get_or c k 0) (get_or d k 0)
+    }
+{
+    a = a + b;
+    d = rotl16_x8(d ^ a);
+    c = c + d;
+    b = rotl12_x8(b ^ c);
+    a = a + b;
+    d = rotl8_x8(d ^ a);
+    c = c + d;
+    b = rotl7_x8(b ^ c);
+    (a, b, c, d)
+}
+
+#[inline(always)]
+pub fn double_round_x8(s: State8) -> State8
+    ensures {
+        (k : ℕ) → k < 8 → specs.lane_words result k ≡ specs.double_round (specs.lane_words s k)
+    }
+{
+    let (v0, v4, v8, v12) = quarter_round_x8(s.v0, s.v4, s.v8, s.v12);
+    let (v1, v5, v9, v13) = quarter_round_x8(s.v1, s.v5, s.v9, s.v13);
+    let (v2, v6, v10, v14) = quarter_round_x8(s.v2, s.v6, s.v10, s.v14);
+    let (v3, v7, v11, v15) = quarter_round_x8(s.v3, s.v7, s.v11, s.v15);
+
+    let (v0, v5, v10, v15) = quarter_round_x8(v0, v5, v10, v15);
+    let (v1, v6, v11, v12) = quarter_round_x8(v1, v6, v11, v12);
+    let (v2, v7, v8, v13) = quarter_round_x8(v2, v7, v8, v13);
+    let (v3, v4, v9, v14) = quarter_round_x8(v3, v4, v9, v14);
+
+    State8 {
+        v0, v1, v2, v3, v4, v5, v6, v7,
+        v8, v9, v10, v11, v12, v13, v14, v15,
+    }
+}
+
+#[inline(always)]
+pub fn chacha20_8blocks_words(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> State8
+    ensures {
+        (k : ℕ) → k < 8 →
+            specs.lane_words result k
+            ≡ specs.chacha20_block_words key.now ((counter + k) % 2 ^ 32) nonce.now
+    }
+{
+    let base = scalar_init(key, counter, nonce);
+    let init = State8 {
+        v0: u32x8::splat(base.w0),
+        v1: u32x8::splat(base.w1),
+        v2: u32x8::splat(base.w2),
+        v3: u32x8::splat(base.w3),
+        v4: u32x8::splat(base.w4),
+        v5: u32x8::splat(base.w5),
+        v6: u32x8::splat(base.w6),
+        v7: u32x8::splat(base.w7),
+        v8: u32x8::splat(base.w8),
+        v9: u32x8::splat(base.w9),
+        v10: u32x8::splat(base.w10),
+        v11: u32x8::splat(base.w11),
+        v12: u32x8::from_array([
+            counter,
+            counter.wrapping_add(1),
+            counter.wrapping_add(2),
+            counter.wrapping_add(3),
+            counter.wrapping_add(4),
+            counter.wrapping_add(5),
+            counter.wrapping_add(6),
+            counter.wrapping_add(7),
+        ]),
+        v13: u32x8::splat(base.w13),
+        v14: u32x8::splat(base.w14),
+        v15: u32x8::splat(base.w15),
+    };
+
+    let mut s = init;
+    let mut r: usize = 0;
+    'rounds: while r < 10 {
+        s = double_round_x8(s);
+        r += 1;
+    }
+
+    State8 {
+        v0: s.v0 + init.v0,
+        v1: s.v1 + init.v1,
+        v2: s.v2 + init.v2,
+        v3: s.v3 + init.v3,
+        v4: s.v4 + init.v4,
+        v5: s.v5 + init.v5,
+        v6: s.v6 + init.v6,
+        v7: s.v7 + init.v7,
+        v8: s.v8 + init.v8,
+        v9: s.v9 + init.v9,
+        v10: s.v10 + init.v10,
+        v11: s.v11 + init.v11,
+        v12: s.v12 + init.v12,
+        v13: s.v13 + init.v13,
+        v14: s.v14 + init.v14,
+        v15: s.v15 + init.v15,
+    }
+}
+
+#[inline(always)]
+fn write_word_lanes(out: &mut [u8; 512], word_idx: usize, vec: u32x8)
+    requires { word_idx < 16 }
+    ensures {
+        (k : ℕ) → k < 8 → (b : ℕ) → b < 4 →
+            get_or out.new (k * 64 + word_idx * 4 + b) 0
+            ≡ get_or (specs.little_endian 4 (get_or vec k 0)) b 0
+    }
+    ensures untouched {
+        (i : ℕ) → i < 512 → (i % 64 / 4 ≢ word_idx) →
+            get_or out.new i 0 ≡ get_or out.old i 0
+    }
+{
+    let lanes = vec.to_array();
+    let mut k: usize = 0;
+    'lanes: while k < 8 {
+        let bytes = lanes[k].to_le_bytes();
+        let base = k * 64 + word_idx * 4;
+        out[base] = bytes[0];
+        out[base + 1] = bytes[1];
+        out[base + 2] = bytes[2];
+        out[base + 3] = bytes[3];
+        k += 1;
+    }
+}
+
+pub fn chacha20_8blocks(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 512]
+    ensures {
+        (i : ℕ) → i < 512 →
+            get_or result i 0 ≡ specs.keystream_byte key.now counter nonce.now i
+    }
+{
+    let s = chacha20_8blocks_words(key, counter, nonce);
+    let mut out = [0u8; 512];
+    write_word_lanes(&mut out, 0, s.v0);
+    write_word_lanes(&mut out, 1, s.v1);
+    write_word_lanes(&mut out, 2, s.v2);
+    write_word_lanes(&mut out, 3, s.v3);
+    write_word_lanes(&mut out, 4, s.v4);
+    write_word_lanes(&mut out, 5, s.v5);
+    write_word_lanes(&mut out, 6, s.v6);
+    write_word_lanes(&mut out, 7, s.v7);
+    write_word_lanes(&mut out, 8, s.v8);
+    write_word_lanes(&mut out, 9, s.v9);
+    write_word_lanes(&mut out, 10, s.v10);
+    write_word_lanes(&mut out, 11, s.v11);
+    write_word_lanes(&mut out, 12, s.v12);
+    write_word_lanes(&mut out, 13, s.v13);
+    write_word_lanes(&mut out, 14, s.v14);
+    write_word_lanes(&mut out, 15, s.v15);
+    out
+}
+
+pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8])
+    ensures { specs.IsChaCha20Xor key.now counter nonce.now data.old data.new }
+{
+    let len = data.len();
+    let mut offset: usize = 0;
+    let mut block_counter: u32 = counter;
+    'chunks: while offset + 512 <= len {
+        let ks = chacha20_8blocks(key, block_counter, nonce);
+        let mut j: usize = 0;
+        'xor512: while j < 512 {
+            data[offset + j] ^= ks[j];
+            j += 1;
+        }
+        offset += 512;
+        block_counter = block_counter.wrapping_add(8);
+    }
+    if offset < len {
+        scalar_xor(key, block_counter, nonce, &mut data[offset..len]);
+    }
+}
+
+#[test]
+#[partial]
+fn test_simd8_matches_scalar() {
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+    let nonce: [u8; 12] = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+    let mut a = [0x5au8; 1088];
+    let mut b = [0x5au8; 1088];
+    chacha20_xor(&key, 1, &nonce, &mut a);
+    scalar_xor(&key, 1, &nonce, &mut b);
+    let mut i: usize = 0;
+    while i < 1088 {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+}
