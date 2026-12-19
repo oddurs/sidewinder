@@ -1,5 +1,6 @@
 # sidewinder
 
+[![CI](https://github.com/oddurs/sidewinder/actions/workflows/ci.yml/badge.svg)](https://github.com/oddurs/sidewinder/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Formally verified ChaCha20 (RFC 8439) stream cipher implementations in Rattle and AnTT, targeting `x86-64-v3` (AVX2).
