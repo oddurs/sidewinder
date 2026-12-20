@@ -1,0 +1,333 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified RFC 8439 §2.5 Poly1305 MAC using 3-limb radix-2^44 arithmetic in `u64`/`u128`.
+
+use core::marker::Model;
+
+ghost { from native.List use drop, get_or, length, take };
+ghost { from std.List use ◌++◌ };
+
+/// Streaming radix-2^44 Poly1305 accumulator (`h = h0 + 2^44*h1 + 2^88*h2 mod (2^130 - 5)`).
+#[derive(Clone, Copy)]
+pub struct Poly1305 {
+    pub h0: u64,
+    pub h1: u64,
+    pub h2: u64,
+    pub r0: u64,
+    pub r1: u64,
+    pub r2: u64,
+    pub s1: u64,
+    pub s2: u64,
+    pub pad: u128,
+}
+
+impl Model for Poly1305 {
+    ghost Value = { specs.PolyState };
+    ghost Poly1305 = {
+        λ h0 h1 h2 r0 r1 r2 s1 s2 pad.
+            record {
+              h0 = h0; h1 = h1; h2 = h2;
+              r0 = r0; r1 = r1; r2 = r2;
+              s1 = s1; s2 = s2; pad = pad;
+            }
+    };
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8], off: usize) -> u64
+    requires { off + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.of_little_endian (take 8 (drop off bytes.now)) }
+{
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
+#[inline(always)]
+fn read_u128_le(bytes: &[u8], off: usize) -> u128
+    requires { off + 16 ≤ length bytes.now }
+    ensures { result ≡ specs.of_little_endian (take 16 (drop off bytes.now)) }
+{
+    let lo = read_u64_le(bytes, off);
+    let hi = read_u64_le(bytes, off + 8);
+    (lo as u128) + ((hi as u128) << 64)
+}
+
+/// Initialize a streaming Poly1305 state from a 32-byte one-time key (RFC 8439 §2.5).
+pub fn poly1305_init(key: &[u8; 32]) -> Poly1305
+    ensures { specs.ValidPoly result (specs.clamp_r key.now) (specs.read_s key.now) 0 }
+{
+    let t0 = read_u64_le(key, 0) & 0x0fff_fffc_0fff_ffffu64;
+    let t1 = read_u64_le(key, 8) & 0x0fff_fffc_0fff_fffcu64;
+    let r = (t0 as u128) + ((t1 as u128) << 64);
+    let r0 = (r & 0x0000_0fff_ffff_ffffu128) as u64;
+    let r1 = ((r >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
+    let r2 = (r >> 88) as u64;
+    let s1 = r1 * 20;
+    let s2 = r2 * 20;
+    let pad = read_u128_le(key, 16);
+    Poly1305 { h0: 0, h1: 0, h2: 0, r0, r1, r2, s1, s2, pad }
+}
+
+/// Core 3-limb radix-2^44 multiply-accumulate step mod `2^130 - 5`.
+#[inline(always)]
+fn poly1305_mul_step(st: &mut Poly1305, m0: u64, m1: u64, m2: u64)
+    requires {
+        specs.LimbsValid st.old
+        × (m0 < 2 ^ 44) × (m1 < 2 ^ 44) × (m2 < 2 ^ 41)
+    }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2 % specs.POLY1305_P
+           ≡ ((specs.eval3 st.old.h0 st.old.h1 st.old.h2 + specs.eval3 m0 m1 m2)
+               * specs.eval3 st.old.r0 st.old.r1 st.old.r2) % specs.POLY1305_P)
+    }
+{
+    let a0 = (st.h0 + m0) as u128;
+    let a1 = (st.h1 + m1) as u128;
+    let a2 = (st.h2 + m2) as u128;
+    let r0 = st.r0 as u128;
+    let r1 = st.r1 as u128;
+    let r2 = st.r2 as u128;
+    let s1 = st.s1 as u128;
+    let s2 = st.s2 as u128;
+
+    let d0 = a0 * r0 + a1 * s2 + a2 * s1;
+    let d1 = a0 * r1 + a1 * r0 + a2 * s2;
+    let d2 = a0 * r2 + a1 * r1 + a2 * r0;
+
+    let c0 = d0 >> 44;
+    let h0 = (d0 & 0x0000_0fff_ffff_ffffu128) as u64;
+    let e1 = d1 + c0;
+    let c1 = e1 >> 44;
+    let h1 = (e1 & 0x0000_0fff_ffff_ffffu128) as u64;
+    let e2 = d2 + c1;
+    let c2 = (e2 >> 42) as u64;
+    let h2 = (e2 & 0x0000_03ff_ffff_ffffu128) as u64;
+
+    let f0 = h0 + c2 * 5;
+    let nh0 = f0 & 0x0000_0fff_ffff_ffffu64;
+    let f1 = h1 + (f0 >> 44);
+    let nh1 = f1 & 0x0000_0fff_ffff_ffffu64;
+    let nh2 = h2 + (f1 >> 44);
+
+    st.h0 = nh0;
+    st.h1 = nh1;
+    st.h2 = nh2;
+}
+
+/// Absorb a single full 16-byte block (appending the high bit `2^128`).
+#[inline(always)]
+pub fn poly1305_update_block(st: &mut Poly1305, blk: &[u8; 16])
+    requires { specs.LimbsValid st.old }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2 % specs.POLY1305_P
+           ≡ specs.poly1305_step (specs.eval3 st.old.r0 st.old.r1 st.old.r2)
+               (specs.eval3 st.old.h0 st.old.h1 st.old.h2 % specs.POLY1305_P) blk.now)
+    }
+{
+    let lo = read_u64_le(blk, 0);
+    let hi = read_u64_le(blk, 8);
+    let m0 = lo & 0x0000_0fff_ffff_ffffu64;
+    let m1 = (lo >> 44) + ((hi & 0x00ff_ffffu64) << 20);
+    let m2 = (hi >> 24) + 0x0100_0000_0000u64;
+    poly1305_mul_step(st, m0, m1, m2);
+}
+
+/// Absorb a slice whose length is a multiple of 16 bytes directly without copying.
+pub fn poly1305_update_blocks(st: &mut Poly1305, data: &[u8])
+    requires { specs.LimbsValid st.old × (length data.now % 16 ≡ 0) }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2 % specs.POLY1305_P
+           ≡ specs.poly1305_acc (specs.eval3 st.old.r0 st.old.r1 st.old.r2)
+               (specs.eval3 st.old.h0 st.old.h1 st.old.h2 % specs.POLY1305_P) data.now)
+    }
+{
+    let len = data.len();
+    let mut off: usize = 0;
+    'blocks: while off < len {
+        let lo = read_u64_le(data, off);
+        let hi = read_u64_le(data, off + 8);
+        let m0 = lo & 0x0000_0fff_ffff_ffffu64;
+        let m1 = (lo >> 44) + ((hi & 0x00ff_ffffu64) << 20);
+        let m2 = (hi >> 24) + 0x0100_0000_0000u64;
+        poly1305_mul_step(st, m0, m1, m2);
+        off += 16;
+    }
+}
+
+/// Absorb an arbitrary slice followed by RFC 8439 §2.8 16-byte zero padding (streaming AEAD helper).
+pub fn poly1305_update_padded(st: &mut Poly1305, data: &[u8])
+    requires { specs.LimbsValid st.old }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2 % specs.POLY1305_P
+           ≡ specs.poly1305_acc (specs.eval3 st.old.r0 st.old.r1 st.old.r2)
+               (specs.eval3 st.old.h0 st.old.h1 st.old.h2 % specs.POLY1305_P)
+               (data.now ++ specs.pad16 data.now))
+    }
+{
+    let len = data.len();
+    let rem = len % 16;
+    let bulk = len - rem;
+    poly1305_update_blocks(st, &data[0..bulk]);
+    if rem > 0 {
+        let mut buf: [u8; 16] = [0; 16];
+        let mut j: usize = 0;
+        'copy: while j < rem {
+            buf[j] = data[bulk + j];
+            j += 1;
+        }
+        poly1305_update_block(st, &buf);
+    }
+}
+
+/// Absorb a final 1..15-byte partial block with RFC 8439 §2.5 `0x01` byte appended above `tail`.
+pub fn poly1305_update_partial(st: &mut Poly1305, tail: &[u8])
+    requires { specs.LimbsValid st.old × (0 < length tail.now) × (length tail.now < 16) }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2 % specs.POLY1305_P
+           ≡ specs.poly1305_step (specs.eval3 st.old.r0 st.old.r1 st.old.r2)
+               (specs.eval3 st.old.h0 st.old.h1 st.old.h2 % specs.POLY1305_P) tail.now)
+    }
+{
+    let rem = tail.len();
+    let mut buf: [u8; 16] = [0; 16];
+    let mut j: usize = 0;
+    'copy: while j < rem {
+        buf[j] = tail[j];
+        j += 1;
+    }
+    buf[rem] = 1;
+    let lo = read_u64_le(&buf, 0);
+    let hi = read_u64_le(&buf, 8);
+    let m0 = lo & 0x0000_0fff_ffff_ffffu64;
+    let m1 = (lo >> 44) + ((hi & 0x00ff_ffffu64) << 20);
+    let m2 = hi >> 24;
+    poly1305_mul_step(st, m0, m1, m2);
+}
+
+/// Constant-time final reduction mod `2^130 - 5`, pad addition mod `2^128`, and 16-byte tag output.
+pub fn poly1305_finalize(st: Poly1305) -> [u8; 16]
+    requires { specs.LimbsValid st }
+    ensures {
+        result ≡ specs.poly1305_finish
+            (specs.eval3 st.h0 st.h1 st.h2 % specs.POLY1305_P) st.pad
+    }
+{
+    let g0_raw = st.h0 + 5;
+    let g0 = g0_raw & 0x0000_0fff_ffff_ffffu64;
+    let g1_raw = st.h1 + (g0_raw >> 44);
+    let g1 = g1_raw & 0x0000_0fff_ffff_ffffu64;
+    let g2 = st.h2 + (g1_raw >> 44);
+
+    let carry = g2 >> 42;
+    let mask = 0u64.wrapping_sub(carry);
+    let nmask = !mask;
+
+    let f0 = (st.h0 & nmask) | (g0 & mask);
+    let f1 = (st.h1 & nmask) | (g1 & mask);
+    let f2 = (st.h2 & nmask) | ((g2 & 0x0000_03ff_ffff_ffffu64) & mask);
+
+    let f_lo = (f0 as u128)
+        + ((f1 as u128) << 44)
+        + (((f2 & 0x0000_00ff_ffff_ffffu64) as u128) << 88);
+    f_lo.wrapping_add(st.pad).to_le_bytes()
+}
+
+/// One-shot RFC 8439 §2.5 Poly1305 MAC over an arbitrary message slice.
+pub fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.poly1305_mac key.now msg.now }
+{
+    let mut st = poly1305_init(key);
+    let len = msg.len();
+    let bulk = len - (len % 16);
+    poly1305_update_blocks(&mut st, &msg[0..bulk]);
+    if bulk < len {
+        poly1305_update_partial(&mut st, &msg[bulk..len]);
+    }
+    poly1305_finalize(st)
+}
+
+/// Constant-time 16-byte authentication tag comparison (no early exit on mismatch).
+pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { (result ≡ true → a.now ≡ b.now) × (a.now ≡ b.now → result ≡ true) }
+{
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    'eq: while i < 16 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+#[test]
+#[partial]
+fn test_poly1305_rfc8439() {
+    // RFC 8439 §2.5.2 test vector ("Cryptographic Forum Research Group")
+    let key: [u8; 32] = [
+        0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
+        0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
+        0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+        0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+    ];
+    let msg: [u8; 34] = [
+        67, 114, 121, 112, 116, 111, 103, 114, 97, 112, 104, 105, 99, 32, 70, 111,
+        114, 117, 109, 32, 82, 101, 115, 101, 97, 114, 99, 104, 32, 71, 114, 111,
+        117, 112,
+    ];
+    let expected: [u8; 16] = [
+        0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6,
+        0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27, 0xa9,
+    ];
+    let tag = poly1305_mac(&key, &msg);
+    assert!(ct_eq_16(&tag, &expected));
+
+    // Flipping any single bit must fail constant-time comparison.
+    let mut bad = expected;
+    bad[15] ^= 0x01;
+    assert!(!ct_eq_16(&tag, &bad));
+
+    // Empty message yields key[16..32].
+    let empty_tag = poly1305_mac(&key, &msg[0..0]);
+    let pad_bytes: [u8; 16] = [
+        0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+        0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+    ];
+    assert!(ct_eq_16(&empty_tag, &pad_bytes));
+
+    // Streaming update_padded matches one-shot MAC over zero-padded message.
+    let mut padded = [0u8; 48];
+    let mut i: usize = 0;
+    while i < 34 {
+        padded[i] = msg[i];
+        i += 1;
+    }
+    let oneshot_padded = poly1305_mac(&key, &padded);
+    let mut st = poly1305_init(&key);
+    poly1305_update_padded(&mut st, &msg);
+    let stream_padded = poly1305_finalize(st);
+    assert!(ct_eq_16(&oneshot_padded, &stream_padded));
+}

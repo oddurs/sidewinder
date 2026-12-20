@@ -1,0 +1,42 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub from Rattle.chacha20_spec.specs.ChaCha20 use
+    little_endian, of_little_endian
+pub from Rattle.chacha20_spec.specs.Poly1305 use
+    CLAMP_HI, CLAMP_LO, CLAMP_MASK, MASK40, MASK42, MASK44, POLY1305_P, clamp_r, eval3, pad16,
+    pad16_len, poly1305_acc, poly1305_block_val, poly1305_finish, poly1305_key_gen, poly1305_mac,
+    poly1305_step, read_s
+
+-- Model record for the 3-limb radix-2^44 streaming Poly1305 state.
+pub record PolyState : Type 0 where
+  pub h0 : ℕ
+  pub h1 : ℕ
+  pub h2 : ℕ
+  pub r0 : ℕ
+  pub r1 : ℕ
+  pub r2 : ℕ
+  pub s1 : ℕ
+  pub s2 : ℕ
+  pub pad : ℕ
+
+-- Limb range and precomputed multiplier invariant on `PolyState`.
+abbrev pub LimbsValid : PolyState → Type 0
+LimbsValid st =
+    (st.h0 < 2 ^ 44)
+    × (st.h1 < 2 ^ 44)
+    × (st.h2 ≤ 2 ^ 42)
+    × (st.r0 < 2 ^ 44)
+    × (st.r1 < 2 ^ 44)
+    × (st.r2 < 2 ^ 40)
+    × (st.s1 ≡ 20 * st.r1)
+    × (st.s2 ≡ 20 * st.r2)
+    × (st.pad < 2 ^ 128)
+
+-- Full streaming invariant linking `PolyState` to RFC 8439 `(r, s, acc)`.
+abbrev pub ValidPoly : PolyState → ℕ → ℕ → ℕ → Type 0
+ValidPoly st r s acc =
+    LimbsValid st
+    × (eval3 st.r0 st.r1 st.r2 ≡ r)
+    × (st.pad ≡ s)
+    × (eval3 st.h0 st.h1 st.h2 % POLY1305_P ≡ acc % POLY1305_P)

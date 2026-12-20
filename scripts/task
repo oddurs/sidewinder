@@ -82,7 +82,7 @@ compile_c_tools() {
 }
 
 source_files() {
-  find spec scalar simd8 avx2 bench scripts .githooks .github docs \
+  find spec scalar simd8 avx2 poly1305 bench scripts .githooks .github docs \
     -maxdepth 4 -type f \
     \( -name '*.antt' -o -name '*.rt' -o -name '*.c' -o -name '*.sh' \
        -o -name '*.md' -o -name '*.yml' -o -name '*.json' -o -name '*.bazel' \
@@ -265,7 +265,7 @@ for i in range(1, len(sys.argv), 2):
 
   if [ -x "$ROOT/.rattle/rattle/build/rattle" ] && command -v bazel >/dev/null 2>&1; then
     say "  -> bazel test (Rattle crates)"
-    bazel test //scalar:chacha20_scalar_test //simd8:chacha20_simd8_test //avx2:chacha20_avx2_test
+    bazel test //scalar:chacha20_scalar_test //simd8:chacha20_simd8_test //avx2:chacha20_avx2_test //poly1305:poly1305_test
   fi
 }
 
@@ -274,7 +274,7 @@ cmd_build() {
   compile_c_tools
   if [ -x "$ROOT/.rattle/rattle/build/rattle" ] && command -v bazel >/dev/null 2>&1; then
     say "  -> bazel build (Rattle crates)"
-    bazel build //spec:chacha20_spec //scalar:chacha20_scalar //simd8:chacha20_simd8 //avx2:chacha20_avx2 //bench:chacha20_bench
+    bazel build //spec:chacha20_spec //scalar:chacha20_scalar //simd8:chacha20_simd8 //avx2:chacha20_avx2 //poly1305:poly1305 //bench:chacha20_bench
   fi
 }
 

@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "poly1305",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//spec:chacha20_spec",
+    ],
+)
+
+rattle_test(
+    name = "poly1305_test",
+    crate = ":poly1305",
+)
