@@ -1,12 +1,14 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use get_or, length
+from std.List use List
 from std.Path use ◌≡◌
 
 pub from Rattle.chacha20_spec.specs.ChaCha20 use
     little_endian, of_little_endian
 pub from Rattle.chacha20_spec.specs.Poly1305 use
-    CLAMP_HI, CLAMP_LO, CLAMP_MASK, MASK40, MASK42, MASK44, POLY1305_P, clamp_r, eval3, pad16,
-    pad16_len, poly1305_acc, poly1305_block_val, poly1305_finish, poly1305_key_gen, poly1305_mac,
-    poly1305_step, read_s
+    CLAMP_HI, CLAMP_LO, CLAMP_MASK, MASK26, MASK40, MASK42, MASK44, POLY1305_P, clamp_r, eval3,
+    eval5, pad16, pad16_len, poly1305_acc, poly1305_block_val, poly1305_finish, poly1305_key_gen,
+    poly1305_mac, poly1305_step, read_s
 
 -- Model record for the 3-limb radix-2^44 streaming Poly1305 state.
 pub record PolyState : Type 0 where
@@ -40,3 +42,94 @@ ValidPoly st r s acc =
     × (eval3 st.r0 st.r1 st.r2 ≡ r)
     × (st.pad ≡ s)
     × (eval3 st.h0 st.h1 st.h2 % POLY1305_P ≡ acc % POLY1305_P)
+
+-- 4-lane radix-2^26 SIMD accumulator record (each field is a 4-lane `u64x4`).
+pub record Vec5Val : Type 0 where
+  pub v0 : List ℕ
+  pub v1 : List ℕ
+  pub v2 : List ℕ
+  pub v3 : List ℕ
+  pub v4 : List ℕ
+
+abbrev pub lane_eval5 : Vec5Val → ℕ → ℕ
+lane_eval5 v k =
+    eval5 (get_or v.v0 k 0) (get_or v.v1 k 0) (get_or v.v2 k 0) (get_or v.v3 k 0) (get_or v.v4 k 0)
+
+-- Loose per-lane bounds entering `mul5_x4`: all limbs strictly below `2^28` (guaranteeing `< 2^32` for `vpmuludq`).
+abbrev pub Vec5Loose : Vec5Val → Type 0
+Vec5Loose v =
+    (length v.v0 ≡ 4) × (length v.v1 ≡ 4) × (length v.v2 ≡ 4) × (length v.v3 ≡ 4) × (length v.v4 ≡ 4)
+    × ((k : ℕ) → k < 4 →
+        (get_or v.v0 k 0 < 2 ^ 28)
+        × (get_or v.v1 k 0 < 2 ^ 28)
+        × (get_or v.v2 k 0 < 2 ^ 28)
+        × (get_or v.v3 k 0 < 2 ^ 28)
+        × (get_or v.v4 k 0 < 2 ^ 28))
+
+-- Tight per-lane bounds leaving `mul5_x4`: adding any 16-byte block (`< 2^26`) keeps limbs `< 2^28`.
+abbrev pub Vec5Tight : Vec5Val → Type 0
+Vec5Tight v =
+    (length v.v0 ≡ 4) × (length v.v1 ≡ 4) × (length v.v2 ≡ 4) × (length v.v3 ≡ 4) × (length v.v4 ≡ 4)
+    × ((k : ℕ) → k < 4 →
+        (get_or v.v0 k 0 < 2 ^ 26)
+        × (get_or v.v1 k 0 < 2 ^ 26 + 2 ^ 8)
+        × (get_or v.v2 k 0 < 2 ^ 26)
+        × (get_or v.v3 k 0 < 2 ^ 26)
+        × (get_or v.v4 k 0 < 2 ^ 26 + 2 ^ 8))
+
+-- Per-lane validity for a 4-lane radix-2^26 multiplier `(q0..q4, t1..t4)`.
+abbrev pub Key5VecValid : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Key5VecValid q0 q1 q2 q3 q4 t1 t2 t3 t4 =
+    (length q0 ≡ 4) × (length q1 ≡ 4) × (length q2 ≡ 4) × (length q3 ≡ 4) × (length q4 ≡ 4)
+    × (length t1 ≡ 4) × (length t2 ≡ 4) × (length t3 ≡ 4) × (length t4 ≡ 4)
+    × ((k : ℕ) → k < 4 →
+        (get_or q0 k 0 < 2 ^ 26)
+        × (get_or q1 k 0 < 2 ^ 26)
+        × (get_or q2 k 0 < 2 ^ 26)
+        × (get_or q3 k 0 < 2 ^ 26)
+        × (get_or q4 k 0 ≤ 2 ^ 26)
+        × (get_or t1 k 0 ≡ 5 * get_or q1 k 0)
+        × (get_or t2 k 0 ≡ 5 * get_or q2 k 0)
+        × (get_or t3 k 0 ≡ 5 * get_or q3 k 0)
+        × (get_or t4 k 0 ≡ 5 * get_or q4 k 0))
+
+-- Model record for precomputed 4-lane radix-2^26 powers `[r^4, r^4, r^4, r^4]` and `[r^4, r^3, r^2, r^1]`.
+pub record PolyKey4xVal : Type 0 where
+  pub r4_0 : List ℕ
+  pub r4_1 : List ℕ
+  pub r4_2 : List ℕ
+  pub r4_3 : List ℕ
+  pub r4_4 : List ℕ
+  pub s4_1 : List ℕ
+  pub s4_2 : List ℕ
+  pub s4_3 : List ℕ
+  pub s4_4 : List ℕ
+  pub rp_0 : List ℕ
+  pub rp_1 : List ℕ
+  pub rp_2 : List ℕ
+  pub rp_3 : List ℕ
+  pub rp_4 : List ℕ
+  pub sp_1 : List ℕ
+  pub sp_2 : List ℕ
+  pub sp_3 : List ℕ
+  pub sp_4 : List ℕ
+
+abbrev pub key4x_r4_eval : PolyKey4xVal → ℕ → ℕ
+key4x_r4_eval k4 i =
+    eval5 (get_or k4.r4_0 i 0) (get_or k4.r4_1 i 0) (get_or k4.r4_2 i 0)
+      (get_or k4.r4_3 i 0) (get_or k4.r4_4 i 0)
+
+abbrev pub key4x_rp_eval : PolyKey4xVal → ℕ → ℕ
+key4x_rp_eval k4 i =
+    eval5 (get_or k4.rp_0 i 0) (get_or k4.rp_1 i 0) (get_or k4.rp_2 i 0)
+      (get_or k4.rp_3 i 0) (get_or k4.rp_4 i 0)
+
+abbrev pub PolyKey4xValid : PolyKey4xVal → ℕ → Type 0
+PolyKey4xValid k4 r =
+    Key5VecValid k4.r4_0 k4.r4_1 k4.r4_2 k4.r4_3 k4.r4_4 k4.s4_1 k4.s4_2 k4.s4_3 k4.s4_4
+    × Key5VecValid k4.rp_0 k4.rp_1 k4.rp_2 k4.rp_3 k4.rp_4 k4.sp_1 k4.sp_2 k4.sp_3 k4.sp_4
+    × (key4x_rp_eval k4 3 ≡ r)
+    × (key4x_rp_eval k4 2 % POLY1305_P ≡ (r * r) % POLY1305_P)
+    × (key4x_rp_eval k4 1 % POLY1305_P ≡ (key4x_rp_eval k4 2 * r) % POLY1305_P)
+    × (key4x_rp_eval k4 0 % POLY1305_P ≡ (key4x_rp_eval k4 1 * r) % POLY1305_P)
+    × ((i : ℕ) → i < 4 → key4x_r4_eval k4 i ≡ key4x_rp_eval k4 0)

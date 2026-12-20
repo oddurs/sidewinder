@@ -1,14 +1,31 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.chacha20_spec.specs.Poly1305 use POLY1305_P, eval3, poly1305_acc
 from Rattle.poly1305.crate.given use
-    ct_eq_16-given, poly1305_update_blocks-given, poly1305_update_padded-given,
-    poly1305_update_partial-given
-from Rattle.poly1305.specs use LimbsValid
+    ct_eq_16-given, poly1305_update_blocks-given, poly1305_update_blocks_4x-given,
+    poly1305_update_padded-given, poly1305_update_partial-given
+from Rattle.poly1305.specs use LimbsValid, Vec5Loose, key4x_rp_eval, lane_eval5
 from native.List use get_or, length, take
 from std.Path use ◌≡◌
+
+abbrev pub poly1305_update_blocks_4x {𝓁} : poly1305_update_blocks_4x-given {𝓁, _}
+poly1305_update_blocks_4x = record {
+  blocks4 = λ now.
+      Vec5Loose now.h
+      × (64 ≤ now.off)
+      × (now.off ≤ now.len)
+      × (now.off % 64 ≡ 0)
+      × ((lane_eval5 now.h 0 * key4x_rp_eval now.args.k4.now 0
+          + lane_eval5 now.h 1 * key4x_rp_eval now.args.k4.now 1
+          + lane_eval5 now.h 2 * key4x_rp_eval now.args.k4.now 2
+          + lane_eval5 now.h 3 * key4x_rp_eval now.args.k4.now 3) % POLY1305_P
+         ≡ poly1305_acc (eval3 now.args.st.old.r0 now.args.st.old.r1 now.args.st.old.r2)
+             (eval3 now.args.st.old.h0 now.args.st.old.h1 now.args.st.old.h2 % POLY1305_P)
+             (take now.off now.args.data.now));
+  blocks4-measure = λ now. now.len - now.off;
+}
 
 abbrev pub poly1305_update_blocks {𝓁} : poly1305_update_blocks-given {𝓁, _}
 poly1305_update_blocks = record {
