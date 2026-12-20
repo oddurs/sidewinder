@@ -259,9 +259,64 @@ int main(int argc, char **argv) {
         EVP_EncryptUpdate(ctx, buf, &outl, buf, (int)buf_sz);
     }
     double t5 = now_sec();
-    EVP_CIPHER_CTX_free(ctx);
     printf("OpenSSL EVP:     %6.2f GiB/s (%.3fs for %d MiB)\n",
            ((double)iters / 1024.0) / (t5 - t4), t5 - t4, iters);
+
+    /* OpenSSL EVP_chacha20_poly1305 seal and verify-then-decrypt open (200 MiB). */
+    const uint8_t aad[12] = {
+        0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3,
+        0xc4, 0xc5, 0xc6, 0xc7
+    };
+    uint8_t tag[16], tag0[16], tag1[16];
+    int finl = 0;
+    uint8_t sink = 0;
+
+    memset(buf, 0x42, buf_sz);
+    double t6 = now_sec();
+    for (int i = 0; i < iters; i++) {
+        EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce);
+        EVP_EncryptUpdate(ctx, NULL, &outl, aad, (int)sizeof(aad));
+        EVP_EncryptUpdate(ctx, buf, &outl, buf, (int)buf_sz);
+        EVP_EncryptFinal_ex(ctx, buf + outl, &finl);
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag);
+        sink ^= tag[0];
+    }
+    double t7 = now_sec();
+    printf("OpenSSL AEAD s:  %6.2f GiB/s (%.3fs for %d MiB, sink=%02x)\n",
+           ((double)iters / 1024.0) / (t7 - t6), t7 - t6, iters, sink);
+
+    /* Precompute alternating tags for B0 and B1 = E(B0) so every open verifies and decrypts. */
+    memset(buf, 0x42, buf_sz);
+    EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce);
+    EVP_EncryptUpdate(ctx, NULL, &outl, aad, (int)sizeof(aad));
+    EVP_EncryptUpdate(ctx, buf, &outl, buf, (int)buf_sz);
+    EVP_EncryptFinal_ex(ctx, buf + outl, &finl);
+    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag1);
+
+    EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce);
+    EVP_EncryptUpdate(ctx, NULL, &outl, aad, (int)sizeof(aad));
+    EVP_EncryptUpdate(ctx, buf, &outl, buf, (int)buf_sz);
+    EVP_EncryptFinal_ex(ctx, buf + outl, &finl);
+    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, tag0);
+
+    double t8 = now_sec();
+    for (int i = 0; i < iters; i++) {
+        uint8_t *cur_tag = (i & 1) ? tag1 : tag0;
+        EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce);
+        EVP_DecryptUpdate(ctx, NULL, &outl, aad, (int)sizeof(aad));
+        EVP_DecryptUpdate(ctx, buf, &outl, buf, (int)buf_sz);
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, cur_tag);
+        if (EVP_DecryptFinal_ex(ctx, buf + outl, &finl) != 1) {
+            fprintf(stderr, "OpenSSL AEAD open verification failed at iter %d\n", i);
+            EVP_CIPHER_CTX_free(ctx);
+            free(buf);
+            return 1;
+        }
+    }
+    double t9 = now_sec();
+    EVP_CIPHER_CTX_free(ctx);
+    printf("OpenSSL AEAD o:  %6.2f GiB/s (%.3fs for %d MiB)\n",
+           ((double)iters / 1024.0) / (t9 - t8), t9 - t8, iters);
 #endif
 
     free(buf);

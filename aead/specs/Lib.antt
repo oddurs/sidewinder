@@ -1,0 +1,7 @@
+pub from Rattle.chacha20_spec.specs.Aead use
+    IsAeadOpen, IsAeadSeal, aead_mac_data, aead_mac_stream_eq, aead_open_of_seal,
+    aead_open_rejects_forged, aead_seal, aead_tag
+pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, little_endian
+pub from Rattle.chacha20_spec.specs.Poly1305 use
+    POLY1305_P, clamp_r, eval3, pad16, poly1305_acc, poly1305_acc_mod, poly1305_finish,
+    poly1305_key_gen, poly1305_mac, poly1305_step, read_s

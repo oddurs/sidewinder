@@ -5,7 +5,9 @@ rattle_binary(
     o3 = True,
     whole_program = True,
     deps = [
+        "//aead:chacha20_poly1305_aead",
         "//avx2:chacha20_avx2",
+        "//poly1305:poly1305",
         "//scalar:chacha20_scalar",
         "//simd8:chacha20_simd8",
         "//spec:chacha20_spec",

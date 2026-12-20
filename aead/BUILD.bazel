@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "chacha20_poly1305_aead",
+    srcs = ["src/lib.rt"],
+    proofs = glob(["proofs/**/*.antt"]),
+    specs = glob(["specs/**/*.antt"]),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//avx2:chacha20_avx2",
+        "//poly1305:poly1305",
+        "//scalar:chacha20_scalar",
+        "//spec:chacha20_spec",
+    ],
+)
+
+rattle_test(
+    name = "chacha20_poly1305_aead_test",
+    crate = ":chacha20_poly1305_aead",
+)

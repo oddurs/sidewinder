@@ -1,0 +1,106 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.chacha20_poly1305_aead.crate.needs use
+    compute_aead_tag-returns-goal, seal_in_place-returns-goal
+from Rattle.chacha20_spec.specs.Aead use aead_mac_data, aead_mac_stream_eq
+from Rattle.chacha20_spec.specs.ChaCha20 use little_endian
+from Rattle.chacha20_spec.specs.Poly1305 use
+    POLY1305_P, clamp_r, eval3, pad16, poly1305_acc, poly1305_finish, poly1305_mac, poly1305_step,
+    read_s
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length, lengths
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
+elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+
+pub compute_aead_tag-returns {𝓁} : compute_aead_tag-returns-goal {𝓁}
+compute_aead_tag-returns known =
+    let otk = known.args.otk.now in
+    let aad = known.args.aad.now in
+    let ct = known.args.ct.now in
+    let r = clamp_r otk in
+    let s = read_s otk in
+    let (_, init_r, init_s, init_h) = known.poly1305_init-st.ensures.value in
+    let (_, r0_1, r1_1, r2_1, _, _, pad_1, acc_1) = known.poly1305_update_padded.ensures.value in
+    let (_, r0_2, r1_2, r2_2, _, _, pad_2, acc_2) = known.poly1305_update_padded-2.ensures.value in
+    let (_, _, _, _, _, _, pad_3, acc_3) = known.poly1305_update_block.ensures.value in
+    let r_after_1 :
+          eval3 known.borrow-poly1305_update_padded.new.r0
+            known.borrow-poly1305_update_padded.new.r1
+            known.borrow-poly1305_update_padded.new.r2 ≡ r =
+      (λ t. eval3 (r0_1 t) (r1_1 t) (r2_1 t)) ∙ init_r in
+    let r_after_2 :
+          eval3 known.borrow-poly1305_update_padded-2.new.r0
+            known.borrow-poly1305_update_padded-2.new.r1
+            known.borrow-poly1305_update_padded-2.new.r2 ≡ r =
+      (λ t. eval3 (r0_2 t) (r1_2 t) (r2_2 t)) ∙ r_after_1 in
+    let h_after_1 :
+          eval3 known.borrow-poly1305_update_padded.new.h0
+            known.borrow-poly1305_update_padded.new.h1
+            known.borrow-poly1305_update_padded.new.h2 % POLY1305_P
+          ≡ poly1305_acc r 0 (aad ++ pad16 aad) =
+      acc_1 ∙ (λ t. poly1305_acc (init_r t) (init_h t) (aad ++ pad16 aad)) in
+    let h_after_2 :
+          eval3 known.borrow-poly1305_update_padded-2.new.h0
+            known.borrow-poly1305_update_padded-2.new.h1
+            known.borrow-poly1305_update_padded-2.new.h2 % POLY1305_P
+          ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad)) (ct ++ pad16 ct) =
+      acc_2 ∙ (λ t. poly1305_acc (r_after_1 t) (h_after_1 t) (ct ++ pad16 ct)) in
+    let a_eq : known.to_le_bytes-a.result ≡ little_endian 8 (length aad) =
+      known.to_le_bytes-a.ensures.value ∙ ap (little_endian 8) known.len.ensures.value in
+    let c_eq : known.to_le_bytes-c.result ≡ little_endian 8 (length ct) =
+      known.to_le_bytes-c.ensures.value ∙ ap (little_endian 8) known.len-2.ensures.value in
+    let a0 = elem_eq_get_or _ 0 _ known.element-a.is ∙ ap (λ xs. get_or xs 0 0) a_eq in
+    let a1 = elem_eq_get_or _ 1 _ known.element-a-2.is ∙ ap (λ xs. get_or xs 1 0) a_eq in
+    let a2 = elem_eq_get_or _ 2 _ known.element-a-3.is ∙ ap (λ xs. get_or xs 2 0) a_eq in
+    let a3 = elem_eq_get_or _ 3 _ known.element-a-4.is ∙ ap (λ xs. get_or xs 3 0) a_eq in
+    let a4 = elem_eq_get_or _ 4 _ known.element-a-5.is ∙ ap (λ xs. get_or xs 4 0) a_eq in
+    let a5 = elem_eq_get_or _ 5 _ known.element-a-6.is ∙ ap (λ xs. get_or xs 5 0) a_eq in
+    let a6 = elem_eq_get_or _ 6 _ known.element-a-7.is ∙ ap (λ xs. get_or xs 6 0) a_eq in
+    let a7 = elem_eq_get_or _ 7 _ known.element-a-8.is ∙ ap (λ xs. get_or xs 7 0) a_eq in
+    let c0 = elem_eq_get_or _ 0 _ known.element-c.is ∙ ap (λ xs. get_or xs 0 0) c_eq in
+    let c1 = elem_eq_get_or _ 1 _ known.element-c-2.is ∙ ap (λ xs. get_or xs 1 0) c_eq in
+    let c2 = elem_eq_get_or _ 2 _ known.element-c-3.is ∙ ap (λ xs. get_or xs 2 0) c_eq in
+    let c3 = elem_eq_get_or _ 3 _ known.element-c-4.is ∙ ap (λ xs. get_or xs 3 0) c_eq in
+    let c4 = elem_eq_get_or _ 4 _ known.element-c-5.is ∙ ap (λ xs. get_or xs 4 0) c_eq in
+    let c5 = elem_eq_get_or _ 5 _ known.element-c-6.is ∙ ap (λ xs. get_or xs 5 0) c_eq in
+    let c6 = elem_eq_get_or _ 6 _ known.element-c-7.is ∙ ap (λ xs. get_or xs 6 0) c_eq in
+    let c7 = elem_eq_get_or _ 7 _ known.element-c-8.is ∙ ap (λ xs. get_or xs 7 0) c_eq in
+    let blk_eq :
+          [ known.element-a.value, known.element-a-2.value, known.element-a-3.value,
+            known.element-a-4.value, known.element-a-5.value, known.element-a-6.value,
+            known.element-a-7.value, known.element-a-8.value,
+            known.element-c.value, known.element-c-2.value, known.element-c-3.value,
+            known.element-c-4.value, known.element-c-5.value, known.element-c-6.value,
+            known.element-c-7.value, known.element-c-8.value ]
+          ≡ little_endian 8 (length aad) ++ little_endian 8 (length ct) =
+      λ t. [ a0 t, a1 t, a2 t, a3 t, a4 t, a5 t, a6 t, a7 t,
+             c0 t, c1 t, c2 t, c3 t, c4 t, c5 t, c6 t, c7 t ] in
+    let h_final :
+          eval3 known.borrow-poly1305_update_block.new.h0
+            known.borrow-poly1305_update_block.new.h1
+            known.borrow-poly1305_update_block.new.h2 % POLY1305_P
+          ≡ poly1305_acc r 0 (aead_mac_data aad ct) =
+      acc_3
+      ∙ (λ t. poly1305_step (r_after_2 t) (h_after_2 t) (blk_eq t))
+      ∙ aead_mac_stream_eq r aad ct in
+    let pad_final : known.borrow-poly1305_update_block.new.pad ≡ s =
+      pad_3 ∙ pad_2 ∙ pad_1 ∙ init_s in
+    known.poly1305_finalize.ensures.value
+    ∙ (λ t. poly1305_finish (h_final t) (pad_final t))
+
+pub seal_in_place-returns {𝓁} : seal_in_place-returns-goal {𝓁}
+seal_in_place-returns known =
+    rw known.end-data
+      ( known.chacha20_xor.ensures.value
+      , known.compute_aead_tag.ensures.value
+        ∙ ap (λ k. poly1305_mac k (aead_mac_data known.args.aad.now known.borrow-chacha20_xor.new))
+            known.poly1305_key_gen-otk.ensures.value )

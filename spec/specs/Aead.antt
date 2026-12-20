@@ -1,0 +1,100 @@
+-- RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 specification, streaming Poly1305 composition,
+-- and universal round-trip / forgery-rejection theorems.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, chacha20_xor, keystream_byte, little_endian
+from Rattle.chacha20_spec.specs.Poly1305 use
+    pad16, pad16_len, poly1305_acc, poly1305_acc_append, poly1305_acc_single, poly1305_key_gen,
+    poly1305_mac, poly1305_step
+from native.Bits use bit_xor_cancel_right
+from native.List use ext_get_or, get_or, length, length-append, length-replicate
+from std.Bool use Bool, false, true
+from std.List use List, ◌++◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 specification
+
+-- RFC 8439 §2.8 MAC input:
+--   AAD || pad16(AAD) || ciphertext || pad16(ciphertext) || le64(|AAD|) || le64(|ciphertext|).
+abbrev pub aead_mac_data : List ℕ → List ℕ → List ℕ
+aead_mac_data aad ct =
+    (aad ++ pad16 aad)
+    ++ ((ct ++ pad16 ct)
+        ++ (little_endian 8 (length aad) ++ little_endian 8 (length ct)))
+
+-- RFC 8439 §2.8 16-byte Poly1305 authentication tag over AAD and ciphertext.
+abbrev pub aead_tag : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+aead_tag key nonce aad ct =
+    poly1305_mac (poly1305_key_gen key nonce) (aead_mac_data aad ct)
+
+-- Pure functional RFC 8439 §2.8 AEAD seal returning (ciphertext, tag).
+abbrev pub aead_seal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ × List ℕ
+aead_seal key nonce aad pt =
+    let ct = chacha20_xor key 1 nonce pt in
+    (ct, aead_tag key nonce aad ct)
+
+-- Relational contract for in-place AEAD seal.
+abbrev pub IsAeadSeal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsAeadSeal key nonce aad pt ct tag =
+    IsChaCha20Xor key 1 nonce pt ct × (tag ≡ aead_tag key nonce aad ct)
+
+-- Relational contract for in-place verify-then-decrypt AEAD open:
+--   * valid tag  => returns true and decrypts ciphertext with ChaCha20 (counter 1)
+--   * forged tag => returns false and leaves caller buffer untouched
+abbrev pub IsAeadOpen : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Bool → Type 0
+IsAeadOpen key nonce aad ct tag out ok =
+    (tag ≡ aead_tag key nonce aad ct → (ok ≡ true) × IsChaCha20Xor key 1 nonce ct out)
+    × (ok ≡ true → (tag ≡ aead_tag key nonce aad ct) × IsChaCha20Xor key 1 nonce ct out)
+    × ((tag ≡ aead_tag key nonce aad ct → ⊥) → (ok ≡ false) × (out ≡ ct))
+
+-- ## 2. Streaming Poly1305 decomposition for RFC 8439 §2.8
+
+pub length_padded_mod16 : (xs : List ℕ) → length (xs ++ pad16 xs) % 16 ≡ 0
+length_padded_mod16 xs =
+    let hl : length (xs ++ pad16 xs) ≡ length xs + pad16_len (length xs) =
+      length-append xs (pad16 xs)
+      ∙ ap (λ n. length xs + n) (length-replicate (pad16_len (length xs)) 0) in
+    ap (λ n. n % 16) hl ∙ omega
+
+pub aead_mac_stream_eq : (r : ℕ) (aad ct : List ℕ)
+    → let len_blk = little_endian 8 (length aad) ++ little_endian 8 (length ct) in
+      let acc_aad = poly1305_acc r 0 (aad ++ pad16 aad) in
+      let acc_ct = poly1305_acc r acc_aad (ct ++ pad16 ct) in
+      poly1305_step r acc_ct len_blk ≡ poly1305_acc r 0 (aead_mac_data aad ct)
+aead_mac_stream_eq r aad ct =
+    let len_blk = little_endian 8 (length aad) ++ little_endian 8 (length ct) in
+    let acc_aad = poly1305_acc r 0 (aad ++ pad16 aad) in
+    let acc_ct = poly1305_acc r acc_aad (ct ++ pad16 ct) in
+    sym (poly1305_acc_single r acc_ct len_blk omega omega)
+    ∙ sym (poly1305_acc_append r acc_aad (ct ++ pad16 ct) len_blk (length_padded_mod16 ct))
+    ∙ sym (poly1305_acc_append r 0 (aad ++ pad16 aad) ((ct ++ pad16 ct) ++ len_blk) (length_padded_mod16 aad))
+
+-- ## 3. Universal AEAD round-trip and forgery-rejection theorems
+
+-- Opening any sealed ciphertext with the same key, nonce, AAD, and tag always succeeds and
+-- recovers the exact original plaintext for any message length.
+pub aead_open_of_seal : (key nonce aad pt ct tag out : List ℕ) (ok : Bool)
+    → IsAeadSeal key nonce aad pt ct tag
+    → IsAeadOpen key nonce aad ct tag out ok
+    → (ok ≡ true) × (out ≡ pt)
+aead_open_of_seal key nonce aad pt ct tag out ok (h_enc, h_tag) (h_valid, _, _) =
+    let (h_ok, h_dec) = h_valid h_tag in
+    let (len_ct, get_ct) = h_enc in
+    let (len_out, get_out) = h_dec in
+    let len_eq : length out ≡ length pt = len_out ∙ len_ct in
+    let out_eq_pt : out ≡ pt =
+      ext_get_or 0 out pt len_eq (λ i hi.
+        let hi_pt : i < length pt = omega only (hi, len_eq) in
+        let hi_ct : i < length ct = omega only (hi, len_out) in
+        get_out i hi_ct
+        ∙ ap (λ b. bit_xor b (keystream_byte key 1 nonce i)) (get_ct i hi_pt)
+        ∙ bit_xor_cancel_right (get_or pt i 0) (keystream_byte key 1 nonce i)) in
+    (h_ok, out_eq_pt)
+
+-- Opening with any tag that differs from the RFC 8439 §2.8 tag rejects and preserves the buffer.
+pub aead_open_rejects_forged : (key nonce aad ct tag out : List ℕ) (ok : Bool)
+    → (tag ≡ aead_tag key nonce aad ct → ⊥)
+    → IsAeadOpen key nonce aad ct tag out ok
+    → (ok ≡ false) × (out ≡ ct)
+aead_open_rejects_forged _ _ _ _ _ _ _ h_forged (_, _, h_rej) = h_rej h_forged
