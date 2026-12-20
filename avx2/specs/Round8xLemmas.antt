@@ -24,6 +24,7 @@ from RattleAssembly.Proofs.Running use
     Block, Contents, Job, areas_in, stored, with_area, within
 from RattleAssembly.State use Registers, joined, lane, rsi, set_vector, size32, size64
 from RattleAssembly.Vector use bits256
+from native.Bool use eqb-eq-true_iff
 from native.Nat use mod-eq_of_lt
 from std.Bool use true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -34,12 +35,15 @@ from std.Path use ap, refl, ◌∙◌, ◌≡◌
 -- With `rsi = (rsp0 - 1024) + 8 * base_idx` (`base_idx + 84 ≤ 128`), 32-byte slot `slot` (0..20)
 -- sits at `[rsi + 32 * slot]`, which is 4 consecutive u64 elements at `base_idx + 4 * slot + (0..3)`.
 
-abbrev pub FrameArea : Job → ℕ → ℕ → Type 0
-FrameArea it rsp0 base_idx =
-    (area_at (areas_in it) 3 ≡ area (rsp0 - 1024) size64 128 true)
+abbrev pub FrameAreaAt : ℕ → Job → ℕ → ℕ → Type 0
+FrameAreaAt fa it rsp0 base_idx =
+    (area_at (areas_in it) fa ≡ area (rsp0 - 1024) size64 128 true)
     × 1024 ≤ rsp0
     × rsp0 < 2 ^ 64
     × base_idx + 84 ≤ 128
+
+abbrev pub FrameArea : Job → ℕ → ℕ → Type 0
+FrameArea = FrameAreaAt 3
 
 abbrev pub FrameSlot : ℕ → (ℕ → ℕ) → (slot val : ℕ) → Type 0
 FrameSlot base_idx f slot val =
@@ -85,7 +89,73 @@ store_frame_slot_other base_idx f slot other val w neq hother k hk =
       unfold stored in (grind_qf only hne) in
     keep ∙ hother k hk
 
+pub store_frame_u64_other : (base_idx : ℕ) (f : ℕ → ℕ) (slot idx val : ℕ)
+    → (idx < base_idx + 4 * slot ⊎ base_idx + 4 * slot + 4 ≤ idx)
+    → stored size64 (base_idx + 4 * slot) 4 val f idx ≡ f idx
+unfolding stored
+store_frame_u64_other base_idx f slot idx val hne = grind_qf only hne
+
 -- Reusable `Block` combinators for stack-frame instructions at `[rsi + 32 * slot]`.
+
+pub block_store_slot_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot r : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → slot ≤ 20
+    → Block it rest s (with_area fa (stored size64 (base_idx + 4 * slot) 4 (s.vector r) (c fa)) c)
+    → Block it (vmovdqu (at m_rsi (32 * slot)) (vector bits256 r) ∷ rest) s c
+block_store_slot_at fa it rsp0 base_idx slot r rest s c hf hrsi hslot next =
+    within fa (base_idx + 4 * slot)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 next)
+
+pub block_load_slot_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → slot ≤ 20
+    → FrameSlot base_idx (c fa) slot val
+    → val < 2 ^ 256
+    → Block it rest (set_vector r val s) c
+    → Block it (vmovdqu (vector bits256 r) (at m_rsi (32 * slot)) ∷ rest) s c
+block_load_slot_at fa it rsp0 base_idx slot r val rest s c hf hrsi hslot hval hlt next =
+    let eq_ld = load_frame_slot base_idx (c fa) slot val hval hlt in
+    within fa (base_idx + 4 * slot)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 (rw eq_ld next))
+
+pub block_vpshufb_slot_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot r val : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → slot ≤ 20
+    → FrameSlot base_idx (c fa) slot val
+    → val < 2 ^ 256
+    → Block it rest (set_vector r (v_shufb (s.vector r) val) s) c
+    → Block it (vpshufb (vector bits256 r) (vector bits256 r) (at m_rsi (32 * slot)) ∷ rest) s c
+block_vpshufb_slot_at fa it rsp0 base_idx slot r val rest s c hf hrsi hslot hval hlt next =
+    let eq_ld = load_frame_slot base_idx (c fa) slot val hval hlt in
+    within fa (base_idx + 4 * slot)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 (rw eq_ld next))
+
+pub block_vpaddd_slot_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot r val : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → slot ≤ 20
+    → FrameSlot base_idx (c fa) slot val
+    → val < 2 ^ 256
+    → Block it rest (set_vector r (v_add (s.vector r) val) s) c
+    → Block it (vpaddd (vector bits256 r) (vector bits256 r) (at m_rsi (32 * slot)) ∷ rest) s c
+block_vpaddd_slot_at fa it rsp0 base_idx slot r val rest s c hf hrsi hslot hval hlt next =
+    let eq_ld = load_frame_slot base_idx (c fa) slot val hval hlt in
+    within fa (base_idx + 4 * slot)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 (rw eq_ld next))
+
+pub with_area_same : (fa : ℕ) (f : ℕ → ℕ) (c : Contents) → with_area fa f c fa ≡ f
+with_area_same fa f c = rw ((eqb-eq-true_iff fa fa).1 refl) refl
 
 pub block_store_slot : (it : Job) (rsp0 base_idx slot r : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents)
@@ -94,10 +164,7 @@ pub block_store_slot : (it : Job) (rsp0 base_idx slot r : ℕ) (rest : List Inst
     → slot ≤ 20
     → Block it rest s (with_area 3 (stored size64 (base_idx + 4 * slot) 4 (s.vector r) (c 3)) c)
     → Block it (vmovdqu (at m_rsi (32 * slot)) (vector bits256 r) ∷ rest) s c
-block_store_slot it rsp0 base_idx slot r rest s c hf hrsi hslot next =
-    within 3 (base_idx + 4 * slot)
-      (rw hf.0 (rw hrsi omega, omega, refl))
-      (rw hf.0 next)
+block_store_slot = block_store_slot_at 3
 
 pub block_load_slot : (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents)
@@ -108,11 +175,7 @@ pub block_load_slot : (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List I
     → val < 2 ^ 256
     → Block it rest (set_vector r val s) c
     → Block it (vmovdqu (vector bits256 r) (at m_rsi (32 * slot)) ∷ rest) s c
-block_load_slot it rsp0 base_idx slot r val rest s c hf hrsi hslot hval hlt next =
-    let eq_ld = load_frame_slot base_idx (c 3) slot val hval hlt in
-    within 3 (base_idx + 4 * slot)
-      (rw hf.0 (rw hrsi omega, omega, refl))
-      (rw hf.0 (rw eq_ld next))
+block_load_slot = block_load_slot_at 3
 
 pub block_vpshufb_slot : (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents)
@@ -123,11 +186,7 @@ pub block_vpshufb_slot : (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : Lis
     → val < 2 ^ 256
     → Block it rest (set_vector r (v_shufb (s.vector r) val) s) c
     → Block it (vpshufb (vector bits256 r) (vector bits256 r) (at m_rsi (32 * slot)) ∷ rest) s c
-block_vpshufb_slot it rsp0 base_idx slot r val rest s c hf hrsi hslot hval hlt next =
-    let eq_ld = load_frame_slot base_idx (c 3) slot val hval hlt in
-    within 3 (base_idx + 4 * slot)
-      (rw hf.0 (rw hrsi omega, omega, refl))
-      (rw hf.0 (rw eq_ld next))
+block_vpshufb_slot = block_vpshufb_slot_at 3
 
 pub block_vpaddd_slot : (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents)
@@ -138,11 +197,7 @@ pub block_vpaddd_slot : (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List
     → val < 2 ^ 256
     → Block it rest (set_vector r (v_add (s.vector r) val) s) c
     → Block it (vpaddd (vector bits256 r) (vector bits256 r) (at m_rsi (32 * slot)) ∷ rest) s c
-block_vpaddd_slot it rsp0 base_idx slot r val rest s c hf hrsi hslot hval hlt next =
-    let eq_ld = load_frame_slot base_idx (c 3) slot val hval hlt in
-    within 3 (base_idx + 4 * slot)
-      (rw hf.0 (rw hrsi omega, omega, refl))
-      (rw hf.0 (rw eq_ld next))
+block_vpaddd_slot = block_vpaddd_slot_at 3
 
 -- ## 2. Vertical 8-block state predicate
 
@@ -203,23 +258,24 @@ qr_vert_lane va vb vc vd a b c d k hk ha hb hc hd =
 
 -- ## 3. Column round on `Block`
 
-pub block_col_round_8x : (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
+pub block_col_round_8x_at : (fa : ℕ) (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents) (ws : ℕ → Words)
-    → FrameArea it rsp0 base_idx
+    → FrameAreaAt fa it rsp0 base_idx
     → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
-    → FrameSlot base_idx (c 3) 1 rot16_val
-    → FrameSlot base_idx (c 3) 2 rot8_val
+    → FrameSlot base_idx (c fa) 1 rot16_val
+    → FrameSlot base_idx (c fa) 2 rot8_val
     → HasVert s ws
     → ((s' : Registers) (c' : Contents)
         → HasVert s' (λ k. column_round (ws k))
         → s'.general ≡ s.general
         → s'.flags ≡ s.flags
-        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((a : ℕ) → (a ≡ fa → ⊥) → c' a ≡ c a)
         → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
-            → FrameSlot base_idx (c 3) slot w → FrameSlot base_idx (c' 3) slot w)
+            → FrameSlot base_idx (c fa) slot w → FrameSlot base_idx (c' fa) slot w)
+        → ((idx : ℕ) → base_idx + 84 ≤ idx → c' fa idx ≡ c fa idx)
         → Block it rest s' c')
     → Block it (col_round_8x_code ++ rest) s c
-block_col_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
+block_col_round_8x_at fa it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
     let step2 = half_step_8x_code 64 7 25 4 8 12 5 9 13 6 10 14 7 11 15 ++ rest in
     let p2_ld1 = vmovdqu ymm1 (at m_rsi 640) ∷ rest in
     let p2_addb1 = vpaddd (vector bits256 5) (vector bits256 5) ymm1 ∷ p2_ld1 in
@@ -240,56 +296,73 @@ block_col_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
     let p1_c2 = hr_c2 12 13 10 14 11 15 ++ [ vpshufb (vector bits256 12) (vector bits256 12) (at m_rsi 32) ] ++ p1_sh1 in
     let p1_sh3 = vpshufb (vector bits256 15) (vector bits256 15) (at m_rsi 32) ∷ p1_c2 in
     let s1 = step_pure (hr_c1 4 5 6 14 7 15) s in
-    block_vpshufb_slot it rsp0 base_idx 1 14 rot16_val p1_sh3 s1 c hf hrsi omega hm16 rot16_val_lt (
+    block_vpshufb_slot_at fa it rsp0 base_idx 1 14 rot16_val p1_sh3 s1 c hf hrsi omega hm16 rot16_val_lt (
       let s2 = set_vector 14 (v_shufb (s1.vector 14) rot16_val) s1 in
-      block_vpshufb_slot it rsp0 base_idx 1 15 rot16_val p1_c2 s2 c hf hrsi omega hm16 rot16_val_lt (
+      block_vpshufb_slot_at fa it rsp0 base_idx 1 15 rot16_val p1_c2 s2 c hf hrsi omega hm16 rot16_val_lt (
         let s3 = step_pure (hr_c2 12 13 10 14 11 15) (set_vector 15 (v_shufb (s2.vector 15) rot16_val) s2) in
-        block_vpshufb_slot it rsp0 base_idx 1 12 rot16_val p1_sh1 s3 c hf hrsi omega hm16 rot16_val_lt (
+        block_vpshufb_slot_at fa it rsp0 base_idx 1 12 rot16_val p1_sh1 s3 c hf hrsi omega hm16 rot16_val_lt (
           let s4 = set_vector 12 (v_shufb (s3.vector 12) rot16_val) s3 in
-          block_vpshufb_slot it rsp0 base_idx 1 13 rot16_val p1_sp0 s4 c hf hrsi omega hm16 rot16_val_lt (
+          block_vpshufb_slot_at fa it rsp0 base_idx 1 13 rot16_val p1_sp0 s4 c hf hrsi omega hm16 rot16_val_lt (
             let s5 = set_vector 13 (v_shufb (s4.vector 13) rot16_val) s4 in
-            let c1a = with_area 3 (stored size64 (base_idx + 4 * 0) 4 (s5.vector 0) (c 3)) c in
-            let c1 = with_area 3 (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) (c1a 3)) c1a in
-            let hm8_1 : FrameSlot base_idx (c1 3) 2 rot8_val =
-              store_frame_slot_other base_idx (c1a 3) 20 2 (s5.vector 1) rot8_val omega
-                (store_frame_slot_other base_idx (c 3) 0 2 (s5.vector 0) rot8_val omega hm8) in
-            let hs0_1 : FrameSlot base_idx (c1 3) 0 (s5.vector 0) =
-              store_frame_slot_other base_idx (c1a 3) 20 0 (s5.vector 1) (s5.vector 0) omega
-                (store_frame_slot_same base_idx (c 3) 0 (s5.vector 0)) in
-            let hs1_1 : FrameSlot base_idx (c1 3) 20 (s5.vector 1) =
-              store_frame_slot_same base_idx (c1a 3) 20 (s5.vector 1) in
+            let f1a = stored size64 (base_idx + 4 * 0) 4 (s5.vector 0) (c fa) in
+            let c1a = with_area fa f1a c in
+            let e1a : c1a fa ≡ f1a = with_area_same fa f1a c in
+            let f1 = stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) f1a in
+            let c1 = with_area fa (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) (c1a fa)) c1a in
+            let e1 : c1 fa ≡ f1 =
+              with_area_same fa (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) (c1a fa)) c1a
+              ∙ ap (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1)) e1a in
+            let hm8_1 : FrameSlot base_idx (c1 fa) 2 rot8_val =
+              rw e1
+                (store_frame_slot_other base_idx f1a 20 2 (s5.vector 1) rot8_val omega
+                  (store_frame_slot_other base_idx (c fa) 0 2 (s5.vector 0) rot8_val omega hm8)) in
+            let hs0_1 : FrameSlot base_idx (c1 fa) 0 (s5.vector 0) =
+              rw e1
+                (store_frame_slot_other base_idx f1a 20 0 (s5.vector 1) (s5.vector 0) omega
+                  (store_frame_slot_same base_idx (c fa) 0 (s5.vector 0))) in
+            let hs1_1 : FrameSlot base_idx (c1 fa) 20 (s5.vector 1) =
+              rw e1 (store_frame_slot_same base_idx f1a 20 (s5.vector 1)) in
             let s5_0_lt : s5.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
             let s5_1_lt : s5.vector 1 < 2 ^ 256 = joined-lt size32 8 _ in
-            block_store_slot it rsp0 base_idx 0 0 p1_sp1 s5 c hf hrsi omega (
-              block_store_slot it rsp0 base_idx 20 1 p1_c3 s5 c1a hf hrsi omega (
+            block_store_slot_at fa it rsp0 base_idx 0 0 p1_sp1 s5 c hf hrsi omega (
+              block_store_slot_at fa it rsp0 base_idx 20 1 p1_c3 s5 c1a hf hrsi omega (
                 let s6 = step_pure (hr_c3 12 20 4 8 12 5 9 13 6 10 7 11) s5 in
-                block_load_slot it rsp0 base_idx 0 0 (s5.vector 0) p1_addb1 s6 c1 hf hrsi omega hs0_1 s5_0_lt (
+                block_load_slot_at fa it rsp0 base_idx 0 0 (s5.vector 0) p1_addb1 s6 c1 hf hrsi omega hs0_1 s5_0_lt (
                   let s6b = step_pure [ vpaddd (vector bits256 5) (vector bits256 5) ymm1 ] (set_vector 0 (s5.vector 0) s6) in
-                  block_load_slot it rsp0 base_idx 20 1 (s5.vector 1) step2 s6b c1 hf hrsi omega hs1_1 s5_1_lt (
+                  block_load_slot_at fa it rsp0 base_idx 20 1 (s5.vector 1) step2 s6b c1 hf hrsi omega hs1_1 s5_1_lt (
                     let s7 = step_pure (hr_c1 4 5 6 14 7 15) (set_vector 1 (s5.vector 1) s6b) in
-                    block_vpshufb_slot it rsp0 base_idx 2 14 rot8_val p2_sh3 s7 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                    block_vpshufb_slot_at fa it rsp0 base_idx 2 14 rot8_val p2_sh3 s7 c1 hf hrsi omega hm8_1 rot8_val_lt (
                       let s8 = set_vector 14 (v_shufb (s7.vector 14) rot8_val) s7 in
-                      block_vpshufb_slot it rsp0 base_idx 2 15 rot8_val p2_c2 s8 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                      block_vpshufb_slot_at fa it rsp0 base_idx 2 15 rot8_val p2_c2 s8 c1 hf hrsi omega hm8_1 rot8_val_lt (
                         let s9 = step_pure (hr_c2 12 13 10 14 11 15) (set_vector 15 (v_shufb (s8.vector 15) rot8_val) s8) in
-                        block_vpshufb_slot it rsp0 base_idx 2 12 rot8_val p2_sh1 s9 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                        block_vpshufb_slot_at fa it rsp0 base_idx 2 12 rot8_val p2_sh1 s9 c1 hf hrsi omega hm8_1 rot8_val_lt (
                           let s10 = set_vector 12 (v_shufb (s9.vector 12) rot8_val) s9 in
-                          block_vpshufb_slot it rsp0 base_idx 2 13 rot8_val p2_sp0 s10 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                          block_vpshufb_slot_at fa it rsp0 base_idx 2 13 rot8_val p2_sp0 s10 c1 hf hrsi omega hm8_1 rot8_val_lt (
                             let s11 = set_vector 13 (v_shufb (s10.vector 13) rot8_val) s10 in
-                            let c2a = with_area 3 (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) (c1 3)) c1 in
-                            let c2 = with_area 3 (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) (c2a 3)) c2a in
-                            let hs0_2 : FrameSlot base_idx (c2 3) 0 (s11.vector 0) =
-                              store_frame_slot_other base_idx (c2a 3) 20 0 (s11.vector 1) (s11.vector 0) omega
-                                (store_frame_slot_same base_idx (c1 3) 0 (s11.vector 0)) in
-                            let hs1_2 : FrameSlot base_idx (c2 3) 20 (s11.vector 1) =
-                              store_frame_slot_same base_idx (c2a 3) 20 (s11.vector 1) in
+                            let f2a = stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) f1 in
+                            let c2a = with_area fa (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) (c1 fa)) c1 in
+                            let e2a : c2a fa ≡ f2a =
+                              with_area_same fa (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) (c1 fa)) c1
+                              ∙ ap (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0)) e1 in
+                            let f2 = stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) f2a in
+                            let c2 = with_area fa (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) (c2a fa)) c2a in
+                            let e2 : c2 fa ≡ f2 =
+                              with_area_same fa (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) (c2a fa)) c2a
+                              ∙ ap (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1)) e2a in
+                            let hs0_2 : FrameSlot base_idx (c2 fa) 0 (s11.vector 0) =
+                              rw e2
+                                (store_frame_slot_other base_idx f2a 20 0 (s11.vector 1) (s11.vector 0) omega
+                                  (store_frame_slot_same base_idx f1 0 (s11.vector 0))) in
+                            let hs1_2 : FrameSlot base_idx (c2 fa) 20 (s11.vector 1) =
+                              rw e2 (store_frame_slot_same base_idx f2a 20 (s11.vector 1)) in
                             let s11_0_lt : s11.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
                             let s11_1_lt : s11.vector 1 < 2 ^ 256 = joined-lt size32 8 _ in
-                            block_store_slot it rsp0 base_idx 0 0 p2_sp1 s11 c1 hf hrsi omega (
-                              block_store_slot it rsp0 base_idx 20 1 p2_c3 s11 c2a hf hrsi omega (
+                            block_store_slot_at fa it rsp0 base_idx 0 0 p2_sp1 s11 c1 hf hrsi omega (
+                              block_store_slot_at fa it rsp0 base_idx 20 1 p2_c3 s11 c2a hf hrsi omega (
                                 let s12 = step_pure (hr_c3 7 25 4 8 12 5 9 13 6 10 7 11) s11 in
-                                block_load_slot it rsp0 base_idx 0 0 (s11.vector 0) p2_addb1 s12 c2 hf hrsi omega hs0_2 s11_0_lt (
+                                block_load_slot_at fa it rsp0 base_idx 0 0 (s11.vector 0) p2_addb1 s12 c2 hf hrsi omega hs0_2 s11_0_lt (
                                   let s12b = step_pure [ vpaddd (vector bits256 5) (vector bits256 5) ymm1 ] (set_vector 0 (s11.vector 0) s12) in
-                                  block_load_slot it rsp0 base_idx 20 1 (s11.vector 1) rest s12b c2 hf hrsi omega hs1_2 s11_1_lt (
+                                  block_load_slot_at fa it rsp0 base_idx 20 1 (s11.vector 1) rest s12b c2 hf hrsi omega hs1_2 s11_1_lt (
                                     let q0 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 0) (s.vector 4) (s.vector 8) (s.vector 12)
                                                (ws k).w0 (ws k).w4 (ws k).w8 (ws k).w12 k hk
                                                (hv.v0 k hk) (hv.v4 k hk) (hv.v8 k hk) (hv.v12 k hk) in
@@ -325,30 +398,38 @@ block_col_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
                                     cont _ c2 hv' refl refl
                                       (λ a hne. grind_qf only hne)
                                       (λ slot w h1 h19 hs.
-                                        store_frame_slot_other base_idx (c2a 3) 20 slot _ w omega
-                                          (store_frame_slot_other base_idx (c1 3) 0 slot _ w omega
-                                            (store_frame_slot_other base_idx (c1a 3) 20 slot _ w omega
-                                              (store_frame_slot_other base_idx (c 3) 0 slot _ w omega hs))))))))))))))))))))
+                                        rw e2
+                                          (store_frame_slot_other base_idx f2a 20 slot _ w omega
+                                            (store_frame_slot_other base_idx f1 0 slot _ w omega
+                                              (store_frame_slot_other base_idx f1a 20 slot _ w omega
+                                                (store_frame_slot_other base_idx (c fa) 0 slot _ w omega hs)))))
+                                      (λ idx hge.
+                                        ap (λ g. g idx) e2
+                                        ∙ store_frame_u64_other base_idx f2a 20 idx _ omega
+                                        ∙ store_frame_u64_other base_idx f1 0 idx _ omega
+                                        ∙ store_frame_u64_other base_idx f1a 20 idx _ omega
+                                        ∙ store_frame_u64_other base_idx (c fa) 0 idx _ omega)))))))))))))))))
 
 -- ## 4. Diagonal round on `Block`
 
-pub block_diag_round_8x : (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
+pub block_diag_round_8x_at : (fa : ℕ) (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents) (ws : ℕ → Words)
-    → FrameArea it rsp0 base_idx
+    → FrameAreaAt fa it rsp0 base_idx
     → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
-    → FrameSlot base_idx (c 3) 1 rot16_val
-    → FrameSlot base_idx (c 3) 2 rot8_val
+    → FrameSlot base_idx (c fa) 1 rot16_val
+    → FrameSlot base_idx (c fa) 2 rot8_val
     → HasVert s ws
     → ((s' : Registers) (c' : Contents)
         → HasVert s' (λ k. diagonal_round (ws k))
         → s'.general ≡ s.general
         → s'.flags ≡ s.flags
-        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((a : ℕ) → (a ≡ fa → ⊥) → c' a ≡ c a)
         → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
-            → FrameSlot base_idx (c 3) slot w → FrameSlot base_idx (c' 3) slot w)
+            → FrameSlot base_idx (c fa) slot w → FrameSlot base_idx (c' fa) slot w)
+        → ((idx : ℕ) → base_idx + 84 ≤ idx → c' fa idx ≡ c fa idx)
         → Block it rest s' c')
     → Block it (diag_round_8x_code ++ rest) s c
-block_diag_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
+block_diag_round_8x_at fa it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
     let step2 = half_step_8x_code 64 7 25 5 10 15 6 11 12 7 8 13 4 9 14 ++ rest in
     let p2_ld1 = vmovdqu ymm1 (at m_rsi 640) ∷ rest in
     let p2_addb1 = vpaddd (vector bits256 6) (vector bits256 6) ymm1 ∷ p2_ld1 in
@@ -369,56 +450,73 @@ block_diag_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
     let p1_c2 = hr_c2 15 12 8 13 9 14 ++ [ vpshufb (vector bits256 15) (vector bits256 15) (at m_rsi 32) ] ++ p1_sh1 in
     let p1_sh3 = vpshufb (vector bits256 14) (vector bits256 14) (at m_rsi 32) ∷ p1_c2 in
     let s1 = step_pure (hr_c1 5 6 7 13 4 14) s in
-    block_vpshufb_slot it rsp0 base_idx 1 13 rot16_val p1_sh3 s1 c hf hrsi omega hm16 rot16_val_lt (
+    block_vpshufb_slot_at fa it rsp0 base_idx 1 13 rot16_val p1_sh3 s1 c hf hrsi omega hm16 rot16_val_lt (
       let s2 = set_vector 13 (v_shufb (s1.vector 13) rot16_val) s1 in
-      block_vpshufb_slot it rsp0 base_idx 1 14 rot16_val p1_c2 s2 c hf hrsi omega hm16 rot16_val_lt (
+      block_vpshufb_slot_at fa it rsp0 base_idx 1 14 rot16_val p1_c2 s2 c hf hrsi omega hm16 rot16_val_lt (
         let s3 = step_pure (hr_c2 15 12 8 13 9 14) (set_vector 14 (v_shufb (s2.vector 14) rot16_val) s2) in
-        block_vpshufb_slot it rsp0 base_idx 1 15 rot16_val p1_sh1 s3 c hf hrsi omega hm16 rot16_val_lt (
+        block_vpshufb_slot_at fa it rsp0 base_idx 1 15 rot16_val p1_sh1 s3 c hf hrsi omega hm16 rot16_val_lt (
           let s4 = set_vector 15 (v_shufb (s3.vector 15) rot16_val) s3 in
-          block_vpshufb_slot it rsp0 base_idx 1 12 rot16_val p1_sp0 s4 c hf hrsi omega hm16 rot16_val_lt (
+          block_vpshufb_slot_at fa it rsp0 base_idx 1 12 rot16_val p1_sp0 s4 c hf hrsi omega hm16 rot16_val_lt (
             let s5 = set_vector 12 (v_shufb (s4.vector 12) rot16_val) s4 in
-            let c1a = with_area 3 (stored size64 (base_idx + 4 * 0) 4 (s5.vector 0) (c 3)) c in
-            let c1 = with_area 3 (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) (c1a 3)) c1a in
-            let hm8_1 : FrameSlot base_idx (c1 3) 2 rot8_val =
-              store_frame_slot_other base_idx (c1a 3) 20 2 (s5.vector 1) rot8_val omega
-                (store_frame_slot_other base_idx (c 3) 0 2 (s5.vector 0) rot8_val omega hm8) in
-            let hs0_1 : FrameSlot base_idx (c1 3) 0 (s5.vector 0) =
-              store_frame_slot_other base_idx (c1a 3) 20 0 (s5.vector 1) (s5.vector 0) omega
-                (store_frame_slot_same base_idx (c 3) 0 (s5.vector 0)) in
-            let hs1_1 : FrameSlot base_idx (c1 3) 20 (s5.vector 1) =
-              store_frame_slot_same base_idx (c1a 3) 20 (s5.vector 1) in
+            let f1a = stored size64 (base_idx + 4 * 0) 4 (s5.vector 0) (c fa) in
+            let c1a = with_area fa f1a c in
+            let e1a : c1a fa ≡ f1a = with_area_same fa f1a c in
+            let f1 = stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) f1a in
+            let c1 = with_area fa (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) (c1a fa)) c1a in
+            let e1 : c1 fa ≡ f1 =
+              with_area_same fa (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1) (c1a fa)) c1a
+              ∙ ap (stored size64 (base_idx + 4 * 20) 4 (s5.vector 1)) e1a in
+            let hm8_1 : FrameSlot base_idx (c1 fa) 2 rot8_val =
+              rw e1
+                (store_frame_slot_other base_idx f1a 20 2 (s5.vector 1) rot8_val omega
+                  (store_frame_slot_other base_idx (c fa) 0 2 (s5.vector 0) rot8_val omega hm8)) in
+            let hs0_1 : FrameSlot base_idx (c1 fa) 0 (s5.vector 0) =
+              rw e1
+                (store_frame_slot_other base_idx f1a 20 0 (s5.vector 1) (s5.vector 0) omega
+                  (store_frame_slot_same base_idx (c fa) 0 (s5.vector 0))) in
+            let hs1_1 : FrameSlot base_idx (c1 fa) 20 (s5.vector 1) =
+              rw e1 (store_frame_slot_same base_idx f1a 20 (s5.vector 1)) in
             let s5_0_lt : s5.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
             let s5_1_lt : s5.vector 1 < 2 ^ 256 = joined-lt size32 8 _ in
-            block_store_slot it rsp0 base_idx 0 0 p1_sp1 s5 c hf hrsi omega (
-              block_store_slot it rsp0 base_idx 20 1 p1_c3 s5 c1a hf hrsi omega (
+            block_store_slot_at fa it rsp0 base_idx 0 0 p1_sp1 s5 c hf hrsi omega (
+              block_store_slot_at fa it rsp0 base_idx 20 1 p1_c3 s5 c1a hf hrsi omega (
                 let s6 = step_pure (hr_c3 12 20 5 10 15 6 11 12 7 8 4 9) s5 in
-                block_load_slot it rsp0 base_idx 0 0 (s5.vector 0) p1_addb1 s6 c1 hf hrsi omega hs0_1 s5_0_lt (
+                block_load_slot_at fa it rsp0 base_idx 0 0 (s5.vector 0) p1_addb1 s6 c1 hf hrsi omega hs0_1 s5_0_lt (
                   let s6b = step_pure [ vpaddd (vector bits256 6) (vector bits256 6) ymm1 ] (set_vector 0 (s5.vector 0) s6) in
-                  block_load_slot it rsp0 base_idx 20 1 (s5.vector 1) step2 s6b c1 hf hrsi omega hs1_1 s5_1_lt (
+                  block_load_slot_at fa it rsp0 base_idx 20 1 (s5.vector 1) step2 s6b c1 hf hrsi omega hs1_1 s5_1_lt (
                     let s7 = step_pure (hr_c1 5 6 7 13 4 14) (set_vector 1 (s5.vector 1) s6b) in
-                    block_vpshufb_slot it rsp0 base_idx 2 13 rot8_val p2_sh3 s7 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                    block_vpshufb_slot_at fa it rsp0 base_idx 2 13 rot8_val p2_sh3 s7 c1 hf hrsi omega hm8_1 rot8_val_lt (
                       let s8 = set_vector 13 (v_shufb (s7.vector 13) rot8_val) s7 in
-                      block_vpshufb_slot it rsp0 base_idx 2 14 rot8_val p2_c2 s8 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                      block_vpshufb_slot_at fa it rsp0 base_idx 2 14 rot8_val p2_c2 s8 c1 hf hrsi omega hm8_1 rot8_val_lt (
                         let s9 = step_pure (hr_c2 15 12 8 13 9 14) (set_vector 14 (v_shufb (s8.vector 14) rot8_val) s8) in
-                        block_vpshufb_slot it rsp0 base_idx 2 15 rot8_val p2_sh1 s9 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                        block_vpshufb_slot_at fa it rsp0 base_idx 2 15 rot8_val p2_sh1 s9 c1 hf hrsi omega hm8_1 rot8_val_lt (
                           let s10 = set_vector 15 (v_shufb (s9.vector 15) rot8_val) s9 in
-                          block_vpshufb_slot it rsp0 base_idx 2 12 rot8_val p2_sp0 s10 c1 hf hrsi omega hm8_1 rot8_val_lt (
+                          block_vpshufb_slot_at fa it rsp0 base_idx 2 12 rot8_val p2_sp0 s10 c1 hf hrsi omega hm8_1 rot8_val_lt (
                             let s11 = set_vector 12 (v_shufb (s10.vector 12) rot8_val) s10 in
-                            let c2a = with_area 3 (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) (c1 3)) c1 in
-                            let c2 = with_area 3 (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) (c2a 3)) c2a in
-                            let hs0_2 : FrameSlot base_idx (c2 3) 0 (s11.vector 0) =
-                              store_frame_slot_other base_idx (c2a 3) 20 0 (s11.vector 1) (s11.vector 0) omega
-                                (store_frame_slot_same base_idx (c1 3) 0 (s11.vector 0)) in
-                            let hs1_2 : FrameSlot base_idx (c2 3) 20 (s11.vector 1) =
-                              store_frame_slot_same base_idx (c2a 3) 20 (s11.vector 1) in
+                            let f2a = stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) f1 in
+                            let c2a = with_area fa (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) (c1 fa)) c1 in
+                            let e2a : c2a fa ≡ f2a =
+                              with_area_same fa (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0) (c1 fa)) c1
+                              ∙ ap (stored size64 (base_idx + 4 * 0) 4 (s11.vector 0)) e1 in
+                            let f2 = stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) f2a in
+                            let c2 = with_area fa (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) (c2a fa)) c2a in
+                            let e2 : c2 fa ≡ f2 =
+                              with_area_same fa (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1) (c2a fa)) c2a
+                              ∙ ap (stored size64 (base_idx + 4 * 20) 4 (s11.vector 1)) e2a in
+                            let hs0_2 : FrameSlot base_idx (c2 fa) 0 (s11.vector 0) =
+                              rw e2
+                                (store_frame_slot_other base_idx f2a 20 0 (s11.vector 1) (s11.vector 0) omega
+                                  (store_frame_slot_same base_idx f1 0 (s11.vector 0))) in
+                            let hs1_2 : FrameSlot base_idx (c2 fa) 20 (s11.vector 1) =
+                              rw e2 (store_frame_slot_same base_idx f2a 20 (s11.vector 1)) in
                             let s11_0_lt : s11.vector 0 < 2 ^ 256 = joined-lt size32 8 _ in
                             let s11_1_lt : s11.vector 1 < 2 ^ 256 = joined-lt size32 8 _ in
-                            block_store_slot it rsp0 base_idx 0 0 p2_sp1 s11 c1 hf hrsi omega (
-                              block_store_slot it rsp0 base_idx 20 1 p2_c3 s11 c2a hf hrsi omega (
+                            block_store_slot_at fa it rsp0 base_idx 0 0 p2_sp1 s11 c1 hf hrsi omega (
+                              block_store_slot_at fa it rsp0 base_idx 20 1 p2_c3 s11 c2a hf hrsi omega (
                                 let s12 = step_pure (hr_c3 7 25 5 10 15 6 11 12 7 8 4 9) s11 in
-                                block_load_slot it rsp0 base_idx 0 0 (s11.vector 0) p2_addb1 s12 c2 hf hrsi omega hs0_2 s11_0_lt (
+                                block_load_slot_at fa it rsp0 base_idx 0 0 (s11.vector 0) p2_addb1 s12 c2 hf hrsi omega hs0_2 s11_0_lt (
                                   let s12b = step_pure [ vpaddd (vector bits256 6) (vector bits256 6) ymm1 ] (set_vector 0 (s11.vector 0) s12) in
-                                  block_load_slot it rsp0 base_idx 20 1 (s11.vector 1) rest s12b c2 hf hrsi omega hs1_2 s11_1_lt (
+                                  block_load_slot_at fa it rsp0 base_idx 20 1 (s11.vector 1) rest s12b c2 hf hrsi omega hs1_2 s11_1_lt (
                                     let q0 = λ (k : ℕ) (hk : k < 8). qr_vert_lane (s.vector 0) (s.vector 5) (s.vector 10) (s.vector 15)
                                                (ws k).w0 (ws k).w5 (ws k).w10 (ws k).w15 k hk
                                                (hv.v0 k hk) (hv.v5 k hk) (hv.v10 k hk) (hv.v15 k hk) in
@@ -454,12 +552,90 @@ block_diag_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
                                     cont _ c2 hv' refl refl
                                       (λ a hne. grind_qf only hne)
                                       (λ slot w h1 h19 hs.
-                                        store_frame_slot_other base_idx (c2a 3) 20 slot _ w omega
-                                          (store_frame_slot_other base_idx (c1 3) 0 slot _ w omega
-                                            (store_frame_slot_other base_idx (c1a 3) 20 slot _ w omega
-                                              (store_frame_slot_other base_idx (c 3) 0 slot _ w omega hs))))))))))))))))))))
+                                        rw e2
+                                          (store_frame_slot_other base_idx f2a 20 slot _ w omega
+                                            (store_frame_slot_other base_idx f1 0 slot _ w omega
+                                              (store_frame_slot_other base_idx f1a 20 slot _ w omega
+                                                (store_frame_slot_other base_idx (c fa) 0 slot _ w omega hs)))))
+                                      (λ idx hge.
+                                        ap (λ g. g idx) e2
+                                        ∙ store_frame_u64_other base_idx f2a 20 idx _ omega
+                                        ∙ store_frame_u64_other base_idx f1 0 idx _ omega
+                                        ∙ store_frame_u64_other base_idx f1a 20 idx _ omega
+                                        ∙ store_frame_u64_other base_idx (c fa) 0 idx _ omega)))))))))))))))))
 
 -- ## 5. Full 8-block vertical double-round on `Block`
+
+pub block_double_round_8x_at : (fa : ℕ) (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameAreaAt fa it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → FrameSlot base_idx (c fa) 1 rot16_val
+    → FrameSlot base_idx (c fa) 2 rot8_val
+    → HasVert s ws
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. double_round (ws k))
+        → s'.general ≡ s.general
+        → s'.flags ≡ s.flags
+        → ((a : ℕ) → (a ≡ fa → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
+            → FrameSlot base_idx (c fa) slot w → FrameSlot base_idx (c' fa) slot w)
+        → ((idx : ℕ) → base_idx + 84 ≤ idx → c' fa idx ≡ c fa idx)
+        → Block it rest s' c')
+    → Block it (double_round_8x_code ++ rest) s c
+block_double_round_8x_at fa it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
+    block_col_round_8x_at fa it rsp0 base_idx (diag_round_8x_code ++ rest) s c ws hf hrsi hm16 hm8 hv
+      (λ s1 c1 hv1 hg1 hfl1 hca1 hfs1 hsc1.
+        block_diag_round_8x_at fa it rsp0 base_idx rest s1 c1 (λ k. column_round (ws k)) hf
+          (rw hg1 hrsi)
+          (hfs1 1 rot16_val omega omega hm16)
+          (hfs1 2 rot8_val omega omega hm8)
+          hv1
+          (λ s2 c2 hv2 hg2 hfl2 hca2 hfs2 hsc2.
+            cont s2 c2 hv2 (hg2 ∙ hg1) (hfl2 ∙ hfl1)
+              (λ a hne. hca2 a hne ∙ hca1 a hne)
+              (λ slot w h1 h19 hs. hfs2 slot w h1 h19 (hfs1 slot w h1 h19 hs))
+              (λ idx hge. hsc2 idx hge ∙ hsc1 idx hge)))
+
+pub block_col_round_8x : (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameArea it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → FrameSlot base_idx (c 3) 1 rot16_val
+    → FrameSlot base_idx (c 3) 2 rot8_val
+    → HasVert s ws
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. column_round (ws k))
+        → s'.general ≡ s.general
+        → s'.flags ≡ s.flags
+        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
+            → FrameSlot base_idx (c 3) slot w → FrameSlot base_idx (c' 3) slot w)
+        → Block it rest s' c')
+    → Block it (col_round_8x_code ++ rest) s c
+block_col_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
+    block_col_round_8x_at 3 it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv
+      (λ s' c' hv' hg hfl hca hfs _. cont s' c' hv' hg hfl hca hfs)
+
+pub block_diag_round_8x : (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameArea it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → FrameSlot base_idx (c 3) 1 rot16_val
+    → FrameSlot base_idx (c 3) 2 rot8_val
+    → HasVert s ws
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. diagonal_round (ws k))
+        → s'.general ≡ s.general
+        → s'.flags ≡ s.flags
+        → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
+            → FrameSlot base_idx (c 3) slot w → FrameSlot base_idx (c' 3) slot w)
+        → Block it rest s' c')
+    → Block it (diag_round_8x_code ++ rest) s c
+block_diag_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
+    block_diag_round_8x_at 3 it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv
+      (λ s' c' hv' hg hfl hca hfs _. cont s' c' hv' hg hfl hca hfs)
 
 pub block_double_round_8x : (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents) (ws : ℕ → Words)
@@ -478,14 +654,5 @@ pub block_double_round_8x : (it : Job) (rsp0 base_idx : ℕ) (rest : List Instru
         → Block it rest s' c')
     → Block it (double_round_8x_code ++ rest) s c
 block_double_round_8x it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv cont =
-    block_col_round_8x it rsp0 base_idx (diag_round_8x_code ++ rest) s c ws hf hrsi hm16 hm8 hv
-      (λ s1 c1 hv1 hg1 hfl1 hca1 hfs1.
-        block_diag_round_8x it rsp0 base_idx rest s1 c1 (λ k. column_round (ws k)) hf
-          (rw hg1 hrsi)
-          (hfs1 1 rot16_val omega omega hm16)
-          (hfs1 2 rot8_val omega omega hm8)
-          hv1
-          (λ s2 c2 hv2 hg2 hfl2 hca2 hfs2.
-            cont s2 c2 hv2 (hg2 ∙ hg1) (hfl2 ∙ hfl1)
-              (λ a hne. hca2 a hne ∙ hca1 a hne)
-              (λ slot w h1 h19 hs. hfs2 slot w h1 h19 (hfs1 slot w h1 h19 hs))))
+    block_double_round_8x_at 3 it rsp0 base_idx rest s c ws hf hrsi hm16 hm8 hv
+      (λ s' c' hv' hg hfl hca hfs _. cont s' c' hv' hg hfl hca hfs)

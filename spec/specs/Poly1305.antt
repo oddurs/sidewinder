@@ -660,3 +660,73 @@ poly1305_acc_4blocks r acc b0 b1 b2 b3 h0 h1 h2 h3 =
     ∙ ap (λ a. poly1305_acc r a b3)
         (poly1305_acc_single r (poly1305_step r (poly1305_step r acc b0) b1) b2 omega omega)
     ∙ poly1305_acc_single r (poly1305_step r (poly1305_step r (poly1305_step r acc b0) b1) b2) b3 omega omega
+
+-- ## 6. Radix-2^64 3-limb representation for stitched mulx/adc Poly1305
+
+abbrev pub eval_r64 : ℕ → ℕ → ℕ → ℕ
+eval_r64 h0 h1 h2 = h0 + 2 ^ 64 * h1 + 2 ^ 128 * h2
+
+-- Exact identity in ℕ when `r1 % 4 == 0` and `s1 = r1 + r1 / 4 = 5 * (r1 / 4)`:
+--   eval_r64 a0 a1 a2 * (r0 + 2^64 * r1)
+--   == POLY1305_P * (a1 * (r1 / 4) + 2^64 * (a2 * (r1 / 4)))
+--      + (a0 * r0 + a1 * s1 + 2^64 * (a0 * r1 + a1 * r0 + a2 * s1) + 2^128 * (a2 * r0)).
+pub poly1305_r64_mul_reduce_mod : (a0 a1 a2 r0 r1 : ℕ) → r1 % 4 ≡ 0 →
+    let s1 = r1 + r1 / 4 in
+    let val = a0 * r0 + a1 * s1 + 2 ^ 64 * (a0 * r1 + a1 * r0 + a2 * s1) + 2 ^ 128 * (a2 * r0) in
+    (eval_r64 a0 a1 a2 * (r0 + 2 ^ 64 * r1)) % POLY1305_P ≡ val % POLY1305_P
+poly1305_r64_mul_reduce_mod a0 a1 a2 r0 r1 hr1 =
+    let q = r1 / 4 in
+    let s1 = r1 + q in
+    let p00 = a0 * r0 in let p01 = a0 * r1 in
+    let p10 = a1 * r0 in let p1q = a1 * q in
+    let p20 = a2 * r0 in let p2q = a2 * q in
+    let r1_eq : r1 ≡ 4 * q = omega only hr1 in
+    let s1_eq : s1 ≡ 5 * q = omega only hr1 in
+    let k1r : a1 * r1 ≡ 4 * p1q = ap (λ x. a1 * x) r1_eq ∙ mul_left_comm a1 4 q in
+    let k2r : a2 * r1 ≡ 4 * p2q = ap (λ x. a2 * x) r1_eq ∙ mul_left_comm a2 4 q in
+    let k1s : a1 * s1 ≡ 5 * p1q = ap (λ x. a1 * x) s1_eq ∙ mul_left_comm a1 5 q in
+    let k2s : a2 * s1 ≡ 5 * p2q = ap (λ x. a2 * x) s1_eq ∙ mul_left_comm a2 5 q in
+    let m10 : (2 ^ 64 * a1) * r0 ≡ 2 ^ 64 * p10 = mul_assoc (2 ^ 64) a1 r0 in
+    let m20 : (2 ^ 128 * a2) * r0 ≡ 2 ^ 128 * p20 = mul_assoc (2 ^ 128) a2 r0 in
+    let m01 : a0 * (2 ^ 64 * r1) ≡ 2 ^ 64 * p01 = mul_left_comm a0 (2 ^ 64) r1 in
+    let m11 : (2 ^ 64 * a1) * (2 ^ 64 * r1) ≡ 2 ^ 130 * p1q =
+      mul_assoc (2 ^ 64) a1 (2 ^ 64 * r1)
+      ∙ ap (λ x. 2 ^ 64 * x) (mul_left_comm a1 (2 ^ 64) r1)
+      ∙ sym (mul_assoc (2 ^ 64) (2 ^ 64) (a1 * r1))
+      ∙ ap (λ x. (2 ^ 64 * 2 ^ 64) * x) k1r
+      ∙ sym (mul_assoc (2 ^ 64 * 2 ^ 64) 4 p1q) in
+    let m21 : (2 ^ 128 * a2) * (2 ^ 64 * r1) ≡ 2 ^ 194 * p2q =
+      mul_assoc (2 ^ 128) a2 (2 ^ 64 * r1)
+      ∙ ap (λ x. 2 ^ 128 * x) (mul_left_comm a2 (2 ^ 64) r1)
+      ∙ sym (mul_assoc (2 ^ 128) (2 ^ 64) (a2 * r1))
+      ∙ ap (λ x. (2 ^ 128 * 2 ^ 64) * x) k2r
+      ∙ sym (mul_assoc (2 ^ 128 * 2 ^ 64) 4 p2q) in
+    let exp_lhs :
+          eval_r64 a0 a1 a2 * (r0 + 2 ^ 64 * r1)
+          ≡ p00 + 2 ^ 64 * p10 + 2 ^ 128 * p20
+            + (2 ^ 64 * p01 + 2 ^ 130 * p1q + 2 ^ 194 * p2q) =
+      mul-add (eval_r64 a0 a1 a2) r0 (2 ^ 64 * r1)
+      ∙ (λ t.
+          ((add-mul (a0 + 2 ^ 64 * a1) (2 ^ 128 * a2) r0
+            ∙ ap (λ x. x + (2 ^ 128 * a2) * r0) (add-mul a0 (2 ^ 64 * a1) r0)
+            ∙ (λ u. p00 + m10 u + m20 u)) t)
+          + ((add-mul (a0 + 2 ^ 64 * a1) (2 ^ 128 * a2) (2 ^ 64 * r1)
+              ∙ ap (λ x. x + (2 ^ 128 * a2) * (2 ^ 64 * r1)) (add-mul a0 (2 ^ 64 * a1) (2 ^ 64 * r1))
+              ∙ (λ u. m01 u + m11 u + m21 u)) t)) in
+    let val = p00 + a1 * s1 + 2 ^ 64 * (p01 + p10 + a2 * s1) + 2 ^ 128 * p20 in
+    let exact : eval_r64 a0 a1 a2 * (r0 + 2 ^ 64 * r1)
+                ≡ POLY1305_P * (p1q + 2 ^ 64 * p2q) + val =
+      exp_lhs ∙ omega only (k1s, k2s) in
+    ap (λ x. x % POLY1305_P) exact ∙ mul-add-mod_self_left POLY1305_P (p1q + 2 ^ 64 * p2q) val
+
+-- Partial reduction of radix-2^64 top limb `d2`: folding `d2 / 4 * 5` into limb 0 preserves `% POLY1305_P`.
+pub poly1305_r64_fold_mod : (d0 d1 d2 : ℕ) →
+    let q = d2 / 4 in
+    let r2 = d2 % 4 in
+    (d0 + 5 * q + 2 ^ 64 * d1 + 2 ^ 128 * r2) % POLY1305_P ≡ eval_r64 d0 d1 d2 % POLY1305_P
+poly1305_r64_fold_mod d0 d1 d2 =
+    let q = d2 / 4 in
+    let r2 = d2 % 4 in
+    let f = d0 + 5 * q + 2 ^ 64 * d1 + 2 ^ 128 * r2 in
+    let exact : eval_r64 d0 d1 d2 ≡ POLY1305_P * q + f = omega only in
+    sym (ap (λ x. x % POLY1305_P) exact ∙ mul-add-mod_self_left POLY1305_P q f)

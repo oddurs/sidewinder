@@ -3,15 +3,99 @@
 
 //! Formally verified RFC 8439 §2.8 AEAD_CHACHA20_POLY1305.
 //!
-//! Combines verified AVX2 ChaCha20 encryption (`chacha20_avx2::chacha20_xor`),
-//! verified streaming radix-2^44 Poly1305 (`poly1305`), and branch-free 16-byte
-//! tag verification (`poly1305::ct_eq_16`) with zero heap allocations.
+//! Combines:
+//! - verified stitched 8-block AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305 (`seal_in_place` bulk path),
+//! - verified AVX2 ChaCha20 encryption (`chacha20_avx2::chacha20_xor`),
+//! - verified 4-lane SIMD / streaming radix-2^44 Poly1305 (`poly1305`), and
+//! - branch-free 16-byte tag verification (`poly1305::ct_eq_16`) with zero heap allocations.
 
-use chacha20_avx2::chacha20_xor;
+use chacha20_avx2::{chacha20_xor, chacha20_xor_avx2_8x};
 use chacha20_scalar::chacha20_block_words;
 use poly1305::{
-    ct_eq_16, poly1305_finalize, poly1305_init, poly1305_update_block, poly1305_update_padded,
+    Poly1305, ct_eq_16, poly1305_finalize, poly1305_init, poly1305_update_block,
+    poly1305_update_blocks, poly1305_update_padded,
 };
+
+ghost { from native.List use get_or, length };
+ghost { from std.List use ◌++◌ };
+
+/// Verified stitched 8-block (512-byte) vertical AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305
+/// kernel. Encrypts `data` in place with ChaCha20 starting at `counter`, absorbs all ciphertext
+/// blocks into the Poly1305 accumulator in `poly[0..3]`, and writes the unique canonical residue
+/// mod `2^130 - 5` back to `poly[0..3]` while preserving `poly[3..6]`.
+pub asm fn chacha20_poly1305_seal_avx2_8x(
+    key: &[u8; 32],
+    counter: u32,
+    nonce: &[u8; 12],
+    data: &mut [u8],
+    poly: &mut [u64; 6],
+)
+    requires {
+        (512 ≤ length data.old)
+        × (length data.old % 512 ≡ 0)
+        × (get_or poly.old 2 0 ≤ 4)
+        × (get_or poly.old 3 0 < 2 ^ 60)
+        × (get_or poly.old 4 0 < 2 ^ 60)
+        × (get_or poly.old 4 0 % 4 ≡ 0)
+        × (get_or poly.old 5 0 ≡ get_or poly.old 4 0 + get_or poly.old 4 0 / 4)
+    }
+    ensures {
+        specs.IsStitchedSeal8x key.now counter nonce.now data.old poly.old data.new poly.new
+    }
+    for "x86-64-v3" { specs.stitched8x_body }
+{
+    chacha20_xor_avx2_8x(key, counter, nonce, data);
+
+    let r0_64 = poly[3];
+    let r1_64 = poly[4];
+    let r = (r0_64 as u128) + ((r1_64 as u128) << 64);
+    let r0 = (r & 0x0000_0fff_ffff_ffffu128) as u64;
+    let r1 = ((r >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
+    let r2 = (r >> 88) as u64;
+
+    let h0_64 = poly[0];
+    let h1_64 = poly[1];
+    let h2_64 = poly[2];
+    let h_lo = (h0_64 as u128) + ((h1_64 as u128) << 64);
+    let a0 = (h_lo & 0x0000_0fff_ffff_ffffu128) as u64;
+    let a1 = ((h_lo >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
+    let a2 = ((h_lo >> 88) as u64) + (h2_64 << 40);
+    let c2 = a2 >> 42;
+    let b0 = a0 + c2 * 5;
+    let h0 = b0 & 0x0000_0fff_ffff_ffffu64;
+    let b1 = a1 + (b0 >> 44);
+    let h1 = b1 & 0x0000_0fff_ffff_ffffu64;
+    let h2 = (a2 & 0x0000_03ff_ffff_ffffu64) + (b1 >> 44);
+
+    let mut st = Poly1305 {
+        h0,
+        h1,
+        h2,
+        r0,
+        r1,
+        r2,
+        s1: r1 * 20,
+        s2: r2 * 20,
+        pad: 0,
+    };
+    poly1305_update_blocks(&mut st, data);
+
+    let g0_raw = st.h0 + 5;
+    let g0 = g0_raw & 0x0000_0fff_ffff_ffffu64;
+    let g1_raw = st.h1 + (g0_raw >> 44);
+    let g1 = g1_raw & 0x0000_0fff_ffff_ffffu64;
+    let g2 = st.h2 + (g1_raw >> 44);
+    let carry = g2 >> 42;
+    let mask = 0u64.wrapping_sub(carry);
+    let nmask = !mask;
+    let f0 = (st.h0 & nmask) | (g0 & mask);
+    let f1 = (st.h1 & nmask) | (g1 & mask);
+    let f2 = (st.h2 & nmask) | ((g2 & 0x0000_03ff_ffff_ffffu64) & mask);
+
+    poly[0] = f0 + ((f1 & 0x000f_ffffu64) << 44);
+    poly[1] = (f1 >> 20) + ((f2 & 0x00ff_ffff_ffffu64) << 24);
+    poly[2] = f2 >> 40;
+}
 
 /// RFC 8439 §2.6 Poly1305 one-time key generation: first 32 bytes of ChaCha20 block 0.
 pub fn poly1305_key_gen(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32]
@@ -34,15 +118,21 @@ pub fn poly1305_key_gen(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32]
     ]
 }
 
-/// Compute the RFC 8439 §2.8 16-byte Poly1305 tag over `aad` and `ct` without allocating.
-pub fn compute_aead_tag(otk: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16]
-    ensures { result ≡ specs.poly1305_mac otk.now (specs.aead_mac_data aad.now ct.now) }
+/// Append the RFC 8439 §2.8 16-byte `(aad_len || ct_len)` length block and finalize the tag.
+#[inline(always)]
+fn finalize_aead_tag(mut st: Poly1305, aad_len: usize, ct_len: usize) -> [u8; 16]
+    requires { specs.LimbsValid st }
+    ensures {
+        result ≡ specs.poly1305_finish
+            (specs.poly1305_step
+                (specs.eval3 st.r0 st.r1 st.r2)
+                (specs.eval3 st.h0 st.h1 st.h2 % specs.POLY1305_P)
+                (specs.little_endian 8 aad_len ++ specs.little_endian 8 ct_len))
+            st.pad
+    }
 {
-    let mut st = poly1305_init(otk);
-    poly1305_update_padded(&mut st, aad);
-    poly1305_update_padded(&mut st, ct);
-    let a = (aad.len() as u64).to_le_bytes();
-    let c = (ct.len() as u64).to_le_bytes();
+    let a = (aad_len as u64).to_le_bytes();
+    let c = (ct_len as u64).to_le_bytes();
     let len_blk: [u8; 16] = [
         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
@@ -51,8 +141,19 @@ pub fn compute_aead_tag(otk: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16]
     poly1305_finalize(st)
 }
 
+/// Compute the RFC 8439 §2.8 16-byte Poly1305 tag over `aad` and `ct` without allocating.
+pub fn compute_aead_tag(otk: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.poly1305_mac otk.now (specs.aead_mac_data aad.now ct.now) }
+{
+    let mut st = poly1305_init(otk);
+    poly1305_update_padded(&mut st, aad);
+    poly1305_update_padded(&mut st, ct);
+    finalize_aead_tag(st, aad.len(), ct.len())
+}
+
 /// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 in-place authenticated encryption.
-/// Encrypts `data` with verified AVX2 ChaCha20 (counter = 1) and returns the 16-byte tag.
+/// Uses the verified stitched AVX2 8x ChaCha20+Poly1305 kernel on 512-byte bulk chunks
+/// (`data.len() >= 512`) and verified AVX2 ChaCha20 + Poly1305 on tails.
 pub fn seal_in_place(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -62,8 +163,49 @@ pub fn seal_in_place(
     ensures { specs.IsAeadSeal key.now nonce.now aad.now data.old data.new result }
 {
     let otk = poly1305_key_gen(key, nonce);
-    chacha20_xor(key, 1, nonce, data);
-    compute_aead_tag(&otk, aad, data)
+    let len = data.len();
+    if len < 512 {
+        chacha20_xor(key, 1, nonce, data);
+        return compute_aead_tag(&otk, aad, data);
+    }
+
+    let bulk = len - (len % 512);
+    let mut st = poly1305_init(&otk);
+    poly1305_update_padded(&mut st, aad);
+
+    let r0_64 = u64::from_le_bytes([
+        otk[0], otk[1], otk[2], otk[3], otk[4], otk[5], otk[6], otk[7],
+    ]) & 0x0fff_fffc_0fff_ffffu64;
+    let r1_64 = u64::from_le_bytes([
+        otk[8], otk[9], otk[10], otk[11], otk[12], otk[13], otk[14], otk[15],
+    ]) & 0x0fff_fffc_0fff_fffcu64;
+    let s1_64 = r1_64 + (r1_64 >> 2);
+
+    let h0_64 = st.h0 + ((st.h1 & 0x000f_ffffu64) << 44);
+    let h1_64 = (st.h1 >> 20) + ((st.h2 & 0x00ff_ffff_ffffu64) << 24);
+    let h2_64 = st.h2 >> 40;
+
+    let mut poly: [u64; 6] = [h0_64, h1_64, h2_64, r0_64, r1_64, s1_64];
+    chacha20_poly1305_seal_avx2_8x(key, 1, nonce, &mut data[0..bulk], &mut poly);
+
+    let p0 = poly[0];
+    let p1 = poly[1];
+    let p2 = poly[2];
+    st.h0 = p0 & 0x0000_0fff_ffff_ffffu64;
+    st.h1 = (p0 >> 44) + ((p1 & 0x00ff_ffffu64) << 20);
+    st.h2 = (p1 >> 24) + (p2 << 40);
+
+    if bulk < len {
+        let blocks_done = ((bulk / 64) & 0xffff_ffff) as u32;
+        chacha20_xor(
+            key,
+            1u32.wrapping_add(blocks_done),
+            nonce,
+            &mut data[bulk..len],
+        );
+        poly1305_update_padded(&mut st, &data[bulk..len]);
+    }
+    finalize_aead_tag(st, aad.len(), len)
 }
 
 /// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 in-place verify-then-decrypt.
@@ -198,7 +340,27 @@ fn test_aead_rfc8439_sunscreen_and_forgery() {
     let empty_tag = seal_in_place(&key, &nonce, &[], &mut empty);
     assert!(open_in_place(&key, &nonce, &[], &mut empty, &empty_tag));
 
-    // 7. Multi-tier AVX2 (8x + 6x + 2x + scalar) 1599-byte round-trip with 16B-aligned AAD.
+    // 7. Exact single stitched chunk (512 B, 0 outer stitched iterations).
+    let mut b512 = [0x55u8; 512];
+    let tag512 = seal_in_place(&key, &nonce, &aad, &mut b512);
+    assert!(open_in_place(&key, &nonce, &aad, &mut b512, &tag512));
+    i = 0;
+    while i < 512 {
+        assert!(b512[i] == 0x55);
+        i += 1;
+    }
+
+    // 8. Exact two stitched chunks (1024 B, 1 outer stitched iteration).
+    let mut b1024 = [0xa5u8; 1024];
+    let tag1024 = seal_in_place(&key, &nonce, &aad, &mut b1024);
+    assert!(open_in_place(&key, &nonce, &aad, &mut b1024, &tag1024));
+    i = 0;
+    while i < 1024 {
+        assert!(b1024[i] == 0xa5);
+        i += 1;
+    }
+
+    // 9. Multi-tier stitched bulk + remainder (1599 B = 3x512 stitched + 63 B tail) with 16B-aligned AAD.
     let aligned_aad = [0xaau8; 32];
     let mut big = [0x3cu8; 1599];
     let big_tag = seal_in_place(&key, &nonce, &aligned_aad, &mut big);
@@ -206,6 +368,28 @@ fn test_aead_rfc8439_sunscreen_and_forgery() {
     i = 0;
     while i < 1599 {
         assert!(big[i] == 0x3c);
+        i += 1;
+    }
+
+    // 10. Large exact multiple of 512 (16384 B) and large unaligned tail (20000 B) + forgery check.
+    let mut b16k = [0x7eu8; 16384];
+    let tag16k = seal_in_place(&key, &nonce, &aligned_aad, &mut b16k);
+    b16k[8191] ^= 1;
+    assert!(!open_in_place(&key, &nonce, &aligned_aad, &mut b16k, &tag16k));
+    b16k[8191] ^= 1;
+    assert!(open_in_place(&key, &nonce, &aligned_aad, &mut b16k, &tag16k));
+    i = 0;
+    while i < 16384 {
+        assert!(b16k[i] == 0x7e);
+        i += 1;
+    }
+
+    let mut b20k = [0x19u8; 20000];
+    let tag20k = seal_in_place(&key, &nonce, &aad, &mut b20k);
+    assert!(open_in_place(&key, &nonce, &aad, &mut b20k, &tag20k));
+    i = 0;
+    while i < 20000 {
+        assert!(b20k[i] == 0x19);
         i += 1;
     }
 }
