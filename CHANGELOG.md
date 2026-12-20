@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- RFC 8439 §2.5–§2.6 Poly1305 specification (`spec/specs/Poly1305.antt`) with machine-checked RFC 8439 §2.5.2 and §2.6.2 test vectors (`spec/specs/Vectors.antt`) and formally verified 3-limb radix-2^44 streaming Poly1305 crate (`poly1305/`), including branch-free 16-byte tag comparison (`ct_eq_16`) and `poly1305_test`.
 - Full Rattle compiler and Bazel verification for all five crates (`chacha20_spec`, `chacha20_scalar`, `chacha20_simd8`, `chacha20_avx2`, `chacha20_bench`), with complete proof discharges in `scalar/proofs/Lib.antt`, `simd8/proofs/Lib.antt`, and `avx2/proofs/Lib.antt` and passing Bazel test suites (`chacha20_scalar_test`, `chacha20_simd8_test`, `chacha20_avx2_test`).
 - Formally verified 8-block (512-byte) vertical AVX2 ChaCha20 kernel (`Kernel8x.antt`, 2295 B) with complete `RattleAssembly.Body.Implements` proof (`Kernel8xProof.antt`, `Round8xLemmas.antt`, `Transpose8xLemmas.antt`) and full silicon verification.
 - Repeatable silicon benchmark runner (`scripts/bench`) covering C/OpenSSL, standalone assembled AVX2 kernels, and the compiled verified O3 Rattle binary (`chacha20_bench`), plus universal RFC 8439 §2.3 32-bit counter wraparound theorem (`counter_wrap_block1`).

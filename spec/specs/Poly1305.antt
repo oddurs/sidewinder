@@ -1,0 +1,361 @@
+-- RFC 8439 §2.5 - §2.6 Poly1305 specification and radix-2^44 modular reduction lemmas.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    chacha20_block, little_endian, of_little_endian
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero,
+    zero-bit_or
+from native.List use drop, length, replicate, take
+from native.Nat use
+    add-mod, add-mul, add_assoc, mod-eq_of_lt, mod-mod, mod-mul-mod, mul-add, mul-add-mod_self_left,
+    mul_assoc, mul_left_comm, pow-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. RFC 8439 §2.5 Poly1305 mathematical specification
+
+abbrev pub POLY1305_P : ℕ
+POLY1305_P = 2 ^ 130 - 5
+
+abbrev pub CLAMP_MASK : ℕ
+CLAMP_MASK = 0x0ffffffc0ffffffc0ffffffc0fffffff
+
+abbrev pub CLAMP_LO : ℕ
+CLAMP_LO = 0x0ffffffc0fffffff
+
+abbrev pub CLAMP_HI : ℕ
+CLAMP_HI = 0x0ffffffc0ffffffc
+
+abbrev pub MASK44 : ℕ
+MASK44 = 0xfffffffffff
+
+abbrev pub MASK42 : ℕ
+MASK42 = 0x3ffffffffff
+
+abbrev pub MASK40 : ℕ
+MASK40 = 0xffffffffff
+
+-- Clamped 128-bit `r` from bytes 0..16 of the 32-byte one-time key.
+abbrev pub clamp_r : List ℕ → ℕ
+clamp_r key = bit_and (of_little_endian (take 16 key)) CLAMP_MASK
+
+-- Unclamped 128-bit `s` pad from bytes 16..32 of the 32-byte one-time key.
+abbrev pub read_s : List ℕ → ℕ
+read_s key = of_little_endian (take 16 (drop 16 key))
+
+-- RFC 8439 §2.5 block decoding: append a 0x01 byte above the 1..16 message bytes.
+abbrev pub poly1305_block_val : List ℕ → ℕ
+poly1305_block_val blk = of_little_endian (blk ++ [ 1 ])
+
+-- Single Poly1305 accumulator step: `((acc + n) * r) mod (2^130 - 5)`.
+abbrev pub poly1305_step : ℕ → ℕ → List ℕ → ℕ
+poly1305_step r acc blk = ((acc + poly1305_block_val blk) * r) % POLY1305_P
+
+-- Process a message in 16-byte blocks (plus optional final 1..15-byte partial block).
+abbrev pub poly1305_acc : ℕ → ℕ → List ℕ → ℕ
+poly1305_acc _ acc [] = acc
+poly1305_acc r acc
+    (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ b8 ∷ b9 ∷ b10 ∷ b11 ∷ b12 ∷ b13 ∷ b14 ∷ b15 ∷ rest) =
+    poly1305_acc r
+      (poly1305_step r acc [ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 ])
+      rest
+poly1305_acc r acc partial =
+    poly1305_step r acc partial
+
+-- Final 16-byte tag from reduced accumulator `acc` and key pad `s`.
+abbrev pub poly1305_finish : ℕ → ℕ → List ℕ
+poly1305_finish acc s = little_endian 16 ((acc + s) % 2 ^ 128)
+
+-- Full RFC 8439 §2.5 Poly1305 MAC function.
+abbrev pub poly1305_mac : List ℕ → List ℕ → List ℕ
+poly1305_mac key msg = poly1305_finish (poly1305_acc (clamp_r key) 0 msg) (read_s key)
+
+-- RFC 8439 §2.6 Poly1305 one-time key generation (first 32 bytes of ChaCha20 block 0).
+abbrev pub poly1305_key_gen : List ℕ → List ℕ → List ℕ
+poly1305_key_gen key nonce = take 32 (chacha20_block key 0 nonce)
+
+-- RFC 8439 §2.8 16-byte zero padding.
+abbrev pub pad16_len : ℕ → ℕ
+pad16_len n = (16 - n % 16) % 16
+
+abbrev pub pad16 : List ℕ → List ℕ
+pad16 xs = replicate (pad16_len (length xs)) 0
+
+-- ## 2. Block-decoding and streaming composition lemmas
+
+pub of_little_endian_append : (xs ys : List ℕ)
+    → of_little_endian (xs ++ ys) ≡ of_little_endian xs + 2 ^ (8 * length xs) * of_little_endian ys
+of_little_endian_append [] ys = omega
+of_little_endian_append (x ∷ rest) ys =
+    let ih = of_little_endian_append rest ys in
+    let p_eq : 256 * 2 ^ (8 * length rest) ≡ 2 ^ (8 * suc (length rest)) =
+      sym (pow-add 2 8 (8 * length rest)) ∙ ap (λ e. 2 ^ e) omega in
+    ap (λ n. x + 256 * n) ih
+    ∙ ap (λ n. x + n) (mul-add 256 (of_little_endian rest) (2 ^ (8 * length rest) * of_little_endian ys))
+    ∙ sym (add_assoc x (256 * of_little_endian rest) _)
+    ∙ ap (λ n. x + 256 * of_little_endian rest + n)
+        (sym (mul_assoc 256 (2 ^ (8 * length rest)) (of_little_endian ys))
+         ∙ ap (λ c. c * of_little_endian ys) p_eq)
+
+pub poly1305_block_val_eq : (blk : List ℕ)
+    → poly1305_block_val blk ≡ of_little_endian blk + 2 ^ (8 * length blk)
+poly1305_block_val_eq blk =
+    of_little_endian_append blk [ 1 ]
+    ∙ omega
+
+pub poly1305_step_mod : (r a1 a2 : ℕ) (blk : List ℕ)
+    → a1 % POLY1305_P ≡ a2 % POLY1305_P
+    → poly1305_step r a1 blk ≡ poly1305_step r a2 blk
+poly1305_step_mod r a1 a2 blk heq =
+    let n = poly1305_block_val blk in
+    let sum_eq : (a1 + n) % POLY1305_P ≡ (a2 + n) % POLY1305_P =
+      add-mod a1 n POLY1305_P
+      ∙ ap (λ x. (x + n % POLY1305_P) % POLY1305_P) heq
+      ∙ sym (add-mod a2 n POLY1305_P) in
+    sym (mod-mul-mod (a1 + n) r POLY1305_P)
+    ∙ ap (λ x. x * r % POLY1305_P) sum_eq
+    ∙ mod-mul-mod (a2 + n) r POLY1305_P
+
+-- Streaming append: processing `xs ++ ys` when `length xs % 16 == 0` splits cleanly into `xs` then `ys`.
+pub poly1305_acc_append : (r acc : ℕ) (xs ys : List ℕ)
+    → length xs % 16 ≡ 0
+    → poly1305_acc r acc (xs ++ ys) ≡ poly1305_acc r (poly1305_acc r acc xs) ys
+poly1305_acc_append _ _ [] _ _ = refl
+poly1305_acc_append r acc
+    (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ b8 ∷ b9 ∷ b10 ∷ b11 ∷ b12 ∷ b13 ∷ b14 ∷ b15 ∷ rest)
+    ys hmod =
+    poly1305_acc_append r
+      (poly1305_step r acc [ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 ])
+      rest ys omega
+poly1305_acc_append _ _ [ _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+poly1305_acc_append _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ hmod = absurd omega
+
+pub poly1305_acc_single : (r acc : ℕ) (blk : List ℕ)
+    → 0 < length blk
+    → length blk ≤ 16
+    → poly1305_acc r acc blk ≡ poly1305_step r acc blk
+poly1305_acc_single _ _ [] hpos _ = absurd omega
+poly1305_acc_single _ _ [ _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ [ _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ] _ _ = refl
+poly1305_acc_single _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) _ hle =
+    absurd omega
+
+pub poly1305_acc_mod : (r acc : ℕ) (xs : List ℕ)
+    → acc % POLY1305_P ≡ acc
+    → poly1305_acc r acc xs % POLY1305_P ≡ poly1305_acc r acc xs
+poly1305_acc_mod _ _ [] hacc = hacc
+poly1305_acc_mod r acc
+    (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ b8 ∷ b9 ∷ b10 ∷ b11 ∷ b12 ∷ b13 ∷ b14 ∷ b15 ∷ rest) _ =
+    poly1305_acc_mod r
+      (poly1305_step r acc [ b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 ])
+      rest (mod-mod _ POLY1305_P)
+poly1305_acc_mod _ _ _ _ = mod-mod _ POLY1305_P
+
+-- ## 3. Radix-2^44 3-limb representation and modular arithmetic lemmas
+
+abbrev pub eval3 : ℕ → ℕ → ℕ → ℕ
+eval3 h0 h1 h2 = h0 + 2 ^ 44 * h1 + 2 ^ 88 * h2
+
+-- Exact identity in ℕ:
+--   eval3 a0 a1 a2 * eval3 r0 r1 r2 == POLY1305_P * (4*a1*r2 + 4*a2*r1 + 2^44*4*a2*r2) + eval3 d0 d1 d2.
+pub poly1305_mul_reduce_mod : (a0 a1 a2 r0 r1 r2 : ℕ) →
+    let d0 = a0 * r0 + a1 * (20 * r2) + a2 * (20 * r1) in
+    let d1 = a0 * r1 + a1 * r0 + a2 * (20 * r2) in
+    let d2 = a0 * r2 + a1 * r1 + a2 * r0 in
+    (eval3 a0 a1 a2 * eval3 r0 r1 r2) % POLY1305_P ≡ eval3 d0 d1 d2 % POLY1305_P
+poly1305_mul_reduce_mod a0 a1 a2 r0 r1 r2 =
+    let p00 = a0 * r0 in let p01 = a0 * r1 in let p02 = a0 * r2 in
+    let p10 = a1 * r0 in let p11 = a1 * r1 in let p12 = a1 * r2 in
+    let p20 = a2 * r0 in let p21 = a2 * r1 in let p22 = a2 * r2 in
+    let d0 = p00 + a1 * (20 * r2) + a2 * (20 * r1) in
+    let d1 = p01 + p10 + a2 * (20 * r2) in
+    let d2 = p02 + p11 + p20 in
+    let q = 4 * p12 + 4 * p21 + 2 ^ 44 * (4 * p22) in
+    let k12 : a1 * (20 * r2) ≡ 20 * p12 = mul_left_comm a1 20 r2 in
+    let k21 : a2 * (20 * r1) ≡ 20 * p21 = mul_left_comm a2 20 r1 in
+    let k22 : a2 * (20 * r2) ≡ 20 * p22 = mul_left_comm a2 20 r2 in
+    let m1 : (2 ^ 44 * a1) * r0 ≡ 2 ^ 44 * p10 = mul_assoc (2 ^ 44) a1 r0 in
+    let m2 : (2 ^ 88 * a2) * r0 ≡ 2 ^ 88 * p20 = mul_assoc (2 ^ 88) a2 r0 in
+    let m3 : a0 * (2 ^ 44 * r1) ≡ 2 ^ 44 * p01 = mul_left_comm a0 (2 ^ 44) r1 in
+    let m4 : a0 * (2 ^ 88 * r2) ≡ 2 ^ 88 * p02 = mul_left_comm a0 (2 ^ 88) r2 in
+    let m5 : (2 ^ 44 * a1) * (2 ^ 44 * r1) ≡ 2 ^ 88 * p11 =
+      mul_assoc (2 ^ 44) a1 (2 ^ 44 * r1)
+      ∙ ap (λ x. 2 ^ 44 * x) (mul_left_comm a1 (2 ^ 44) r1)
+      ∙ sym (mul_assoc (2 ^ 44) (2 ^ 44) p11) in
+    let m6 : (2 ^ 44 * a1) * (2 ^ 88 * r2) ≡ 2 ^ 132 * p12 =
+      mul_assoc (2 ^ 44) a1 (2 ^ 88 * r2)
+      ∙ ap (λ x. 2 ^ 44 * x) (mul_left_comm a1 (2 ^ 88) r2)
+      ∙ sym (mul_assoc (2 ^ 44) (2 ^ 88) p12) in
+    let m7 : (2 ^ 88 * a2) * (2 ^ 44 * r1) ≡ 2 ^ 132 * p21 =
+      mul_assoc (2 ^ 88) a2 (2 ^ 44 * r1)
+      ∙ ap (λ x. 2 ^ 88 * x) (mul_left_comm a2 (2 ^ 44) r1)
+      ∙ sym (mul_assoc (2 ^ 88) (2 ^ 44) p21) in
+    let m8 : (2 ^ 88 * a2) * (2 ^ 88 * r2) ≡ 2 ^ 176 * p22 =
+      mul_assoc (2 ^ 88) a2 (2 ^ 88 * r2)
+      ∙ ap (λ x. 2 ^ 88 * x) (mul_left_comm a2 (2 ^ 88) r2)
+      ∙ sym (mul_assoc (2 ^ 88) (2 ^ 88) p22) in
+    let exp_lhs :
+          eval3 a0 a1 a2 * eval3 r0 r1 r2
+          ≡ p00 + 2 ^ 44 * p10 + 2 ^ 88 * p20
+            + (2 ^ 44 * p01 + 2 ^ 88 * p11 + 2 ^ 132 * p21)
+            + (2 ^ 88 * p02 + 2 ^ 132 * p12 + 2 ^ 176 * p22) =
+      mul-add (eval3 a0 a1 a2) (r0 + 2 ^ 44 * r1) (2 ^ 88 * r2)
+      ∙ ap (λ x. x + eval3 a0 a1 a2 * (2 ^ 88 * r2))
+          (mul-add (eval3 a0 a1 a2) r0 (2 ^ 44 * r1))
+      ∙ (λ t.
+          ((add-mul (a0 + 2 ^ 44 * a1) (2 ^ 88 * a2) r0
+            ∙ ap (λ x. x + (2 ^ 88 * a2) * r0) (add-mul a0 (2 ^ 44 * a1) r0)
+            ∙ (λ u. p00 + m1 u + m2 u)) t)
+          + ((add-mul (a0 + 2 ^ 44 * a1) (2 ^ 88 * a2) (2 ^ 44 * r1)
+              ∙ ap (λ x. x + (2 ^ 88 * a2) * (2 ^ 44 * r1)) (add-mul a0 (2 ^ 44 * a1) (2 ^ 44 * r1))
+              ∙ (λ u. m3 u + m5 u + m7 u)) t)
+          + ((add-mul (a0 + 2 ^ 44 * a1) (2 ^ 88 * a2) (2 ^ 88 * r2)
+              ∙ ap (λ x. x + (2 ^ 88 * a2) * (2 ^ 88 * r2)) (add-mul a0 (2 ^ 44 * a1) (2 ^ 88 * r2))
+              ∙ (λ u. m4 u + m6 u + m8 u)) t)) in
+    let exact : eval3 a0 a1 a2 * eval3 r0 r1 r2 ≡ POLY1305_P * q + eval3 d0 d1 d2 =
+      exp_lhs ∙ omega only (k12, k21, k22) in
+    ap (λ x. x % POLY1305_P) exact ∙ mul-add-mod_self_left POLY1305_P q (eval3 d0 d1 d2)
+
+-- Carry propagation + folding `c2 * 2^130 ≡ 5 * c2 (mod POLY1305_P)` preserves `eval3 _ _ _ % POLY1305_P`.
+pub poly1305_carry_mod : (d0 d1 d2 : ℕ) →
+    let h0 = d0 % 2 ^ 44 in let c0 = d0 / 2 ^ 44 in
+    let e1 = d1 + c0 in let h1 = e1 % 2 ^ 44 in let c1 = e1 / 2 ^ 44 in
+    let e2 = d2 + c1 in let h2 = e2 % 2 ^ 42 in let c2 = e2 / 2 ^ 42 in
+    let f0 = h0 + 5 * c2 in
+    let h0' = f0 % 2 ^ 44 in
+    let f1 = h1 + f0 / 2 ^ 44 in
+    let h1' = f1 % 2 ^ 44 in
+    let h2' = h2 + f1 / 2 ^ 44 in
+    eval3 h0' h1' h2' % POLY1305_P ≡ eval3 d0 d1 d2 % POLY1305_P
+poly1305_carry_mod d0 d1 d2 =
+    let h0 = d0 % 2 ^ 44 in let c0 = d0 / 2 ^ 44 in
+    let e1 = d1 + c0 in let h1 = e1 % 2 ^ 44 in let c1 = e1 / 2 ^ 44 in
+    let e2 = d2 + c1 in let h2 = e2 % 2 ^ 42 in let c2 = e2 / 2 ^ 42 in
+    let f0 = h0 + 5 * c2 in
+    let h0' = f0 % 2 ^ 44 in
+    let f1 = h1 + f0 / 2 ^ 44 in
+    let h1' = f1 % 2 ^ 44 in
+    let h2' = h2 + f1 / 2 ^ 44 in
+    let exact : eval3 d0 d1 d2 ≡ POLY1305_P * c2 + eval3 h0' h1' h2' = omega in
+    sym (mul-add-mod_self_left POLY1305_P c2 (eval3 h0' h1' h2'))
+    ∙ ap (λ x. x % POLY1305_P) (sym exact)
+
+-- Constant-time conditional final reduction mod `2^130 - 5` for `h0 < 2^44`, `h1 < 2^44`, `h2 ≤ 2^42`.
+pub poly1305_final_mod : (h0 h1 h2 : ℕ)
+    → h0 < 2 ^ 44 → h1 < 2 ^ 44 → h2 ≤ 2 ^ 42
+    → let g0_raw = h0 + 5 in
+      let g0 = g0_raw % 2 ^ 44 in
+      let g1_raw = h1 + g0_raw / 2 ^ 44 in
+      let g1 = g1_raw % 2 ^ 44 in
+      let g2 = h2 + g1_raw / 2 ^ 44 in
+      let carry = g2 / 2 ^ 42 in
+      let mask = (2 ^ 64 - carry) % 2 ^ 64 in
+      let nmask = 2 ^ 64 - 1 - mask in
+      let f0 = bit_or (bit_and h0 nmask) (bit_and g0 mask) in
+      let f1 = bit_or (bit_and h1 nmask) (bit_and g1 mask) in
+      let f2 = bit_or (bit_and h2 nmask) (bit_and (g2 % 2 ^ 42) mask) in
+      eval3 f0 f1 f2 ≡ eval3 h0 h1 h2 % POLY1305_P
+poly1305_final_mod h0 h1 h2 hh0 hh1 hh2 =
+    let g0_raw = h0 + 5 in
+    let g0 = g0_raw % 2 ^ 44 in
+    let g1_raw = h1 + g0_raw / 2 ^ 44 in
+    let g1 = g1_raw % 2 ^ 44 in
+    let g2 = h2 + g1_raw / 2 ^ 44 in
+    let carry = g2 / 2 ^ 42 in
+    let mask = (2 ^ 64 - carry) % 2 ^ 64 in
+    let nmask = 2 ^ 64 - 1 - mask in
+    let cases : carry ≡ 0 ⊎ carry ≡ 1 = omega in
+    elim cases [
+      | inl c0 ↦
+          let hm : mask ≡ 0 = omega only c0 in
+          let hnm : nmask ≡ 2 ^ 64 - 1 = omega only hm in
+          let ef0 : bit_or (bit_and h0 nmask) (bit_and g0 mask) ≡ h0 =
+            (λ t. bit_or (bit_and h0 (hnm t)) (bit_and g0 (hm t)))
+            ∙ ap (λ x. bit_or (bit_and h0 (2 ^ 64 - 1)) x) (bit_and-zero g0)
+            ∙ bit_or-zero _
+            ∙ bit_and-two-pow-sub-one 64 h0
+            ∙ mod-eq_of_lt omega in
+          let ef1 : bit_or (bit_and h1 nmask) (bit_and g1 mask) ≡ h1 =
+            (λ t. bit_or (bit_and h1 (hnm t)) (bit_and g1 (hm t)))
+            ∙ ap (λ x. bit_or (bit_and h1 (2 ^ 64 - 1)) x) (bit_and-zero g1)
+            ∙ bit_or-zero _
+            ∙ bit_and-two-pow-sub-one 64 h1
+            ∙ mod-eq_of_lt omega in
+          let ef2 : bit_or (bit_and h2 nmask) (bit_and (g2 % 2 ^ 42) mask) ≡ h2 =
+            (λ t. bit_or (bit_and h2 (hnm t)) (bit_and (g2 % 2 ^ 42) (hm t)))
+            ∙ ap (λ x. bit_or (bit_and h2 (2 ^ 64 - 1)) x) (bit_and-zero (g2 % 2 ^ 42))
+            ∙ bit_or-zero _
+            ∙ bit_and-two-pow-sub-one 64 h2
+            ∙ mod-eq_of_lt omega in
+          (λ t. eval3 (ef0 t) (ef1 t) (ef2 t))
+          ∙ sym (mod-eq_of_lt (omega only (hh0, hh1, hh2, c0)))
+      | inr c1 ↦
+          let hm : mask ≡ 2 ^ 64 - 1 = omega only c1 in
+          let hnm : nmask ≡ 0 = omega only hm in
+          let ef0 : bit_or (bit_and h0 nmask) (bit_and g0 mask) ≡ g0 =
+            (λ t. bit_or (bit_and h0 (hnm t)) (bit_and g0 (hm t)))
+            ∙ ap (λ x. bit_or x (bit_and g0 (2 ^ 64 - 1))) (bit_and-zero h0)
+            ∙ zero-bit_or _
+            ∙ bit_and-two-pow-sub-one 64 g0
+            ∙ mod-eq_of_lt omega in
+          let ef1 : bit_or (bit_and h1 nmask) (bit_and g1 mask) ≡ g1 =
+            (λ t. bit_or (bit_and h1 (hnm t)) (bit_and g1 (hm t)))
+            ∙ ap (λ x. bit_or x (bit_and g1 (2 ^ 64 - 1))) (bit_and-zero h1)
+            ∙ zero-bit_or _
+            ∙ bit_and-two-pow-sub-one 64 g1
+            ∙ mod-eq_of_lt omega in
+          let ef2 : bit_or (bit_and h2 nmask) (bit_and (g2 % 2 ^ 42) mask) ≡ g2 % 2 ^ 42 =
+            (λ t. bit_or (bit_and h2 (hnm t)) (bit_and (g2 % 2 ^ 42) (hm t)))
+            ∙ ap (λ x. bit_or x (bit_and (g2 % 2 ^ 42) (2 ^ 64 - 1))) (bit_and-zero h2)
+            ∙ zero-bit_or _
+            ∙ bit_and-two-pow-sub-one 64 (g2 % 2 ^ 42)
+            ∙ mod-eq_of_lt omega in
+          (λ t. eval3 (ef0 t) (ef1 t) (ef2 t))
+          ∙ omega only (hh0, hh1, hh2, c1)
+    ]
+
+-- Splitting a 128-bit clamped key `r = lo + 2^64 * hi` into `(r0, r1, r2)` in radix 2^44.
+pub clamp_halves_eq : (lo hi : ℕ) → lo < 2 ^ 64 → hi < 2 ^ 64
+    → bit_and lo CLAMP_LO + 2 ^ 64 * bit_and hi CLAMP_HI
+      ≡ bit_and (lo + 2 ^ 64 * hi) CLAMP_MASK
+clamp_halves_eq lo hi hlo hhi =
+    let m_lo : CLAMP_MASK % 2 ^ 64 ≡ CLAMP_LO = refl in
+    let m_hi : CLAMP_MASK / 2 ^ 64 ≡ CLAMP_HI = refl in
+    let e_lo : (lo + 2 ^ 64 * hi) % 2 ^ 64 ≡ lo = omega only hlo in
+    let e_hi : (lo + 2 ^ 64 * hi) / 2 ^ 64 ≡ hi = omega only hlo in
+    let lhs_lo : bit_and (lo + 2 ^ 64 * hi) CLAMP_MASK % 2 ^ 64 ≡ bit_and lo CLAMP_LO =
+      bit_and-mod-two-pow 64 (lo + 2 ^ 64 * hi) CLAMP_MASK
+      ∙ (λ t. bit_and (e_lo t) (m_lo t)) in
+    let lhs_hi : bit_and (lo + 2 ^ 64 * hi) CLAMP_MASK / 2 ^ 64 ≡ bit_and hi CLAMP_HI =
+      bit_and-div-two-pow 64 (lo + 2 ^ 64 * hi) CLAMP_MASK
+      ∙ (λ t. bit_and (e_hi t) (m_hi t)) in
+    omega only (lhs_lo, lhs_hi)

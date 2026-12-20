@@ -9,7 +9,7 @@ Every implementation tier proves functional equivalence to the same RFC 8439 spe
 
 ## Crates
 
-- `spec/` (`chacha20_spec`): Pure AnTT specification of RFC 8439 ChaCha20, bit-rotation and `vpshufb` equivalence lemmas, XOR involutivity, and machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2).
+- `spec/` (`chacha20_spec`): Pure AnTT specifications of RFC 8439 ChaCha20 and Poly1305 (`ChaCha20.antt`, `Poly1305.antt`), bit-rotation and `vpshufb` equivalence lemmas, XOR involutivity, radix-$2^{44}$ modular reduction lemmas, and machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2).
 - `scalar/` (`chacha20_scalar`): Tier 1 safe `#![total]` Rattle scalar implementation.
 - `simd8/` (`chacha20_simd8`): Tier 2 safe `#![total]` 8-block parallel implementation using `core::simd::u32x8`.
 - `avx2/` (`chacha20_avx2`): Tier 3 verified AVX2 (`x86-64-v3`) `asm fn` implementation:
@@ -17,6 +17,7 @@ Every implementation tier proves functional equivalence to the same RFC 8439 spe
   - `Kernel6x.antt` (1663 bytes): 6-block (3-pair, 384-byte) interleaved horizontal AVX2 kernel with zero spills for mid-size remainders (`Kernel6xProof.antt` proves `RattleAssembly.Body.Implements`).
   - `Kernel.antt` (639 bytes): 2-block (128-byte) horizontal AVX2 kernel with zero spills for small remainders (`KernelProof.antt` proves `RattleAssembly.Body.Implements`).
   - `< 128`-byte tails dispatch to `chacha20_scalar::chacha20_xor`.
+- `poly1305/` (`poly1305`): Safe `#![total]` 3-limb radix-$2^{44}$ streaming Poly1305 authenticator (`poly1305_init`, `poly1305_update_block`, `poly1305_update_blocks`, `poly1305_update_padded`, `poly1305_update_partial`, `poly1305_finalize`, `poly1305_mac`) and branch-free 16-byte tag comparison (`ct_eq_16`), verified against RFC 8439 §2.5.
 - `bench/`: Rattle cross-tier benchmark binary (`bench/src/main.rt`), C/OpenSSL reference baseline (`bench/ref_bench.c`), and silicon verification harness for assembled AVX2 kernels (`bench/verify_kernels.c`).
 
 ## Quickstart
@@ -28,7 +29,7 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 ./scripts/task check
 ```
 
-`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 17 proof modules (353 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
+`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 18 standalone proof modules (389 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests when a bootstrapped `rattle` compiler is present.
 
 ## Benchmarks (AMD Ryzen 5 5600X, 200 MiB, idle median of 3 runs)
 

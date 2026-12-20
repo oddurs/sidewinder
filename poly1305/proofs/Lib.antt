@@ -1,0 +1,893 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_spec.specs.ChaCha20 use little_endian, of_little_endian
+from Rattle.chacha20_spec.specs.Poly1305 use
+    CLAMP_HI, CLAMP_LO, CLAMP_MASK, POLY1305_P, clamp_halves_eq, clamp_r, eval3,
+    of_little_endian_append, pad16, pad16_len, poly1305_acc, poly1305_acc_append,
+    poly1305_acc_mod, poly1305_acc_single, poly1305_block_val_eq, poly1305_carry_mod,
+    poly1305_final_mod, poly1305_finish, poly1305_mac, poly1305_mul_reduce_mod, poly1305_step,
+    poly1305_step_mod, read_s
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.poly1305.crate.needs use
+    ct_eq_16-eq-preserved-goal, ct_eq_16-returns-goal, poly1305_finalize-returns-goal,
+    poly1305_init-returns-goal, poly1305_mac-returns-goal, poly1305_mul_step-cast-c2-goal,
+    poly1305_mul_step-overflow_add-e1-goal, poly1305_mul_step-overflow_add-e2-goal,
+    poly1305_mul_step-overflow_add-f0-goal, poly1305_mul_step-overflow_mul-f0-goal,
+    poly1305_mul_step-returns-goal, poly1305_update_block-returns-goal,
+    poly1305_update_blocks-blocks-preserved-goal, poly1305_update_blocks-returns-goal,
+    poly1305_update_padded-copy-init-goal, poly1305_update_padded-copy-preserved-goal,
+    poly1305_update_padded-returns-goal, poly1305_update_partial-copy-init-goal,
+    poly1305_update_partial-copy-preserved-goal, poly1305_update_partial-returns-goal,
+    read_u128_le-returns-goal, read_u64_le-returns-goal
+from Rattle.poly1305.specs use LimbsValid
+from native.Bits use
+    bit_and-le_right, bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff
+from native.Bool use eqb-eq-true_iff
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append,
+    get_or-append_right, get_or-drop, get_or-replicate, get_or-set-ne, get_or-set_same, get_or-take,
+    length, length-append, length-drop, length-replicate, length-set, length-take, lengths,
+    replicate, set, take, take-add, take_of_length-le
+from native.Nat use
+    add-mul, le_dest, le_intro, le_trans, mod-add-mod, mod-eq_of_lt, mod-mod, mul_comm
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+-- ## Shared list and arithmetic helpers
+
+elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
+elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+
+list_eq_of_get_or : (xs ys : List ℕ)
+    → length xs ≡ length ys
+    → ((i : ℕ) → i < length xs → get_or xs i 0 ≡ get_or ys i 0)
+    → xs ≡ ys
+list_eq_of_get_or [] [] _ _ = refl
+list_eq_of_get_or [] (_ ∷ _) hl _ = absurd (omega only hl)
+list_eq_of_get_or (_ ∷ _) [] hl _ = absurd (omega only hl)
+list_eq_of_get_or (x ∷ xs) (y ∷ ys) hl heq =
+    let h0 : x ≡ y = heq 0 (omega only) in
+    let hrest : xs ≡ ys =
+      list_eq_of_get_or xs ys (omega only hl) (λ i hi. heq (suc i) (omega only hi)) in
+    λ t. h0 t ∷ hrest t
+
+append_nil : (xs : List ℕ) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (λ r. x ∷ r) (append_nil xs)
+
+take8_drop : (xs : List ℕ) (off : ℕ) → off + 8 ≤ length xs
+    → take 8 (drop off xs)
+      ≡ [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0,
+          get_or xs (off + 4) 0, get_or xs (off + 5) 0, get_or xs (off + 6) 0, get_or xs (off + 7) 0 ]
+take8_drop xs off hfit =
+    let lhs = take 8 (drop off xs) in
+    let rhs =
+          [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0,
+            get_or xs (off + 4) 0, get_or xs (off + 5) 0, get_or xs (off + 6) 0, get_or xs (off + 7) 0 ] in
+    let hlen : length lhs ≡ 8 =
+      length-take 8 (drop off xs) ∙ ap (λ d. min 8 d) (length-drop off xs) ∙ omega only hfit in
+    list_eq_of_get_or lhs rhs hlen (λ i hi.
+      let hi8 : i < 8 = omega only (hi, hlen) in
+      let g : get_or lhs i 0 ≡ get_or xs (off + i) 0 =
+        get_or-take 8 (drop off xs) i 0 hi8 ∙ get_or-drop off xs i 0 in
+      g ∙ elim i as (λ k. k < 8 → get_or xs (off + k) 0 ≡ get_or rhs k 0) [
+        | zero ↦ λ _. ap (λ idx. get_or xs idx 0) (omega only)
+        | suc zero ↦ λ _. refl
+        | suc (suc zero) ↦ λ _. refl
+        | suc (suc (suc zero)) ↦ λ _. refl
+        | suc (suc (suc (suc zero))) ↦ λ _. refl
+        | suc (suc (suc (suc (suc zero)))) ↦ λ _. refl
+        | suc (suc (suc (suc (suc (suc zero))))) ↦ λ _. refl
+        | suc (suc (suc (suc (suc (suc (suc zero)))))) ↦ λ _. refl
+        | suc (suc (suc (suc (suc (suc (suc (suc _))))))) ↦ λ h. absurd (omega only h)
+      ] hi8)
+
+take16_split : (xs : List ℕ) (off : ℕ) → off + 16 ≤ length xs
+    → take 16 (drop off xs) ≡ take 8 (drop off xs) ++ take 8 (drop (off + 8) xs)
+take16_split xs off hfit =
+    let lhs = take 16 (drop off xs) in
+    let a = take 8 (drop off xs) in
+    let b = take 8 (drop (off + 8) xs) in
+    let hl : length lhs ≡ 16 =
+      length-take 16 (drop off xs) ∙ ap (λ d. min 16 d) (length-drop off xs) ∙ omega only hfit in
+    let ha : length a ≡ 8 =
+      length-take 8 (drop off xs) ∙ ap (λ d. min 8 d) (length-drop off xs) ∙ omega only hfit in
+    let hb : length b ≡ 8 =
+      length-take 8 (drop (off + 8) xs) ∙ ap (λ d. min 8 d) (length-drop (off + 8) xs) ∙ omega only hfit in
+    let hr : length (a ++ b) ≡ 16 = length-append a b ∙ omega only (ha, hb) in
+    list_eq_of_get_or lhs (a ++ b) (hl ∙ sym hr) (λ i hi.
+      let hi16 : i < 16 = omega only (hi, hl) in
+      let gl : get_or lhs i 0 ≡ get_or xs (off + i) 0 =
+        get_or-take 16 (drop off xs) i 0 hi16 ∙ get_or-drop off xs i 0 in
+      elim (dec_lt i 8) [
+        | yes lt ↦
+            let ga : get_or (a ++ b) i 0 ≡ get_or xs (off + i) 0 =
+              get_or-append a b 0 i (omega only (lt, ha))
+              ∙ get_or-take 8 (drop off xs) i 0 lt
+              ∙ get_or-drop off xs i 0 in
+            gl ∙ sym ga
+        | no ge ↦
+            let gb : get_or (a ++ b) i 0 ≡ get_or xs (off + i) 0 =
+              get_or-append_right a b 0 i (omega only (ge, ha))
+              ∙ ap (λ idx. get_or b idx 0) (omega only ha)
+              ∙ get_or-take 8 (drop (off + 8) xs) (i - 8) 0 (omega only (hi16, ge))
+              ∙ get_or-drop (off + 8) xs (i - 8) 0
+              ∙ ap (λ idx. get_or xs idx 0) (omega only ge) in
+            gl ∙ sym gb
+      ])
+
+of_le_take16_halves : (xs : List ℕ) (off : ℕ) → off + 16 ≤ length xs
+    → of_little_endian (take 8 (drop off xs))
+      + 2 ^ 64 * of_little_endian (take 8 (drop (off + 8) xs))
+      ≡ of_little_endian (take 16 (drop off xs))
+of_le_take16_halves xs off hfit =
+    let a = take 8 (drop off xs) in
+    let b = take 8 (drop (off + 8) xs) in
+    let ha : length a ≡ 8 =
+      length-take 8 (drop off xs) ∙ ap (λ d. min 8 d) (length-drop off xs) ∙ omega only hfit in
+    let p_eq : 2 ^ (8 * length a) ≡ 2 ^ 64 = ap (λ n. 2 ^ (8 * n)) ha in
+    ap (λ c. of_little_endian a + c * of_little_endian b) (sym p_eq)
+    ∙ sym (of_little_endian_append a b)
+    ∙ ap of_little_endian (sym (take16_split xs off hfit))
+
+of_le_zeros : (n : ℕ) → of_little_endian (replicate n 0) ≡ 0
+unfolding replicate
+of_le_zeros zero = refl
+of_le_zeros (suc n) = ap (λ x. 0 + 256 * x) (of_le_zeros n)
+
+of_le_append_zeros : (xs : List ℕ) (n : ℕ)
+    → of_little_endian (xs ++ replicate n 0) ≡ of_little_endian xs
+of_le_append_zeros xs n =
+    of_little_endian_append xs (replicate n 0)
+    ∙ ap (λ z. of_little_endian xs + 2 ^ (8 * length xs) * z) (of_le_zeros n)
+    ∙ omega only
+
+take_add_split : (xs : List ℕ) (off n : ℕ) → off + n ≤ length xs
+    → take (off + n) xs ≡ take off xs ++ take n (drop off xs)
+take_add_split xs off n _ = take-add off n xs
+
+mul_le_left : (a A b : ℕ) → a ≤ A → a * b ≤ A * b
+mul_le_left a A b h =
+    let (k, hk) = le_dest h in
+    le_intro (a * b) (k * b) (sym (add-mul a k b) ∙ ap (λ x. x * b) hk)
+
+mul_le_mul : (a A b B : ℕ) → a ≤ A → b ≤ B → a * b ≤ A * B
+mul_le_mul a A b B ha hb =
+    le_trans (mul_le_left a A b ha)
+      (rw (mul_comm A b, mul_comm A B) (mul_le_left b B A hb))
+
+mul_step_bounds : (h0 h1 h2 r0 r1 r2 s1 s2 m0 m1 m2 : ℕ)
+    → h0 < 2 ^ 44 → h1 < 2 ^ 44 → h2 ≤ 2 ^ 42
+    → r0 < 2 ^ 44 → r1 < 2 ^ 44 → r2 < 2 ^ 40
+    → s1 ≡ 20 * r1 → s2 ≡ 20 * r2
+    → m0 < 2 ^ 44 → m1 < 2 ^ 44 → m2 < 2 ^ 41
+    → let a0 = h0 + m0 in let a1 = h1 + m1 in let a2 = h2 + m2 in
+      let d0 = a0 * r0 + a1 * s2 + a2 * s1 in
+      let d1 = a0 * r1 + a1 * r0 + a2 * s2 in
+      let d2 = a0 * r2 + a1 * r1 + a2 * r0 in
+      (d0 < 2 ^ 93) × (d1 < 2 ^ 91) × (d2 < 2 ^ 90)
+mul_step_bounds h0 h1 h2 r0 r1 r2 s1 s2 m0 m1 m2 hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 =
+    let a0 = h0 + m0 in let a1 = h1 + m1 in let a2 = h2 + m2 in
+    let ha0 : a0 ≤ 2 ^ 45 = omega only (hh0, hm0) in
+    let ha1 : a1 ≤ 2 ^ 45 = omega only (hh1, hm1) in
+    let ha2 : a2 ≤ 2 ^ 43 = omega only (hh2, hm2) in
+    let hr0' : r0 ≤ 2 ^ 44 = omega only hr0 in
+    let hr1' : r1 ≤ 2 ^ 44 = omega only hr1 in
+    let hr2' : r2 ≤ 2 ^ 40 = omega only hr2 in
+    let hs1' : s1 ≤ 20 * 2 ^ 44 = omega only (hs1, hr1) in
+    let hs2' : s2 ≤ 20 * 2 ^ 40 = omega only (hs2, hr2) in
+    let p00 = mul_le_mul a0 (2 ^ 45) r0 (2 ^ 44) ha0 hr0' in
+    let p1s2 = mul_le_mul a1 (2 ^ 45) s2 (20 * 2 ^ 40) ha1 hs2' in
+    let p2s1 = mul_le_mul a2 (2 ^ 43) s1 (20 * 2 ^ 44) ha2 hs1' in
+    let p01 = mul_le_mul a0 (2 ^ 45) r1 (2 ^ 44) ha0 hr1' in
+    let p10 = mul_le_mul a1 (2 ^ 45) r0 (2 ^ 44) ha1 hr0' in
+    let p2s2 = mul_le_mul a2 (2 ^ 43) s2 (20 * 2 ^ 40) ha2 hs2' in
+    let p02 = mul_le_mul a0 (2 ^ 45) r2 (2 ^ 40) ha0 hr2' in
+    let p11 = mul_le_mul a1 (2 ^ 45) r1 (2 ^ 44) ha1 hr1' in
+    let p20 = mul_le_mul a2 (2 ^ 43) r0 (2 ^ 44) ha2 hr0' in
+    ( omega only (p00, p1s2, p2s1)
+    , omega only (p01, p10, p2s2)
+    , omega only (p02, p11, p20) )
+
+block_limbs_eval : (lo hi : ℕ) → lo < 2 ^ 64 → hi < 2 ^ 64
+    → let m0 = bit_and lo 17592186044415 in
+      let m1 = (lo / 2 ^ 44) + (((bit_and hi 16777215) * 2 ^ 20) % 2 ^ 64) in
+      let m2 = (hi / 2 ^ 24) + 1099511627776 in
+      eval3 m0 m1 m2 ≡ lo + 2 ^ 64 * hi + 2 ^ 128
+block_limbs_eval lo hi hlo hhi =
+    let e0 : bit_and lo 17592186044415 ≡ lo % 2 ^ 44 = bit_and-two-pow-sub-one 44 lo in
+    let e1 : bit_and hi 16777215 ≡ hi % 2 ^ 24 = bit_and-two-pow-sub-one 24 hi in
+    omega only (hlo, hhi, e0, e1)
+
+partial_limbs_eval : (lo hi : ℕ) → lo < 2 ^ 64 → hi < 2 ^ 64
+    → let m0 = bit_and lo 17592186044415 in
+      let m1 = (lo / 2 ^ 44) + (((bit_and hi 16777215) * 2 ^ 20) % 2 ^ 64) in
+      let m2 = hi / 2 ^ 24 in
+      eval3 m0 m1 m2 ≡ lo + 2 ^ 64 * hi
+partial_limbs_eval lo hi hlo hhi =
+    let e0 : bit_and lo 17592186044415 ≡ lo % 2 ^ 44 = bit_and-two-pow-sub-one 44 lo in
+    let e1 : bit_and hi 16777215 ≡ hi % 2 ^ 24 = bit_and-two-pow-sub-one 24 hi in
+    omega only (hlo, hhi, e0, e1)
+
+-- ## 1. Little-endian readers
+
+pub read_u64_le-returns {𝓁} : read_u64_le-returns-goal {𝓁}
+read_u64_le-returns known =
+    let xs = known.args.bytes.now in
+    let off = known.args.off in
+    let b0 = elem_eq_get_or xs off known.element-bytes.value known.element-bytes.is in
+    let b1 = elem_eq_get_or xs (off + 1) known.element-bytes-2.value known.element-bytes-2.is in
+    let b2 = elem_eq_get_or xs (off + 2) known.element-bytes-3.value known.element-bytes-3.is in
+    let b3 = elem_eq_get_or xs (off + 3) known.element-bytes-4.value known.element-bytes-4.is in
+    let b4 = elem_eq_get_or xs (off + 4) known.element-bytes-5.value known.element-bytes-5.is in
+    let b5 = elem_eq_get_or xs (off + 5) known.element-bytes-6.value known.element-bytes-6.is in
+    let b6 = elem_eq_get_or xs (off + 6) known.element-bytes-7.value known.element-bytes-7.is in
+    let b7 = elem_eq_get_or xs (off + 7) known.element-bytes-8.value known.element-bytes-8.is in
+    let list_eq :
+          [ known.element-bytes.value, known.element-bytes-2.value,
+            known.element-bytes-3.value, known.element-bytes-4.value,
+            known.element-bytes-5.value, known.element-bytes-6.value,
+            known.element-bytes-7.value, known.element-bytes-8.value ]
+          ≡ take 8 (drop off xs) =
+        (λ i. [ b0 i, b1 i, b2 i, b3 i, b4 i, b5 i, b6 i, b7 i ])
+        ∙ sym (take8_drop xs off known.requires) in
+    known.from_le_bytes.ensures.value.0 ∙ ap of_little_endian list_eq
+
+pub read_u128_le-returns {𝓁} : read_u128_le-returns-goal {𝓁}
+read_u128_le-returns known =
+    let lo = known.read_u64_le-lo.result in
+    let hi = known.read_u64_le-hi.result in
+    let h_comb : lo + ((hi * 2 ^ 64) % 2 ^ 128) ≡ lo + 2 ^ 64 * hi =
+      omega only (known.read_u64_le-lo.range, known.read_u64_le-hi.range) in
+    h_comb
+    ∙ (λ t. known.read_u64_le-lo.ensures.value t + 2 ^ 64 * known.read_u64_le-hi.ensures.value t)
+    ∙ of_le_take16_halves known.args.bytes.now known.args.off known.requires
+
+-- ## 2. Poly1305 initialization
+
+pub poly1305_init-returns {𝓁} : poly1305_init-returns-goal {𝓁}
+poly1305_init-returns known =
+    let key = known.args.key.now in
+    let lo = known.read_u64_le.result in
+    let hi = known.read_u64_le-2.result in
+    let t0_le : known.t0.result ≤ CLAMP_LO =
+      rw known.t0.is (bit_and-le_right lo CLAMP_LO) in
+    let t1_le : known.t1.result ≤ CLAMP_HI =
+      rw known.t1.is (bit_and-le_right hi CLAMP_HI) in
+    let r_eq_sum : known.r.result ≡ known.t0.result + 2 ^ 64 * known.t1.result =
+      omega only (known.r.is, known.t0.range, known.t1.range) in
+    let r_eq_clamp : known.r.result ≡ clamp_r key =
+      r_eq_sum
+      ∙ (λ t. known.t0.is t + 2 ^ 64 * known.t1.is t)
+      ∙ clamp_halves_eq lo hi known.read_u64_le.range known.read_u64_le-2.range
+      ∙ ap (λ x. bit_and x CLAMP_MASK)
+          ((λ t. known.read_u64_le.ensures.value t + 2 ^ 64 * known.read_u64_le-2.ensures.value t)
+           ∙ of_le_take16_halves key 0 (omega only known.ranges.key-length)) in
+    let r0_eq : known.r0.result ≡ known.r.result % 2 ^ 44 =
+      known.r0.is ∙ bit_and-two-pow-sub-one 44 known.r.result in
+    let r1_eq : known.r1.result ≡ (known.r.result / 2 ^ 44) % 2 ^ 44 =
+      known.r1.is ∙ bit_and-two-pow-sub-one 44 (known.r.result / 2 ^ 44) in
+    let r2_eq : known.r2.result ≡ known.r.result / 2 ^ 88 = known.r2.is in
+    let eval_r : eval3 known.r0.result known.r1.result known.r2.result ≡ clamp_r key =
+      omega only (r0_eq, r1_eq, r2_eq) ∙ r_eq_clamp in
+    ( ( omega only
+      , omega only
+      , omega only
+      , omega only r0_eq
+      , omega only r1_eq
+      , omega only (r2_eq, r_eq_sum, t0_le, t1_le)
+      , omega only known.s1.is
+      , omega only known.s2.is
+      , known.read_u128_le-pad.range )
+    , eval_r
+    , known.read_u128_le-pad.ensures.value
+    , refl )
+
+-- ## 3. Radix-2^44 multiply-accumulate step
+
+pub poly1305_mul_step-overflow_add-e1 {𝓁} : poly1305_mul_step-overflow_add-e1-goal {𝓁}
+poly1305_mul_step-overflow_add-e1 known =
+    let (lv, hm0, hm1, hm2) = known.requires in
+    let f = known.fields_of-st in
+    let lv' = subst LimbsValid f.is lv in
+    let (hh0, hh1, hh2, hr0, hr1, hr2, hs1, hs2, _) = lv' in
+    let (bd0, bd1, _) = mul_step_bounds f.h0 f.h1 f.h2 f.r0 f.r1 f.r2 f.s1 f.s2
+          known.args.m0 known.args.m1 known.args.m2
+          hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 in
+    let hd0 : known.d0.result < 2 ^ 93 =
+      rw (known.d0.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.s1.is, known.s2.is) bd0 in
+    let hd1 : known.d1.result < 2 ^ 91 =
+      rw (known.d1.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.s2.is) bd1 in
+    omega only (hd0, hd1, known.c0.is)
+
+pub poly1305_mul_step-overflow_add-e2 {𝓁} : poly1305_mul_step-overflow_add-e2-goal {𝓁}
+poly1305_mul_step-overflow_add-e2 known =
+    let (lv, hm0, hm1, hm2) = known.requires in
+    let f = known.fields_of-st in
+    let lv' = subst LimbsValid f.is lv in
+    let (hh0, hh1, hh2, hr0, hr1, hr2, hs1, hs2, _) = lv' in
+    let (bd0, bd1, bd2) = mul_step_bounds f.h0 f.h1 f.h2 f.r0 f.r1 f.r2 f.s1 f.s2
+          known.args.m0 known.args.m1 known.args.m2
+          hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 in
+    let hd0 : known.d0.result < 2 ^ 93 =
+      rw (known.d0.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.s1.is, known.s2.is) bd0 in
+    let hd1 : known.d1.result < 2 ^ 91 =
+      rw (known.d1.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.s2.is) bd1 in
+    let hd2 : known.d2.result < 2 ^ 90 =
+      rw (known.d2.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.r2.is) bd2 in
+    omega only (hd0, hd1, hd2, known.c0.is, known.e1.is, known.c1.is)
+
+pub poly1305_mul_step-cast-c2 {𝓁} : poly1305_mul_step-cast-c2-goal {𝓁}
+poly1305_mul_step-cast-c2 known =
+    let (lv, hm0, hm1, hm2) = known.requires in
+    let f = known.fields_of-st in
+    let lv' = subst LimbsValid f.is lv in
+    let (hh0, hh1, hh2, hr0, hr1, hr2, hs1, hs2, _) = lv' in
+    let (bd0, bd1, bd2) = mul_step_bounds f.h0 f.h1 f.h2 f.r0 f.r1 f.r2 f.s1 f.s2
+          known.args.m0 known.args.m1 known.args.m2
+          hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 in
+    let hd0 : known.d0.result < 2 ^ 93 =
+      rw (known.d0.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.s1.is, known.s2.is) bd0 in
+    let hd1 : known.d1.result < 2 ^ 91 =
+      rw (known.d1.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.s2.is) bd1 in
+    let hd2 : known.d2.result < 2 ^ 90 =
+      rw (known.d2.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.r2.is) bd2 in
+    omega only (hd0, hd1, hd2, known.c0.is, known.e1.is, known.c1.is, known.e2.is)
+
+pub poly1305_mul_step-overflow_mul-f0 {𝓁} : poly1305_mul_step-overflow_mul-f0-goal {𝓁}
+poly1305_mul_step-overflow_mul-f0 known =
+    let (lv, hm0, hm1, hm2) = known.requires in
+    let f = known.fields_of-st in
+    let lv' = subst LimbsValid f.is lv in
+    let (hh0, hh1, hh2, hr0, hr1, hr2, hs1, hs2, _) = lv' in
+    let (bd0, bd1, bd2) = mul_step_bounds f.h0 f.h1 f.h2 f.r0 f.r1 f.r2 f.s1 f.s2
+          known.args.m0 known.args.m1 known.args.m2
+          hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 in
+    let hd0 : known.d0.result < 2 ^ 93 =
+      rw (known.d0.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.s1.is, known.s2.is) bd0 in
+    let hd1 : known.d1.result < 2 ^ 91 =
+      rw (known.d1.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.s2.is) bd1 in
+    let hd2 : known.d2.result < 2 ^ 90 =
+      rw (known.d2.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.r2.is) bd2 in
+    omega only (hd0, hd1, hd2, known.c0.is, known.e1.is, known.c1.is, known.e2.is, known.c2.is)
+
+pub poly1305_mul_step-overflow_add-f0 {𝓁} : poly1305_mul_step-overflow_add-f0-goal {𝓁}
+poly1305_mul_step-overflow_add-f0 known =
+    let (lv, hm0, hm1, hm2) = known.requires in
+    let f = known.fields_of-st in
+    let lv' = subst LimbsValid f.is lv in
+    let (hh0, hh1, hh2, hr0, hr1, hr2, hs1, hs2, _) = lv' in
+    let (bd0, bd1, bd2) = mul_step_bounds f.h0 f.h1 f.h2 f.r0 f.r1 f.r2 f.s1 f.s2
+          known.args.m0 known.args.m1 known.args.m2
+          hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 in
+    let hd0 : known.d0.result < 2 ^ 93 =
+      rw (known.d0.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.s1.is, known.s2.is) bd0 in
+    let hd1 : known.d1.result < 2 ^ 91 =
+      rw (known.d1.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.s2.is) bd1 in
+    let hd2 : known.d2.result < 2 ^ 90 =
+      rw (known.d2.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.r2.is) bd2 in
+    let h0_eq : known.h0.result ≡ known.d0.result % 2 ^ 44 =
+      known.h0.is ∙ bit_and-two-pow-sub-one 44 known.d0.result in
+    omega only (hd0, hd1, hd2, known.c0.is, known.e1.is, known.c1.is, known.e2.is, known.c2.is, h0_eq)
+
+pub poly1305_mul_step-returns {𝓁} : poly1305_mul_step-returns-goal {𝓁}
+poly1305_mul_step-returns known =
+    let (lv, hm0, hm1, hm2) = known.requires in
+    let f = known.fields_of-st in
+    let lv' = subst LimbsValid f.is lv in
+    let (hh0, hh1, hh2, hr0, hr1, hr2, hs1, hs2, hpad) = lv' in
+    let (bd0, bd1, bd2) = mul_step_bounds f.h0 f.h1 f.h2 f.r0 f.r1 f.r2 f.s1 f.s2
+          known.args.m0 known.args.m1 known.args.m2
+          hh0 hh1 hh2 hr0 hr1 hr2 hs1 hs2 hm0 hm1 hm2 in
+    let hd0 : known.d0.result < 2 ^ 93 =
+      rw (known.d0.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.s1.is, known.s2.is) bd0 in
+    let hd1 : known.d1.result < 2 ^ 91 =
+      rw (known.d1.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.s2.is) bd1 in
+    let hd2 : known.d2.result < 2 ^ 90 =
+      rw (known.d2.is, known.a0.is, known.a1.is, known.a2.is,
+          known.r0.is, known.r1.is, known.r2.is) bd2 in
+    let h0_eq : known.h0.result ≡ known.d0.result % 2 ^ 44 =
+      known.h0.is ∙ bit_and-two-pow-sub-one 44 known.d0.result in
+    let h1_eq : known.h1.result ≡ known.e1.result % 2 ^ 44 =
+      known.h1.is ∙ bit_and-two-pow-sub-one 44 known.e1.result in
+    let h2_eq : known.h2.result ≡ known.e2.result % 2 ^ 42 =
+      known.h2.is ∙ bit_and-two-pow-sub-one 42 known.e2.result in
+    let nh0_eq : known.nh0.result ≡ known.f0.result % 2 ^ 44 =
+      known.nh0.is ∙ bit_and-two-pow-sub-one 44 known.f0.result in
+    let nh1_eq : known.nh1.result ≡ known.f1.result % 2 ^ 44 =
+      known.nh1.is ∙ bit_and-two-pow-sub-one 44 known.f1.result in
+    let e_f0 : known.f0.result ≡ known.d0.result % 2 ^ 44 + 5 * ((known.d2.result + (known.d1.result + known.d0.result / 2 ^ 44) / 2 ^ 44) / 2 ^ 42) =
+      omega only (known.f0.is, h0_eq, known.c2.is, known.e2.is, known.c1.is, known.e1.is, known.c0.is) in
+    let e_f1 : known.f1.result ≡ (known.d1.result + known.d0.result / 2 ^ 44) % 2 ^ 44 + known.f0.result / 2 ^ 44 =
+      omega only (known.f1.is, h1_eq, known.e1.is, known.c0.is) in
+    let e_h2 : known.h2.result ≡ (known.d2.result + (known.d1.result + known.d0.result / 2 ^ 44) / 2 ^ 44) % 2 ^ 42 =
+      omega only (h2_eq, known.e2.is, known.c1.is, known.e1.is, known.c0.is) in
+    let carry_step :
+          eval3 known.nh0.result known.nh1.result known.nh2.result % POLY1305_P
+          ≡ eval3 known.d0.result known.d1.result known.d2.result % POLY1305_P =
+      ap (λ x. x % POLY1305_P)
+        (omega only (nh0_eq, nh1_eq, known.nh2.is, e_f0, e_f1, e_h2))
+      ∙ poly1305_carry_mod known.d0.result known.d1.result known.d2.result in
+    let d_eq :
+          eval3 known.d0.result known.d1.result known.d2.result % POLY1305_P
+          ≡ (eval3 known.a0.result known.a1.result known.a2.result
+             * eval3 f.r0 f.r1 f.r2) % POLY1305_P =
+      ap (λ x. x % POLY1305_P)
+        (rw (known.d0.is, known.d1.is, known.d2.is, known.r0.is, known.r1.is, known.r2.is,
+             known.s1.is, known.s2.is, hs1, hs2) refl)
+      ∙ sym (poly1305_mul_reduce_mod known.a0.result known.a1.result known.a2.result f.r0 f.r1 f.r2) in
+    let sum_eq :
+          eval3 known.a0.result known.a1.result known.a2.result
+          ≡ eval3 f.h0 f.h1 f.h2 + eval3 known.args.m0 known.args.m1 known.args.m2 =
+      omega only (known.a0.is, known.a1.is, known.a2.is) in
+    let mod_ok :
+          eval3 known.nh0.result known.nh1.result known.nh2.result % POLY1305_P
+          ≡ ((eval3 f.h0 f.h1 f.h2 + eval3 known.args.m0 known.args.m1 known.args.m2)
+             * eval3 f.r0 f.r1 f.r2) % POLY1305_P =
+      carry_step ∙ d_eq ∙ ap (λ x. (x * eval3 f.r0 f.r1 f.r2) % POLY1305_P) sum_eq in
+    let hnh2_le : known.nh2.result ≤ 2 ^ 42 =
+      omega only (known.nh2.is, h2_eq, known.f1.is, h1_eq, known.f0.is, h0_eq, known.c2.is,
+                  known.e2.is, known.c1.is, known.e1.is, known.c0.is, hd0, hd1, hd2) in
+    rw (known.end-st, f.is)
+      ( ( omega only nh0_eq
+        , omega only nh1_eq
+        , hnh2_le
+        , hr0, hr1, hr2, hs1, hs2, hpad )
+      , refl, refl, refl, refl, refl, refl
+      , mod_ok )
+
+-- ## 4. Full block and streaming updates
+
+pub poly1305_update_block-returns {𝓁} : poly1305_update_block-returns-goal {𝓁}
+poly1305_update_block-returns known =
+    let (lv, er0, er1, er2, es1, es2, epad, emod) = known.poly1305_mul_step.ensures.value in
+    let blk = known.args.blk.now in
+    let lo = known.read_u64_le-lo.result in
+    let hi = known.read_u64_le-hi.result in
+    let take_all : take 16 (drop 0 blk) ≡ blk = take_of_length-le blk {i = 16} (omega only known.ranges.blk-length) in
+    let ev_m : eval3 known.m0.result known.m1.result known.m2.result ≡ of_little_endian (blk ++ [ 1 ]) =
+      let e128 : 128 ≡ 8 * length blk = omega only known.ranges.blk-length in
+      (λ t. eval3 (known.m0.is t) (known.m1.is t) (known.m2.is t))
+      ∙ block_limbs_eval lo hi known.read_u64_le-lo.range known.read_u64_le-hi.range
+      ∙ ap (λ x. x + 2 ^ 128)
+          ((λ t. known.read_u64_le-lo.ensures.value t + 2 ^ 64 * known.read_u64_le-hi.ensures.value t)
+           ∙ of_le_take16_halves blk 0 (omega only known.ranges.blk-length)
+           ∙ ap of_little_endian take_all)
+      ∙ ap (λ e. of_little_endian blk + 2 ^ e) e128
+      ∙ sym (poly1305_block_val_eq blk) in
+    let r = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let h = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 in
+    let step_eq :
+          ((h + eval3 known.m0.result known.m1.result known.m2.result) * r) % POLY1305_P
+          ≡ poly1305_step r (h % POLY1305_P) blk =
+      ap (λ m. ((h + m) * r) % POLY1305_P) ev_m
+      ∙ poly1305_step_mod r h (h % POLY1305_P) blk (sym (mod-mod h POLY1305_P)) in
+    (lv, er0, er1, er2, es1, es2, epad, emod ∙ step_eq)
+
+pub poly1305_update_blocks-blocks-preserved {𝓁} : poly1305_update_blocks-blocks-preserved-goal {𝓁}
+poly1305_update_blocks-blocks-preserved known =
+    let (_, off_le, off_mod, kr0, kr1, kr2, ks1, ks2, kpad, kacc) = known.blocks.invariant in
+    let (nlv, er0, er1, er2, es1, es2, epad, emod) = known.poly1305_mul_step.ensures.value in
+    let bs = known.args.data.now in
+    let off = known.blocks.off in
+    let hfit : off + 16 ≤ length bs =
+      omega only (known.blocks-test.is, known.len-len.ensures.value, off_mod, known.requires.1) in
+    let blk = take 16 (drop off bs) in
+    let hblk_len : length blk ≡ 16 =
+      length-take 16 (drop off bs) ∙ ap (λ d. min 16 d) (length-drop off bs) ∙ omega only hfit in
+    let lo = known.read_u64_le-lo.result in
+    let hi = known.read_u64_le-hi.result in
+    let ev_m : eval3 known.m0.result known.m1.result known.m2.result ≡ of_little_endian (blk ++ [ 1 ]) =
+      let e128 : 128 ≡ 8 * length blk = omega only hblk_len in
+      (λ t. eval3 (known.m0.is t) (known.m1.is t) (known.m2.is t))
+      ∙ block_limbs_eval lo hi known.read_u64_le-lo.range known.read_u64_le-hi.range
+      ∙ ap (λ x. x + 2 ^ 128)
+          ((λ t. known.read_u64_le-lo.ensures.value t + 2 ^ 64 * known.read_u64_le-hi.ensures.value t)
+           ∙ of_le_take16_halves bs off hfit)
+      ∙ ap (λ e. of_little_endian blk + 2 ^ e) e128
+      ∙ sym (poly1305_block_val_eq blk) in
+    let r = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let r_cur = eval3 known.blocks.st.r0 known.blocks.st.r1 known.blocks.st.r2 in
+    let r_eq : r_cur ≡ r = λ t. eval3 (kr0 t) (kr1 t) (kr2 t) in
+    let h_cur = eval3 known.blocks.st.h0 known.blocks.st.h1 known.blocks.st.h2 in
+    let acc0 = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P in
+    let htake_len : length (take off bs) % 16 ≡ 0 =
+      ap (λ n. n % 16) (length-take off bs ∙ omega only hfit) ∙ off_mod in
+    let acc_eq :
+          eval3 known.borrow-poly1305_mul_step.new.h0 known.borrow-poly1305_mul_step.new.h1
+            known.borrow-poly1305_mul_step.new.h2 % POLY1305_P
+          ≡ poly1305_acc r acc0 (take known.off.result bs) =
+      emod
+      ∙ (λ t. ((h_cur + ev_m t) * r_eq t) % POLY1305_P)
+      ∙ poly1305_step_mod r h_cur (poly1305_acc r acc0 (take off bs)) blk
+          (kacc ∙ sym (poly1305_acc_mod r acc0 (take off bs) (mod-mod _ POLY1305_P)))
+      ∙ sym (poly1305_acc_single r (poly1305_acc r acc0 (take off bs)) blk
+               (omega only hblk_len) (omega only hblk_len))
+      ∙ sym (poly1305_acc_append r acc0 (take off bs) blk htake_len)
+      ∙ ap (poly1305_acc r acc0) (sym (take_add_split bs off 16 hfit)
+                                  ∙ ap (λ n. take n bs) (sym known.off.is)) in
+    ( nlv
+    , omega only (known.off.is, hfit, known.len-len.ensures.value)
+    , omega only (known.off.is, off_mod)
+    , er0 ∙ kr0, er1 ∙ kr1, er2 ∙ kr2, es1 ∙ ks1, es2 ∙ ks2, epad ∙ kpad
+    , acc_eq )
+
+pub poly1305_update_blocks-returns {𝓁} : poly1305_update_blocks-returns-goal {𝓁}
+poly1305_update_blocks-returns known =
+    let (lv, off_le, _, kr0, kr1, kr2, ks1, ks2, kpad, kacc) = known.blocks.invariant in
+    let off_eq : known.blocks.off ≡ length known.args.data.now =
+      omega only (off_le, known.blocks-test.is, known.len-len.ensures.value) in
+    let take_all : take known.blocks.off known.args.data.now ≡ known.args.data.now =
+      take_of_length-le known.args.data.now (omega only off_eq) in
+    rw known.end-st
+      ( lv, kr0, kr1, kr2, ks1, ks2, kpad
+      , kacc ∙ ap (poly1305_acc _ _) take_all )
+
+-- ## 5. Streaming padded and partial updates
+
+pub poly1305_update_padded-copy-init {𝓁} : poly1305_update_padded-copy-init-goal {𝓁}
+poly1305_update_padded-copy-init known =
+    ( length-replicate 16 0
+    , omega only
+    , λ _ hk. absurd (omega only hk)
+    , λ k _ hk. get_or-replicate 0 0 16 hk )
+
+pub poly1305_update_padded-copy-preserved {𝓁} : poly1305_update_padded-copy-preserved-goal {𝓁}
+poly1305_update_padded-copy-preserved known =
+    let (hlen, _, hlo, hhi) = known.copy.invariant in
+    let j = known.copy.j in
+    let val_eq : known.element-data.value ≡ get_or known.args.data.now (known.bulk.result + j) 0 =
+      elem_eq_get_or known.args.data.now (known.bulk.result + j) known.element-data.value known.element-data.is in
+    ( length-set known.copy.buf j known.element-data.value ∙ hlen
+    , omega only (known.j.is, known.copy-test.is)
+    , λ k hk. elim (ℕ_discrete k j) [
+        | yes keq ↦
+            ap (λ idx. get_or (set known.copy.buf j known.element-data.value) idx 0) keq
+            ∙ get_or-set_same known.copy.buf j known.element-data.value 0 (omega only (hlen, known.copy-test.is, known.rem.is))
+            ∙ val_eq
+            ∙ ap (λ idx. get_or known.args.data.now (known.bulk.result + idx) 0) (sym keq)
+        | no kne ↦
+            get_or-set-ne known.copy.buf j k known.element-data.value 0 (λ e. kne (sym e))
+            ∙ hlo k (omega only (hk, known.j.is, kne))
+      ]
+    , λ k hge hk.
+        get_or-set-ne known.copy.buf j k known.element-data.value 0 (λ e. omega only (e, hge, known.j.is))
+        ∙ hhi k (omega only (hge, known.j.is)) hk )
+
+pub poly1305_update_padded-returns {𝓁} : poly1305_update_padded-returns-goal {𝓁}
+unfolding replicate
+poly1305_update_padded-returns known =
+    let (blv, br0, br1, br2, bs1, bs2, bpad, bacc) = known.poly1305_update_blocks.ensures.value in
+    let bs = known.args.data.now in
+    let len_eq : known.len-len.result ≡ length bs = known.len-len.ensures.value in
+    let idx_eq : known.index.result.now ≡ take known.bulk.result bs = known.index.ensures.value in
+    let r = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let acc0 = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P in
+    elim known.if-rem-gt0.branch [
+      | inl w ↦
+          let (hlv, hr0, hr1, hr2, hs1, hs2, hpad, hacc) = w.poly1305_update_block.ensures.value in
+          let (c_len, c_jle, c_lo, c_hi) = w.copy.invariant in
+          let cj_eq : w.copy.j ≡ known.rem.result = omega only (c_jle, w.copy-test.is) in
+          let ht_len : length (take known.bulk.result bs) ≡ known.bulk.result =
+            length-take known.bulk.result bs ∙ omega only (known.bulk.is, known.rem.is, len_eq) in
+          let bulk_mod : length (take known.bulk.result bs) % 16 ≡ 0 =
+            ap (λ n. n % 16) ht_len ∙ omega only (known.bulk.is, known.rem.is) in
+          let pad_len : length (pad16 bs) ≡ 16 - known.rem.result =
+            length-replicate (pad16_len (length bs)) 0
+            ∙ omega only (known.rem.is, len_eq, w.if-rem-gt0.is) in
+          let lhs_len : length (bs ++ pad16 bs) ≡ known.bulk.result + 16 =
+            length-append bs (pad16 bs) ∙ omega only (pad_len, known.bulk.is, known.rem.is, len_eq, w.if-rem-gt0.is) in
+          let rhs_len : length (take known.bulk.result bs ++ w.copy.buf) ≡ known.bulk.result + 16 =
+            length-append (take known.bulk.result bs) w.copy.buf
+            ∙ ap (λ n. n + length w.copy.buf) ht_len
+            ∙ omega only c_len in
+          let split_eq : bs ++ pad16 bs ≡ take known.bulk.result bs ++ w.copy.buf =
+            list_eq_of_get_or (bs ++ pad16 bs) (take known.bulk.result bs ++ w.copy.buf)
+              (lhs_len ∙ sym rhs_len)
+              (λ k hk.
+                let hk' : k < known.bulk.result + 16 = omega only (hk, lhs_len) in
+                elim (dec_lt k known.bulk.result) [
+                  | yes lt_b ↦
+                      get_or-append bs (pad16 bs) 0 k (omega only (lt_b, known.bulk.is, known.rem.is, len_eq))
+                      ∙ sym (get_or-append (take known.bulk.result bs) w.copy.buf 0 k (omega only (lt_b, ht_len))
+                             ∙ get_or-take known.bulk.result bs k 0 lt_b)
+                  | no ge_b ↦
+                      let off_k = k - known.bulk.result in
+                      let gr : get_or (take known.bulk.result bs ++ w.copy.buf) k 0 ≡ get_or w.copy.buf off_k 0 =
+                        get_or-append_right (take known.bulk.result bs) w.copy.buf 0 k (omega only (ge_b, ht_len))
+                        ∙ ap (λ idx. get_or w.copy.buf idx 0) (omega only ht_len) in
+                      elim (dec_lt k (length bs)) [
+                        | yes lt_d ↦
+                            get_or-append bs (pad16 bs) 0 k lt_d
+                            ∙ ap (λ idx. get_or bs idx 0) (omega only ge_b)
+                            ∙ sym (c_lo off_k (omega only (lt_d, ge_b, cj_eq, known.bulk.is, known.rem.is, len_eq)))
+                            ∙ sym gr
+                        | no ge_d ↦
+                            get_or-append_right bs (pad16 bs) 0 k (omega only ge_d)
+                            ∙ get_or-replicate 0 0 (pad16_len (length bs))
+                                (omega only (hk', ge_d, pad_len, known.bulk.is, known.rem.is, len_eq, w.if-rem-gt0.is))
+                            ∙ sym (c_hi off_k (omega only (ge_d, cj_eq, known.bulk.is, known.rem.is, len_eq))
+                                     (omega only (hk', ge_b)))
+                            ∙ sym gr
+                      ]
+                ]) in
+          let r_b_eq :
+                eval3 known.borrow-poly1305_update_blocks.new.r0
+                  known.borrow-poly1305_update_blocks.new.r1
+                  known.borrow-poly1305_update_blocks.new.r2 ≡ r =
+            λ t. eval3 (br0 t) (br1 t) (br2 t) in
+          let acc_final :
+                eval3 known.args.st.new.h0 known.args.st.new.h1 known.args.st.new.h2 % POLY1305_P
+                ≡ poly1305_acc r acc0 (bs ++ pad16 bs) =
+            hacc
+            ∙ (λ t. poly1305_step (r_b_eq t) ((bacc ∙ ap (poly1305_acc r acc0) idx_eq) t) w.copy.buf)
+            ∙ sym (poly1305_acc_single r (poly1305_acc r acc0 (take known.bulk.result bs)) w.copy.buf
+                     (omega only c_len) (omega only c_len))
+            ∙ sym (poly1305_acc_append r acc0 (take known.bulk.result bs) w.copy.buf bulk_mod)
+            ∙ ap (poly1305_acc r acc0) (sym split_eq) in
+          (hlv, hr0 ∙ br0, hr1 ∙ br1, hr2 ∙ br2, hs1 ∙ bs1, hs2 ∙ bs2, hpad ∙ bpad, acc_final)
+      | inr w ↦
+          let pad_z : pad16_len (length bs) ≡ 0 =
+            omega only (w.if-rem-gt0.is, known.rem.is, len_eq) in
+          let pad_nil : bs ++ pad16 bs ≡ bs =
+            ap (λ n. bs ++ replicate n 0) pad_z ∙ append_nil bs in
+          let take_all : known.index.result.now ≡ bs =
+            idx_eq ∙ take_of_length-le bs (omega only (w.if-rem-gt0.is, known.bulk.is, known.rem.is, len_eq)) in
+          rw w.end-st
+            (blv, br0, br1, br2, bs1, bs2, bpad,
+             bacc ∙ ap (poly1305_acc r acc0) (take_all ∙ sym pad_nil))
+    ]
+
+pub poly1305_update_partial-copy-init {𝓁} : poly1305_update_partial-copy-init-goal {𝓁}
+poly1305_update_partial-copy-init known =
+    ( length-replicate 16 0
+    , omega only
+    , λ _ hk. absurd (omega only hk)
+    , λ k _ hk. get_or-replicate 0 0 16 hk )
+
+pub poly1305_update_partial-copy-preserved {𝓁} : poly1305_update_partial-copy-preserved-goal {𝓁}
+poly1305_update_partial-copy-preserved known =
+    let (hlen, _, hlo, hhi) = known.copy.invariant in
+    let j = known.copy.j in
+    let val_eq : known.element-tail.value ≡ get_or known.args.tail.now j 0 =
+      elem_eq_get_or known.args.tail.now j known.element-tail.value known.element-tail.is in
+    ( length-set known.copy.buf j known.element-tail.value ∙ hlen
+    , omega only (known.j.is, known.copy-test.is)
+    , λ k hk. elim (ℕ_discrete k j) [
+        | yes keq ↦
+            ap (λ idx. get_or (set known.copy.buf j known.element-tail.value) idx 0) keq
+            ∙ get_or-set_same known.copy.buf j known.element-tail.value 0
+                (omega only (hlen, known.copy-test.is, known.len-rem.ensures.value, known.requires.2))
+            ∙ val_eq
+            ∙ ap (λ idx. get_or known.args.tail.now idx 0) (sym keq)
+        | no kne ↦
+            get_or-set-ne known.copy.buf j k known.element-tail.value 0 (λ e. kne (sym e))
+            ∙ hlo k (omega only (hk, known.j.is, kne))
+      ]
+    , λ k hge hk.
+        get_or-set-ne known.copy.buf j k known.element-tail.value 0 (λ e. omega only (e, hge, known.j.is))
+        ∙ hhi k (omega only (hge, known.j.is)) hk )
+
+pub poly1305_update_partial-returns {𝓁} : poly1305_update_partial-returns-goal {𝓁}
+poly1305_update_partial-returns known =
+    let (lv, er0, er1, er2, es1, es2, epad, emod) = known.poly1305_mul_step.ensures.value in
+    let (c_len, c_jle, c_lo, c_hi) = known.copy.invariant in
+    let tail = known.args.tail.now in
+    let rem = known.len-rem.result in
+    let rem_eq : rem ≡ length tail = known.len-rem.ensures.value in
+    let cj_eq : known.copy.j ≡ rem = omega only (c_jle, known.copy-test.is) in
+    let buf1 = set known.copy.buf rem 1 in
+    let buf1_len : length buf1 ≡ 16 = length-set known.copy.buf rem 1 ∙ c_len in
+    let rhs = (tail ++ [ 1 ]) ++ replicate (15 - rem) 0 in
+    let ht1_len : length (tail ++ [ 1 ]) ≡ rem + 1 =
+      length-append tail [ 1 ] ∙ omega only rem_eq in
+    let rhs_len : length rhs ≡ 16 =
+      length-append (tail ++ [ 1 ]) (replicate (15 - rem) 0)
+      ∙ ap (λ z. length (tail ++ [ 1 ]) + z) (length-replicate (15 - rem) 0)
+      ∙ omega only (ht1_len, rem_eq, known.requires.2) in
+    let buf1_eq : buf1 ≡ rhs =
+      list_eq_of_get_or buf1 rhs (buf1_len ∙ sym rhs_len) (λ k hk.
+        let hk16 : k < 16 = omega only (hk, buf1_len) in
+        elim (dec_lt k rem) [
+          | yes lt_r ↦
+              get_or-set-ne known.copy.buf rem k 1 0 (λ e. omega only (e, lt_r))
+              ∙ c_lo k (omega only (lt_r, cj_eq))
+              ∙ sym (get_or-append (tail ++ [ 1 ]) (replicate (15 - rem) 0) 0 k (omega only (lt_r, ht1_len))
+                     ∙ get_or-append tail [ 1 ] 0 k (omega only (lt_r, rem_eq)))
+          | no ge_r ↦
+              elim (ℕ_discrete k rem) [
+                | yes eq_r ↦
+                    let z0 : k - length tail ≡ 0 = omega only (eq_r, rem_eq) in
+                    ap (λ idx. get_or buf1 idx 0) eq_r
+                    ∙ get_or-set_same known.copy.buf rem 1 0 (omega only (c_len, rem_eq, known.requires.2))
+                    ∙ sym (get_or-append (tail ++ [ 1 ]) (replicate (15 - rem) 0) 0 k (omega only (eq_r, ht1_len))
+                           ∙ get_or-append_right tail [ 1 ] 0 k (omega only (eq_r, rem_eq))
+                           ∙ ap (λ idx. get_or [ 1 ] idx 0) z0)
+                | no ne_r ↦
+                    get_or-set-ne known.copy.buf rem k 1 0 (λ e. ne_r (sym e))
+                    ∙ c_hi k (omega only (ge_r, cj_eq)) hk16
+                    ∙ sym (get_or-append_right (tail ++ [ 1 ]) (replicate (15 - rem) 0) 0 k (omega only (ge_r, ne_r, ht1_len))
+                           ∙ get_or-replicate 0 0 (15 - rem) (omega only (hk16, ge_r, ne_r, ht1_len)))
+              ]
+        ]) in
+    let lo = known.read_u64_le-lo.result in
+    let hi = known.read_u64_le-hi.result in
+    let ev_m : eval3 known.m0.result known.m1.result known.m2.result ≡ of_little_endian (tail ++ [ 1 ]) =
+      (λ t. eval3 (known.m0.is t) (known.m1.is t) (known.m2.is t))
+      ∙ partial_limbs_eval lo hi known.read_u64_le-lo.range known.read_u64_le-hi.range
+      ∙ (λ t. known.read_u64_le-lo.ensures.value t + 2 ^ 64 * known.read_u64_le-hi.ensures.value t)
+      ∙ of_le_take16_halves buf1 0 (omega only buf1_len)
+      ∙ ap of_little_endian (take_of_length-le buf1 {i = 16} (omega only buf1_len) ∙ buf1_eq)
+      ∙ of_le_append_zeros (tail ++ [ 1 ]) (15 - rem) in
+    let r = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let h = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 in
+    let step_eq :
+          ((h + eval3 known.m0.result known.m1.result known.m2.result) * r) % POLY1305_P
+          ≡ poly1305_step r (h % POLY1305_P) tail =
+      ap (λ m. ((h + m) * r) % POLY1305_P) ev_m
+      ∙ poly1305_step_mod r h (h % POLY1305_P) tail (sym (mod-mod h POLY1305_P)) in
+    (lv, er0, er1, er2, es1, es2, epad, emod ∙ step_eq)
+
+-- ## 6. Constant-time finalization and one-shot MAC
+
+pub poly1305_finalize-returns {𝓁} : poly1305_finalize-returns-goal {𝓁}
+poly1305_finalize-returns known =
+    let f = known.fields_of-st in
+    let lv = subst LimbsValid f.is known.requires in
+    let (hh0, hh1, hh2, _, _, _, _, _, _) = lv in
+    let g0_eq : known.g0.result ≡ known.g0_raw.result % 2 ^ 44 =
+      known.g0.is ∙ bit_and-two-pow-sub-one 44 known.g0_raw.result in
+    let g1_eq : known.g1.result ≡ known.g1_raw.result % 2 ^ 44 =
+      known.g1.is ∙ bit_and-two-pow-sub-one 44 known.g1_raw.result in
+    let g2m_eq : bit_and known.g2.result 4398046511103 ≡ known.g2.result % 2 ^ 42 =
+      bit_and-two-pow-sub-one 42 known.g2.result in
+    let mask_eq : known.wrapping_sub-mask.result ≡ (2 ^ 64 - known.carry.result) % 2 ^ 64 =
+      omega only (known.wrapping_sub-mask.ensures.low_bits, known.wrapping_sub-mask.range,
+                  known.carry.is, known.g2.is, known.g1_raw.is, known.g0_raw.is, hh0, hh1, hh2) in
+    let f_mod : eval3 known.f0.result known.f1.result known.f2.result
+        ≡ eval3 f.h0 f.h1 f.h2 % POLY1305_P =
+      ap (λ v. v)
+        (rw (known.f0.is, known.f1.is, known.f2.is, known.nmask.is, mask_eq, known.carry.is,
+             g2m_eq, known.g2.is, g1_eq, known.g1_raw.is, g0_eq, known.g0_raw.is)
+           (poly1305_final_mod f.h0 f.h1 f.h2 hh0 hh1 hh2)) in
+    let f2_40 : bit_and known.f2.result 1099511627775 ≡ known.f2.result % 2 ^ 40 =
+      bit_and-two-pow-sub-one 40 known.f2.result in
+    let flo_mod : known.f_lo.result % 2 ^ 128 ≡ eval3 known.f0.result known.f1.result known.f2.result % 2 ^ 128 =
+      omega only (known.f_lo.is, f2_40, known.f0.range, known.f1.range, known.f2.range) in
+    let add_eq : known.wrapping_add.result ≡ (eval3 f.h0 f.h1 f.h2 % POLY1305_P + f.pad) % 2 ^ 128 =
+      omega only (known.wrapping_add.ensures.low_bits, known.wrapping_add.range)
+      ∙ sym (mod-add-mod known.f_lo.result (2 ^ 128) f.pad)
+      ∙ ap (λ x. (x + f.pad) % 2 ^ 128) (flo_mod ∙ ap (λ v. v % 2 ^ 128) f_mod)
+      ∙ mod-add-mod (eval3 f.h0 f.h1 f.h2 % POLY1305_P) (2 ^ 128) f.pad in
+    rw f.is
+      (known.to_le_bytes.ensures.value ∙ ap (little_endian 16) add_eq)
+
+pub poly1305_mac-returns {𝓁} : poly1305_mac-returns-goal {𝓁}
+poly1305_mac-returns known =
+    let key = known.args.key.now in
+    let msg = known.args.msg.now in
+    let len_eq : known.len-len.result ≡ length msg = known.len-len.ensures.value in
+    let (_, init_r, init_s, init_h) = known.poly1305_init-st.ensures.value in
+    let (_, br0, br1, br2, _, _, bpad, bacc) = known.poly1305_update_blocks.ensures.value in
+    let idx_eq : known.index.result.now ≡ take known.bulk.result msg = known.index.ensures.value in
+    let r = clamp_r key in
+    let h0_eq :
+          eval3 known.poly1305_init-st.result.h0 known.poly1305_init-st.result.h1
+            known.poly1305_init-st.result.h2 % POLY1305_P ≡ 0 = init_h in
+    let blk_acc :
+          eval3 known.borrow-poly1305_update_blocks.new.h0
+            known.borrow-poly1305_update_blocks.new.h1
+            known.borrow-poly1305_update_blocks.new.h2 % POLY1305_P
+          ≡ poly1305_acc r 0 (take known.bulk.result msg) =
+      bacc ∙ (λ t. poly1305_acc (init_r t) (h0_eq t) (idx_eq t)) in
+    let final_acc :
+          (eval3 known.if-bulk-len.st.h0 known.if-bulk-len.st.h1 known.if-bulk-len.st.h2 % POLY1305_P
+           ≡ poly1305_acc r 0 msg)
+          × (known.if-bulk-len.st.pad ≡ read_s key) =
+      elim known.if-bulk-len.branch [
+        | inl w ↦
+            let (_, _, _, _, _, _, ppad, pacc) = w.poly1305_update_partial.ensures.value in
+            let tail_eq : w.index-then-bulk-len.result.now ≡ drop known.bulk.result msg =
+              w.index-then-bulk-len.ensures.value ∙ ap (drop known.bulk.result) (take_of_length-le msg (omega only len_eq)) in
+            let r_b : eval3 known.borrow-poly1305_update_blocks.new.r0
+                        known.borrow-poly1305_update_blocks.new.r1
+                        known.borrow-poly1305_update_blocks.new.r2 ≡ r =
+              (λ t. eval3 (br0 t) (br1 t) (br2 t)) ∙ init_r in
+            let bulk_mod : length (take known.bulk.result msg) % 16 ≡ 0 =
+              let hb_len : length (take known.bulk.result msg) ≡ known.bulk.result =
+                length-take known.bulk.result msg ∙ omega only (known.bulk.is, len_eq) in
+              ap (λ n. n % 16) hb_len ∙ omega only known.bulk.is in
+            let d_len : length (drop known.bulk.result msg) ≡ length msg - known.bulk.result =
+              length-drop known.bulk.result msg in
+            let split_msg : msg ≡ take known.bulk.result msg ++ drop known.bulk.result msg =
+              sym (take_of_length-le msg {i = length msg} (omega only))
+              ∙ ap (λ n. take n msg) (omega only (known.bulk.is, len_eq))
+              ∙ take_add_split msg known.bulk.result (length msg - known.bulk.result)
+                  (omega only (known.bulk.is, len_eq))
+              ∙ ap (λ t. take known.bulk.result msg ++ t) (take_of_length-le (drop known.bulk.result msg) (omega only d_len)) in
+            ( rw w.st-is
+                (pacc
+                 ∙ (λ t. poly1305_step (r_b t) (blk_acc t) (tail_eq t))
+                 ∙ sym (poly1305_acc_single r (poly1305_acc r 0 (take known.bulk.result msg))
+                          (drop known.bulk.result msg)
+                          (omega only (d_len, w.if-bulk-len.is, len_eq))
+                          (omega only (d_len, known.bulk.is, len_eq)))
+                 ∙ sym (poly1305_acc_append r 0 (take known.bulk.result msg) (drop known.bulk.result msg) bulk_mod)
+                 ∙ ap (poly1305_acc r 0) (sym split_msg))
+            , rw w.st-is (ppad ∙ bpad ∙ init_s) )
+        | inr w ↦
+            let take_all : take known.bulk.result msg ≡ msg =
+              take_of_length-le msg (omega only (w.if-bulk-len.is, known.bulk.is, len_eq)) in
+            ( rw w.st-is (blk_acc ∙ ap (poly1305_acc r 0) take_all)
+            , rw w.st-is (bpad ∙ init_s) )
+      ] in
+    known.poly1305_finalize.ensures.value
+    ∙ (λ t. poly1305_finish (final_acc.0 t) (final_acc.1 t))
+
+-- ## 7. Constant-time 16-byte tag comparison
+
+pub ct_eq_16-eq-preserved {𝓁} : ct_eq_16-eq-preserved-goal {𝓁}
+ct_eq_16-eq-preserved known =
+    let (_, h_to, h_from) = known.eq.invariant in
+    let i = known.eq.i in
+    let ea : known.element-a.value ≡ get_or known.args.a.now i 0 =
+      elem_eq_get_or known.args.a.now i known.element-a.value known.element-a.is in
+    let eb : known.element-b.value ≡ get_or known.args.b.now i 0 =
+      elem_eq_get_or known.args.b.now i known.element-b.value known.element-b.is in
+    ( omega only (known.i.is, known.eq-test.is)
+    , λ hdiff k hk.
+        let (hd0, hx0) = (bit_or-eq-zero_iff known.eq.diff (bit_xor known.element-a.value known.element-b.value)).0
+                           (sym known.diff.is ∙ hdiff) in
+        let eq_i : get_or known.args.a.now i 0 ≡ get_or known.args.b.now i 0 =
+          sym ea ∙ (bit_xor-eq-zero_iff known.element-a.value known.element-b.value).0 hx0 ∙ eb in
+        elim (ℕ_discrete k i) [
+          | yes keq ↦ rw keq eq_i
+          | no kne ↦ h_to hd0 k (omega only (hk, known.i.is, kne))
+        ]
+    , λ hall.
+        let hd0 : known.eq.diff ≡ 0 = h_from (λ k hk. hall k (omega only (hk, known.i.is))) in
+        let eq_val : known.element-a.value ≡ known.element-b.value =
+          ea ∙ hall i (omega only known.i.is) ∙ sym eb in
+        let hx0 : bit_xor known.element-a.value known.element-b.value ≡ 0 =
+          (bit_xor-eq-zero_iff known.element-a.value known.element-b.value).1 eq_val in
+        known.diff.is
+        ∙ (bit_or-eq-zero_iff known.eq.diff (bit_xor known.element-a.value known.element-b.value)).1 (hd0, hx0) )
+
+pub ct_eq_16-returns {𝓁} : ct_eq_16-returns-goal {𝓁}
+ct_eq_16-returns known =
+    let (ile, h_to, h_from) = known.eq.invariant in
+    let ieq : known.eq.i ≡ 16 = omega only (ile, known.eq-test.is) in
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    ( λ htrue.
+        let hd0 : known.eq.diff ≡ 0 = (eqb-eq-true_iff known.eq.diff 0).0 htrue in
+        list_eq_of_get_or a b (known.ranges.a-length ∙ sym known.ranges.b-length)
+          (λ k hk. h_to hd0 k (omega only (hk, known.ranges.a-length, ieq)))
+    , λ hab.
+        let hd0 : known.eq.diff ≡ 0 =
+          h_from (λ k _. ap (λ xs. get_or xs k 0) hab) in
+        (eqb-eq-true_iff known.eq.diff 0).1 hd0 )
