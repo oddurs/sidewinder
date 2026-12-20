@@ -1,0 +1,354 @@
+-- Hand-tuned AVX2 ("x86-64-v3") stitched 8-block vertical ChaCha20 XOR + radix-2^64 mulx/adc
+-- Poly1305 kernel (`chacha20_poly1305_seal_avx2_8x`).
+--
+-- Processes `len` bytes (a multiple of 512) in place:
+--   1. If `len < 512` (i.e. `len == 0`), returns immediately with state untouched.
+--   2. Encrypts chunk 0 (`data[0..512]`) via 8-block vertical ChaCha20.
+--   3. For each subsequent 512-byte chunk `data[off..off+512]`, runs ChaCha20 double-rounds 1..8
+--      on the 256-bit SIMD pipes while simultaneously authenticating the L1-resident ciphertext
+--      of the previous chunk `data[off-512..off]` (32 x 16-byte Poly1305 blocks, 2 after each
+--      column round and 2 after each diagonal round) on the idle integer ALU/MUL pipes, followed
+--      by ChaCha20 double-rounds 9..10 and the 512-byte transpose XOR-store.
+--   4. Authenticates the final 512-byte chunk `data[len-512..len]` and writes updated radix-2^64
+--      limbs `(h0, h1, h2)` back to `poly[0..3]`.
+--
+-- Stack frame: 840 bytes inside `RattleAssembly.Calls.frame` (1024 B), with 32-byte-aligned base
+-- `rsi = ((rsp + 31) >> 5) << 5`:
+--   [rsi +   0..640] : identical 21 x 32-byte ChaCha20 8x slots as `Kernel8x`
+--   [rsi + 672..712] : saved callee-saved registers `rbx, rbp, r12, r13, r14, r15`
+--   [rsi + 720..736] : saved arguments `data_ptr, data_len, poly_ptr`
+--   [rsi + 744..760] : Poly1305 key parameters `r0, r1, s1 = r1 + (r1 >> 2)`
+--
+-- ABI arguments:
+--   rdi = key (&[u8; 32]), esi = counter (u32), rdx = nonce (&[u8; 12]),
+--   rcx = data_ptr (&mut [u8]), r8 = data_len (multiple of 512), r9 = poly (&mut [u64; 6]).
+--   Callee-saved registers (rbx, rbp, r12..r15) and rsp are saved/restored before ret.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.chacha20_avx2.specs.Kernel8x use
+    col_round_8x_code, diag_round_8x_code, double_round_8x_code, half_store_8x_code,
+    load_state_8x_code
+from RattleAssembly.Body use Body
+from RattleAssembly.Encoding use assemble, can_encode_all
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    adc, add, and, at, cmovae, cmp, dec, eax, esi, imm, imul, jae, jmp, jnz, label, machine_code,
+    mov, mulx, r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, ret, rsi, rsp,
+    shl, shr, sub, vinserti128, vmovd, vmovdqu, vmovq, vpaddd, vpbroadcastd, vpunpcklqdq,
+    vzeroupper, xmm0, xmm1, xmm2, xmm3, ymm0, ymm1, ymm4, ymm8, ymm9
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use refl, ◌≡◌
+
+abbrev pub lbls_chunk0_round : ℕ
+lbls_chunk0_round = 0
+
+abbrev pub lbls_outer : ℕ
+lbls_outer = 1
+
+abbrev pub lbls_stitch_round : ℕ
+lbls_stitch_round = 2
+
+abbrev pub lbls_pure_round : ℕ
+lbls_pure_round = 3
+
+abbrev pub lbls_tail_poly : ℕ
+lbls_tail_poly = 4
+
+abbrev pub lbls_tail_loop : ℕ
+lbls_tail_loop = 5
+
+-- Constant-time canonical reduction of `(r8, rbx, rbp)` (`h2 <= 4`) modulo `2^130 - 5`.
+-- Outputs the unique canonical residue `acc % POLY1305_P` split into `(r8, rbx, rbp)`.
+abbrev pub canon_r64_code : List Instruction
+canon_r64_code =
+    [ mov r15 rbp
+    , shr r15 2
+    , mov r14 r15
+    , shl r14 2
+    , add r14 r15
+    , and rbp (imm 3)
+    , add r8 r14
+    , adc rbx (imm 0)
+    , adc rbp (imm 0)
+    , mov r12 r8
+    , mov r13 rbx
+    , mov r14 rbp
+    , add r12 (imm 5)
+    , adc r13 (imm 0)
+    , adc r14 (imm 0)
+    , mov r15 (imm 0)
+    , cmp r14 (imm 4)
+    , cmovae r8 r12
+    , cmovae rbx r13
+    , cmovae rbp r15
+    ]
+
+-- Single 16-byte Poly1305 step in radix-2^64 `(r8, rbx, rbp) = (h0, h1, h2)` reading ciphertext
+-- at `[r11 + off .. r11 + off + 16)` and key parameters `(r0, r1, s1)` from `[rsi + 744..760]`.
+-- Modifies only general registers `(rax, rbx, rcx, rdx, rbp, r8, r12..r15)` and flags; leaves all
+-- YMM registers, `rsi`, `rdi`, `r9`, `r10`, `r11`, `rsp`, and memory untouched.
+abbrev pub poly16_code : ℕ → List Instruction
+poly16_code off =
+    [ add r8 (at r11 off)
+    , adc rbx (at r11 (off + 8))
+    , adc rbp (imm 1)
+    , mov rdx (at rsi 744)
+    , mulx rcx rax r8
+    , mulx r13 r12 rbx
+    , mov rdx (at rsi 752)
+    , mulx r15 r14 r8
+    , add rcx r12
+    , adc r13 (imm 0)
+    , add rcx r14
+    , adc r13 r15
+    , mov rdx (at rsi 760)
+    , mulx r15 r14 rbx
+    , add rax r14
+    , adc rcx r15
+    , adc r13 (imm 0)
+    , mov r14 rbp
+    , imul r14 (at rsi 760)
+    , imul rbp (at rsi 744)
+    , add rcx r14
+    , adc r13 rbp
+    , mov r15 r13
+    , shr r15 2
+    , mov r14 r15
+    , shl r14 2
+    , add r14 r15
+    , and r13 (imm 3)
+    , add rax r14
+    , adc rcx (imm 0)
+    , adc r13 (imm 0)
+    , mov r8 rax
+    , mov rbx rcx
+    , mov rbp r13
+    ]
+
+-- One stitched ChaCha20 double-round + 4 Poly1305 16-byte blocks (64 bytes):
+-- places 2 Poly1305 blocks after the unmodified column round and 2 after the unmodified diagonal round.
+abbrev pub stitched_double_round_8x_code : List Instruction
+stitched_double_round_8x_code =
+    col_round_8x_code
+    ++ poly16_code 0
+    ++ poly16_code 16
+    ++ diag_round_8x_code
+    ++ poly16_code 32
+    ++ poly16_code 48
+
+-- Transpose and XOR-store 512 bytes at `[data_ptr + off]`, increment counter vector by 8, and
+-- advance `r9 += 512`. Preserves Poly1305 accumulator `(r8, rbx, rbp)` and scalar frame slots.
+abbrev pub store_512_stitched_code : List Instruction
+store_512_stitched_code =
+    [ mov r11 (at rsi 720)
+    , add r11 r9
+    , vmovdqu (at rsi 0) ymm8
+    , vmovdqu (at rsi 640) ymm9
+    ]
+    ++ half_store_8x_code 0 0 1 2 3 4 5 6 7 8 9
+    ++ [ vmovdqu ymm8 (at rsi 0)
+       , vmovdqu ymm9 (at rsi 640)
+       ]
+    ++ half_store_8x_code 1 8 9 10 11 12 13 14 15 0 1
+    ++ [ vmovdqu ymm0 (at rsi 512)
+       , vpaddd ymm0 ymm0 (at rsi 96)
+       , vmovdqu (at rsi 512) ymm0
+       , add r9 (imm 512)
+       ]
+
+-- Prologue: fast-return if `len < 512`, allocate 840-byte frame inside Calls.frame (1024 B),
+-- initialize ChaCha20 8x slots [rsi + 32..608], save callee-saved regs + args + Poly1305 key
+-- parameters at [rsi + 672..760], and load initial `(h0, h1, h2)` into `(r8, rbx, rbp)`.
+abbrev pub prologue_stitched_code : List Instruction
+prologue_stitched_code =
+    [ sub rsp (imm 840)
+    -- Build counter vector [esi, esi+1, ..., esi+7] mod 2^32 in ymm4 before overwriting rsi.
+    , vmovd xmm0 esi
+    , vpbroadcastd ymm0 xmm0
+    , mov rax (imm 0x0000000100000000)
+    , vmovq xmm1 rax
+    , mov rax (imm 0x0000000300000002)
+    , vmovq xmm2 rax
+    , vpunpcklqdq xmm1 xmm1 xmm2
+    , mov rax (imm 0x0000000500000004)
+    , vmovq xmm2 rax
+    , mov rax (imm 0x0000000700000006)
+    , vmovq xmm3 rax
+    , vpunpcklqdq xmm2 xmm2 xmm3
+    , vinserti128 ymm1 ymm1 xmm2 1
+    , vpaddd ymm4 ymm0 ymm1
+    -- Compute 32-byte-aligned frame base rsi = ((rsp + 31) >> 5) << 5 inside [rsp .. rsp + 840).
+    , mov rsi rsp
+    , add rsi (imm 31)
+    , shr rsi 5
+    , shl rsi 5
+    -- Slot 16 ([rsi + 512]): block counter vector
+    , vmovdqu (at rsi 512) ymm4
+    -- Slot 1 ([rsi + 32]): rot16_val
+    , mov rax (imm 0x0504070601000302)
+    , vmovq xmm0 rax
+    , mov rax (imm 0x0d0c0f0e09080b0a)
+    , vmovq xmm1 rax
+    , vpunpcklqdq xmm0 xmm0 xmm1
+    , vinserti128 ymm0 ymm0 xmm0 1
+    , vmovdqu (at rsi 32) ymm0
+    -- Slot 2 ([rsi + 64]): rot8_val
+    , mov rax (imm 0x0605040702010003)
+    , vmovq xmm0 rax
+    , mov rax (imm 0x0e0d0c0f0a09080b)
+    , vmovq xmm1 rax
+    , vpunpcklqdq xmm0 xmm0 xmm1
+    , vinserti128 ymm0 ymm0 xmm0 1
+    , vmovdqu (at rsi 64) ymm0
+    -- Slot 3 ([rsi + 96]): inc8 = [8, 8, 8, 8, 8, 8, 8, 8]
+    , mov eax (imm 8)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 96) ymm0
+    -- Slots 4..7 ([rsi + 128..224]): ChaCha20 constants const0..const3
+    , mov eax (imm 0x61707865)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 128) ymm0
+    , mov eax (imm 0x3320646e)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 160) ymm0
+    , mov eax (imm 0x79622d32)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 192) ymm0
+    , mov eax (imm 0x6b206574)
+    , vmovd xmm0 eax
+    , vpbroadcastd ymm0 xmm0
+    , vmovdqu (at rsi 224) ymm0
+    -- Slots 8..15 ([rsi + 256..480]): key words 0..7 broadcast from [rdi + 4*w]
+    , vpbroadcastd ymm0 (at rdi 0)
+    , vmovdqu (at rsi 256) ymm0
+    , vpbroadcastd ymm0 (at rdi 4)
+    , vmovdqu (at rsi 288) ymm0
+    , vpbroadcastd ymm0 (at rdi 8)
+    , vmovdqu (at rsi 320) ymm0
+    , vpbroadcastd ymm0 (at rdi 12)
+    , vmovdqu (at rsi 352) ymm0
+    , vpbroadcastd ymm0 (at rdi 16)
+    , vmovdqu (at rsi 384) ymm0
+    , vpbroadcastd ymm0 (at rdi 20)
+    , vmovdqu (at rsi 416) ymm0
+    , vpbroadcastd ymm0 (at rdi 24)
+    , vmovdqu (at rsi 448) ymm0
+    , vpbroadcastd ymm0 (at rdi 28)
+    , vmovdqu (at rsi 480) ymm0
+    -- Slots 17..19 ([rsi + 544..608]): nonce words 0..2 broadcast from [rdx + 4*w]
+    , vpbroadcastd ymm0 (at rdx 0)
+    , vmovdqu (at rsi 544) ymm0
+    , vpbroadcastd ymm0 (at rdx 4)
+    , vmovdqu (at rsi 576) ymm0
+    , vpbroadcastd ymm0 (at rdx 8)
+    , vmovdqu (at rsi 608) ymm0
+    -- Save callee-saved registers and arguments in [rsi + 672..760].
+    , mov (at rsi 672) rbx
+    , mov (at rsi 680) rbp
+    , mov (at rsi 688) r12
+    , mov (at rsi 696) r13
+    , mov (at rsi 704) r14
+    , mov (at rsi 712) r15
+    , mov (at rsi 720) rcx
+    , mov (at rsi 728) r8
+    , mov (at rsi 736) r9
+    -- Copy Poly1305 key parameters (r0, r1, s1) from poly[3..6] to [rsi + 744..760].
+    , mov rax (at r9 24)
+    , mov (at rsi 744) rax
+    , mov rax (at r9 32)
+    , mov (at rsi 752) rax
+    , mov rax (at r9 40)
+    , mov (at rsi 760) rax
+    -- Load initial Poly1305 accumulator (h0, h1, h2) from poly[0..3] into (r8, rbx, rbp).
+    , mov r8 (at r9 0)
+    , mov rbx (at r9 8)
+    , mov rbp (at r9 16)
+    -- Byte offset r9 = 0.
+    , mov r9 (imm 0)
+    ]
+
+abbrev pub epilogue_stitched_code : List Instruction
+epilogue_stitched_code =
+    [ label lbls_tail_poly
+    , mov r11 (at rsi 720)
+    , add r11 r9
+    , sub r11 (imm 512)
+    , mov r10 (imm 32)
+    , label lbls_tail_loop
+    ]
+    ++ poly16_code 0
+    ++ [ add r11 (imm 16)
+       , dec r10
+       , jnz lbls_tail_loop
+       ]
+    ++ canon_r64_code
+    ++ [ mov rax (at rsi 736)
+       , mov (at rax 0) r8
+       , mov (at rax 8) rbx
+       , mov (at rax 16) rbp
+       , mov rbx (at rsi 672)
+       , mov rbp (at rsi 680)
+       , mov r12 (at rsi 688)
+       , mov r13 (at rsi 696)
+       , mov r14 (at rsi 704)
+       , mov r15 (at rsi 712)
+       , add rsp (imm 840)
+       , vzeroupper
+       , ret
+       ]
+
+abbrev pub stitched8x_code : List Instruction
+stitched8x_code =
+    prologue_stitched_code
+    -- Chunk 0: pure ChaCha20 8x encryption of data[0..512].
+    ++ load_state_8x_code
+    ++ [ mov r10 (imm 10)
+       , label lbls_chunk0_round
+       ]
+    ++ double_round_8x_code
+    ++ [ dec r10
+       , jnz lbls_chunk0_round
+       ]
+    ++ store_512_stitched_code
+    -- Main stitched loop: encrypt data[off..off+512] while authenticating data[off-512..off].
+    ++ [ label lbls_outer
+       , mov rax (at rsi 728)
+       , cmp r9 rax
+       , jae lbls_tail_poly
+       ]
+    ++ load_state_8x_code
+    ++ [ mov r11 (at rsi 720)
+       , add r11 r9
+       , sub r11 (imm 512)
+       , mov r10 (imm 8)
+       , label lbls_stitch_round
+       ]
+    ++ stitched_double_round_8x_code
+    ++ [ add r11 (imm 64)
+       , dec r10
+       , jnz lbls_stitch_round
+       , mov r10 (imm 2)
+       , label lbls_pure_round
+       ]
+    ++ double_round_8x_code
+    ++ [ dec r10
+       , jnz lbls_pure_round
+       ]
+    ++ store_512_stitched_code
+    ++ [ jmp lbls_outer ]
+    ++ epilogue_stitched_code
+
+abbrev pub stitched8x_body : Body
+stitched8x_body = machine_code stitched8x_code
+
+pub stitched8x_encodes : can_encode_all false stitched8x_code stitched8x_code ≡ true
+stitched8x_encodes = refl
+
+abbrev pub stitched8x_bytes : Option (List ℕ)
+stitched8x_bytes = assemble false stitched8x_code

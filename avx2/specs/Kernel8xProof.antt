@@ -55,14 +55,14 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- ## 1. Closed prologue evaluation and 4x4 transpose step lemmas
 
-vec_set_same : (r v : ℕ) (s : Registers) → (set_vector r v s).vector r ≡ v
+pub vec_set_same : (r v : ℕ) (s : Registers) → (set_vector r v s).vector r ≡ v
 vec_set_same r v s = rw ((eqb-eq-true_iff r r).1 refl) refl
 
-vec_set_other : (r k v : ℕ) (s : Registers) → (k ≡ r → ⊥) → (set_vector r v s).vector k ≡ s.vector k
+pub vec_set_other : (r k v : ℕ) (s : Registers) → (k ≡ r → ⊥) → (set_vector r v s).vector k ≡ s.vector k
 vec_set_other r k v s hne = grind_qf only hne
 
 -- Pure 8-instruction 4x4 in-lane transpose step on distinct register indices (r0, r1, r2, r3, t0, t1).
-step_tr_8x : (r0 r1 r2 r3 t0 t1 v0 v1 v2 v3 : ℕ) (s : Registers)
+pub step_tr_8x : (r0 r1 r2 r3 t0 t1 v0 v1 v2 v3 : ℕ) (s : Registers)
     → (r0 ≡ r1 → ⊥) → (r0 ≡ r2 → ⊥) → (r0 ≡ r3 → ⊥) → (r0 ≡ t0 → ⊥) → (r0 ≡ t1 → ⊥)
     → (r1 ≡ r2 → ⊥) → (r1 ≡ r3 → ⊥) → (r1 ≡ t0 → ⊥) → (r1 ≡ t1 → ⊥)
     → (r2 ≡ r3 → ⊥) → (r2 ≡ t0 → ⊥) → (r2 ≡ t1 → ⊥)
@@ -162,7 +162,7 @@ step_tr_8x r0 r1 r2 r3 t0 t1 v0 v1 v2 v3 s
        ∙ vec_set_other r0 k _ s1 k0
        ∙ vec_set_other t0 k _ s kt0)
 
-abbrev setup_rot16_code : List Instruction
+abbrev pub setup_rot16_code : List Instruction
 setup_rot16_code =
     [ mov rax (imm 0x0504070601000302)
     , vmovq xmm0 rax
@@ -172,11 +172,11 @@ setup_rot16_code =
     , vinserti128 ymm0 ymm0 xmm0 1
     ]
 
-setup_rot16_ok : (s : Registers) → (step_pure setup_rot16_code s).vector 0 ≡ rot16_val
+pub setup_rot16_ok : (s : Registers) → (step_pure setup_rot16_code s).vector 0 ≡ rot16_val
 unfolding RattleAssembly.State.joined lane
 setup_rot16_ok _ = refl
 
-abbrev setup_rot8_code : List Instruction
+abbrev pub setup_rot8_code : List Instruction
 setup_rot8_code =
     [ mov rax (imm 0x0605040702010003)
     , vmovq xmm0 rax
@@ -186,38 +186,38 @@ setup_rot8_code =
     , vinserti128 ymm0 ymm0 xmm0 1
     ]
 
-setup_rot8_ok : (s : Registers) → (step_pure setup_rot8_code s).vector 0 ≡ rot8_val
+pub setup_rot8_ok : (s : Registers) → (step_pure setup_rot8_code s).vector 0 ≡ rot8_val
 unfolding RattleAssembly.State.joined lane
 setup_rot8_ok _ = refl
 
-abbrev setup_bcast_imm_code : ℕ → List Instruction
+abbrev pub setup_bcast_imm_code : ℕ → List Instruction
 setup_bcast_imm_code val =
     [ mov eax (imm val)
     , vmovd xmm0 eax
     , vpbroadcastd ymm0 xmm0
     ]
 
-setup_inc8_ok : (s : Registers) → (step_pure (setup_bcast_imm_code 8) s).vector 0 ≡ inc8_val
+pub setup_inc8_ok : (s : Registers) → (step_pure (setup_bcast_imm_code 8) s).vector 0 ≡ inc8_val
 unfolding RattleAssembly.State.joined lane
 setup_inc8_ok _ = refl
 
-setup_c0_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const0) s).vector 0 ≡ bcast32 const0
+pub setup_c0_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const0) s).vector 0 ≡ bcast32 const0
 unfolding RattleAssembly.State.joined lane
 setup_c0_ok _ = refl
 
-setup_c1_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const1) s).vector 0 ≡ bcast32 const1
+pub setup_c1_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const1) s).vector 0 ≡ bcast32 const1
 unfolding RattleAssembly.State.joined lane
 setup_c1_ok _ = refl
 
-setup_c2_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const2) s).vector 0 ≡ bcast32 const2
+pub setup_c2_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const2) s).vector 0 ≡ bcast32 const2
 unfolding RattleAssembly.State.joined lane
 setup_c2_ok _ = refl
 
-setup_c3_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const3) s).vector 0 ≡ bcast32 const3
+pub setup_c3_ok : (s : Registers) → (step_pure (setup_bcast_imm_code const3) s).vector 0 ≡ bcast32 const3
 unfolding RattleAssembly.State.joined lane
 setup_c3_ok _ = refl
 
-abbrev setup_ramp8_code : List Instruction
+abbrev pub setup_ramp8_code : List Instruction
 setup_ramp8_code =
     [ mov rax (imm 0x0000000100000000)
     , vmovq xmm1 rax
@@ -232,7 +232,7 @@ setup_ramp8_code =
     , vinserti128 ymm1 ymm1 xmm2 1
     ]
 
-setup_ramp8_ok : (s : Registers)
+pub setup_ramp8_ok : (s : Registers)
     → (step_pure setup_ramp8_code s).vector 1 ≡ ramp8_val
       × (step_pure setup_ramp8_code s).vector 0 ≡ s.vector 0
 unfolding RattleAssembly.State.joined lane
@@ -240,32 +240,32 @@ setup_ramp8_ok _ = (refl, refl)
 
 -- ## 2. Frame invariant holding masks, inc8, and broadcast initial state `init[0..15]`
 
-record HasInitFrame (base_idx : ℕ) (f : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ) : Type 0 where
-  m16 : FrameSlot base_idx f 1 rot16_val
-  m8 : FrameSlot base_idx f 2 rot8_val
-  inc8 : FrameSlot base_idx f 3 inc8_val
-  s0 : FrameSlot base_idx f 4 (bcast32 const0)
-  s1 : FrameSlot base_idx f 5 (bcast32 const1)
-  s2 : FrameSlot base_idx f 6 (bcast32 const2)
-  s3 : FrameSlot base_idx f 7 (bcast32 const3)
-  s4 : FrameSlot base_idx f 8 (bcast32 (read_le_u32 key 0))
-  s5 : FrameSlot base_idx f 9 (bcast32 (read_le_u32 key 4))
-  s6 : FrameSlot base_idx f 10 (bcast32 (read_le_u32 key 8))
-  s7 : FrameSlot base_idx f 11 (bcast32 (read_le_u32 key 12))
-  s8 : FrameSlot base_idx f 12 (bcast32 (read_le_u32 key 16))
-  s9 : FrameSlot base_idx f 13 (bcast32 (read_le_u32 key 20))
-  s10 : FrameSlot base_idx f 14 (bcast32 (read_le_u32 key 24))
-  s11 : FrameSlot base_idx f 15 (bcast32 (read_le_u32 key 28))
-  ctr_v : ℕ
-  ctr_lt : ctr_v < 2 ^ 256
-  ctr_lanes : (k : ℕ) → k < 8 → lane size32 k ctr_v ≡ (base_ctr + k) % 2 ^ 32
-  s12 : FrameSlot base_idx f 16 ctr_v
-  s13 : FrameSlot base_idx f 17 (bcast32 (read_le_u32 nonce 0))
-  s14 : FrameSlot base_idx f 18 (bcast32 (read_le_u32 nonce 4))
-  s15 : FrameSlot base_idx f 19 (bcast32 (read_le_u32 nonce 8))
+pub record HasInitFrame (base_idx : ℕ) (f : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ) : Type 0 where
+  pub m16 : FrameSlot base_idx f 1 rot16_val
+  pub m8 : FrameSlot base_idx f 2 rot8_val
+  pub inc8 : FrameSlot base_idx f 3 inc8_val
+  pub s0 : FrameSlot base_idx f 4 (bcast32 const0)
+  pub s1 : FrameSlot base_idx f 5 (bcast32 const1)
+  pub s2 : FrameSlot base_idx f 6 (bcast32 const2)
+  pub s3 : FrameSlot base_idx f 7 (bcast32 const3)
+  pub s4 : FrameSlot base_idx f 8 (bcast32 (read_le_u32 key 0))
+  pub s5 : FrameSlot base_idx f 9 (bcast32 (read_le_u32 key 4))
+  pub s6 : FrameSlot base_idx f 10 (bcast32 (read_le_u32 key 8))
+  pub s7 : FrameSlot base_idx f 11 (bcast32 (read_le_u32 key 12))
+  pub s8 : FrameSlot base_idx f 12 (bcast32 (read_le_u32 key 16))
+  pub s9 : FrameSlot base_idx f 13 (bcast32 (read_le_u32 key 20))
+  pub s10 : FrameSlot base_idx f 14 (bcast32 (read_le_u32 key 24))
+  pub s11 : FrameSlot base_idx f 15 (bcast32 (read_le_u32 key 28))
+  pub ctr_v : ℕ
+  pub ctr_lt : ctr_v < 2 ^ 256
+  pub ctr_lanes : (k : ℕ) → k < 8 → lane size32 k ctr_v ≡ (base_ctr + k) % 2 ^ 32
+  pub s12 : FrameSlot base_idx f 16 ctr_v
+  pub s13 : FrameSlot base_idx f 17 (bcast32 (read_le_u32 nonce 0))
+  pub s14 : FrameSlot base_idx f 18 (bcast32 (read_le_u32 nonce 4))
+  pub s15 : FrameSlot base_idx f 19 (bcast32 (read_le_u32 nonce 8))
 
 -- Preserve `HasInitFrame` when only slots outside `1..19` (such as slot 0 or slot 20) are modified.
-preserve_init_frame : (base_idx : ℕ) (f f' : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ)
+pub preserve_init_frame : (base_idx : ℕ) (f f' : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ)
     → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
         → FrameSlot base_idx f slot w → FrameSlot base_idx f' slot w)
     → HasInitFrame base_idx f key nonce base_ctr
@@ -296,7 +296,7 @@ preserve_init_frame base_idx f f' key nonce base_ctr keep h = record {
 }
 
 -- Advance `HasInitFrame` by storing `v_add ctr_v inc8_val` into slot 16 (`base_ctr` -> `base_ctr + 8`).
-advance_init_frame : (base_idx : ℕ) (f : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ)
+pub advance_init_frame : (base_idx : ℕ) (f : ℕ → ℕ) (key nonce : List ℕ) (base_ctr : ℕ)
     → (h : HasInitFrame base_idx f key nonce base_ctr)
     → HasInitFrame base_idx
         (stored size64 (base_idx + 4 * 16) 4 (v_add h.ctr_v inc8_val) f) key nonce (base_ctr + 8)
@@ -331,7 +331,7 @@ advance_init_frame base_idx f key nonce base_ctr h =
       s15 = keep 19 _ omega h.s15;
     }
 
-read_le_lt : (xs : List ℕ) (off : ℕ)
+pub read_le_lt : (xs : List ℕ) (off : ℕ)
     → off + 4 ≤ length xs
     → ((i : ℕ) → i < length xs → get_or xs i 0 < 256)
     → read_le_u32 xs off < 2 ^ 32
@@ -339,7 +339,7 @@ read_le_lt xs off fit ok =
     let e = lane0_joined_bytes4 xs off fit ok in
     rw (← e) (lane-lt size32 0 _)
 
-lane_bcast_read_le : (xs : List ℕ) (off k : ℕ)
+pub lane_bcast_read_le : (xs : List ℕ) (off k : ℕ)
     → off + 4 ≤ length xs
     → ((i : ℕ) → i < length xs → get_or xs i 0 < 256)
     → k < 8

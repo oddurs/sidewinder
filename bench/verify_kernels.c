@@ -1,11 +1,11 @@
 /*
- * Silicon verification and benchmark harness for assembled AVX2 ChaCha20 machine-code kernels.
+ * Silicon verification and benchmark harness for assembled AVX2 ChaCha20 and stitched AEAD kernels.
  *
  * Usage:
- *   verify_kernels <kernel2x.bin> <kernel6x.bin> <kernel8x.bin> [--bench]
+ *   verify_kernels <kernel2x.bin> <kernel6x.bin> <kernel8x.bin> <stitched8x.bin> [--bench]
  *
- * Checks all assembled kernels against RFC 8439 reference scalar ChaCha20, OpenSSL EVP_chacha20,
- * 32-bit counter wraparound, involutivity, and 64-byte leading/trailing canary guards.
+ * Checks all assembled kernels against RFC 8439 reference scalar ChaCha20/Poly1305, OpenSSL EVP,
+ * 32-bit counter wraparound, involutivity, canonical Poly1305 reduction, and canary guards.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
@@ -21,6 +21,70 @@
 
 typedef void (*chacha20_fn)(const uint8_t *key, uint32_t counter,
                             const uint8_t *nonce, uint8_t *data, size_t len);
+typedef void (*stitched8x_fn)(const uint8_t *key, uint32_t counter,
+                              const uint8_t *nonce, uint8_t *data, size_t len,
+                              uint64_t poly[6]);
+__extension__ typedef unsigned __int128 u128;
+
+static inline uint64_t load_le64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v |= ((uint64_t)p[i]) << (8 * i);
+    }
+    return v;
+}
+
+static inline void store_le64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+static void poly1305_ref_canon(uint64_t h[3]) {
+    /* Reduce h0 + 2^64*h1 + 2^128*h2 (h2 <= 4) to canonical residue in [0, 2^130 - 5). */
+    uint64_t q = h[2] >> 2;
+    u128 t0 = (u128)h[0] + (u128)(q * 5u);
+    u128 t1 = (u128)h[1] + (t0 >> 64);
+    uint64_t h0 = (uint64_t)t0;
+    uint64_t h1 = (uint64_t)t1;
+    uint64_t h2 = (h[2] & 3u) + (uint64_t)(t1 >> 64);
+
+    u128 g0 = (u128)h0 + 5u;
+    u128 g1 = (u128)h1 + (g0 >> 64);
+    uint64_t g2 = h2 + (uint64_t)(g1 >> 64);
+    if (g2 >= 4u) {
+        h[0] = (uint64_t)g0;
+        h[1] = (uint64_t)g1;
+        h[2] = g2 & 3u;
+    } else {
+        h[0] = h0;
+        h[1] = h1;
+        h[2] = h2;
+    }
+}
+
+static void poly1305_ref_blocks(uint64_t h[3], uint64_t r0, uint64_t r1,
+                                const uint8_t *data, size_t len) {
+    uint64_t s1 = r1 + (r1 >> 2);
+    for (size_t off = 0; off < len; off += 16) {
+        u128 a0 = (u128)h[0] + load_le64(data + off);
+        u128 a1 = (u128)h[1] + load_le64(data + off + 8) + (a0 >> 64);
+        uint64_t a2 = h[2] + 1u + (uint64_t)(a1 >> 64);
+        uint64_t x0 = (uint64_t)a0;
+        uint64_t x1 = (uint64_t)a1;
+
+        u128 d0 = (u128)x0 * r0 + (u128)x1 * s1;
+        u128 d1 = (u128)x0 * r1 + (u128)x1 * r0 + (u128)a2 * s1 + (d0 >> 64);
+        uint64_t d2 = a2 * r0 + (uint64_t)(d1 >> 64);
+        uint64_t c = d2 >> 2;
+        u128 f0 = (u128)(uint64_t)d0 + (u128)(c * 5u);
+        u128 f1 = (u128)(uint64_t)d1 + (f0 >> 64);
+        h[0] = (uint64_t)f0;
+        h[1] = (uint64_t)f1;
+        h[2] = (d2 & 3u) + (uint64_t)(f1 >> 64);
+    }
+    poly1305_ref_canon(h);
+}
 
 static inline uint32_t rotl32(uint32_t x, int n) {
     return (x << n) | (x >> (32 - n));
@@ -257,24 +321,198 @@ static void bench_kernel(const char *name, chacha20_fn fn, size_t stride) {
     free(buf);
 }
 
+static int check_stitched(const char *name, stitched8x_fn fn) {
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)(0x80 + i);
+    }
+    const uint8_t nonce[12] = {7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47};
+    const size_t canary = 64;
+    const size_t max_len = 65536;
+    uint8_t *raw_buf = malloc(max_len + 2 * canary);
+    uint8_t *ref_buf = malloc(max_len);
+    uint8_t *orig_buf = malloc(max_len);
+    if (!raw_buf || !ref_buf || !orig_buf) {
+        fprintf(stderr, "out of memory\n");
+        return 1;
+    }
+
+    /* Derive RFC 8439 §2.6 one-time key from block 0. */
+    uint8_t otk[64];
+    memset(otk, 0, sizeof(otk));
+    rfc8439_xor(key, 0u, nonce, otk, 64);
+    uint64_t r0 = load_le64(otk + 0) & 0x0ffffffc0fffffffULL;
+    uint64_t r1 = load_le64(otk + 8) & 0x0ffffffc0ffffffcULL;
+    uint64_t s1 = r1 + (r1 >> 2);
+
+    const uint32_t counters[4] = {0u, 1u, 0xfffffffbu, 0xfffffffcu};
+    const size_t sizes[6] = {512, 1024, 1536, 2048, 2560, 65536};
+    const uint64_t init_accs[3][3] = {
+        {0ULL, 0ULL, 0ULL},
+        {0xfffffffffffffffaULL, 0xffffffffffffffffULL, 4ULL},
+        {0x0123456789abcdefULL, 0xfedcba9876543210ULL, 3ULL},
+    };
+
+#ifdef HAVE_OPENSSL
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        fprintf(stderr, "EVP_CIPHER_CTX_new failed\n");
+        return 1;
+    }
+#endif
+
+    for (size_t si = 0; si < 6; si++) {
+        size_t n = sizes[si];
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t ctr = counters[ci];
+            for (int ai = 0; ai < 3; ai++) {
+                memset(raw_buf, 0xa5, n + 2 * canary);
+                uint8_t *buf = raw_buf + canary;
+                for (size_t i = 0; i < n; i++) {
+                    uint8_t v = (uint8_t)(i * 29u + 7u + (uint32_t)ci + (uint32_t)ai);
+                    buf[i] = ref_buf[i] = orig_buf[i] = v;
+                }
+                uint64_t poly_guarded[10];
+                poly_guarded[0] = 0xdeadbeefcafebabeULL;
+                poly_guarded[1] = 0x1122334455667788ULL;
+                poly_guarded[2] = init_accs[ai][0];
+                poly_guarded[3] = init_accs[ai][1];
+                poly_guarded[4] = init_accs[ai][2];
+                poly_guarded[5] = r0;
+                poly_guarded[6] = r1;
+                poly_guarded[7] = s1;
+                poly_guarded[8] = 0x8877665544332211ULL;
+                poly_guarded[9] = 0xbabecafebeefdeadULL;
+                uint64_t *poly = &poly_guarded[2];
+
+                fn(key, ctr, nonce, buf, n, poly);
+
+                rfc8439_xor(key, ctr, nonce, ref_buf, n);
+                if (memcmp(buf, ref_buf, n) != 0) {
+                    fprintf(stderr, "%s: ciphertext mismatch at n=%zu ctr=0x%x\n", name, n, ctr);
+                    return 1;
+                }
+                uint64_t ref_h[3] = {init_accs[ai][0], init_accs[ai][1], init_accs[ai][2]};
+                poly1305_ref_blocks(ref_h, r0, r1, ref_buf, n);
+                if (poly[0] != ref_h[0] || poly[1] != ref_h[1] || poly[2] != ref_h[2] ||
+                    poly[3] != r0 || poly[4] != r1 || poly[5] != s1) {
+                    fprintf(stderr, "%s: Poly1305 state mismatch at n=%zu ctr=0x%x ai=%d\n",
+                            name, n, ctr, ai);
+                    return 1;
+                }
+                if (poly_guarded[0] != 0xdeadbeefcafebabeULL ||
+                    poly_guarded[1] != 0x1122334455667788ULL ||
+                    poly_guarded[8] != 0x8877665544332211ULL ||
+                    poly_guarded[9] != 0xbabecafebeefdeadULL) {
+                    fprintf(stderr, "%s: poly canary corrupted at n=%zu\n", name, n);
+                    return 1;
+                }
+                for (size_t i = 0; i < canary; i++) {
+                    if (raw_buf[i] != 0xa5 || raw_buf[canary + n + i] != 0xa5) {
+                        fprintf(stderr, "%s: data canary corrupted at n=%zu\n", name, n);
+                        return 1;
+                    }
+                }
+#ifdef HAVE_OPENSSL
+                if (ctr == 1u && ai == 0 && n <= 65536) {
+                    uint8_t len_blk[16];
+                    store_le64(len_blk, 0);
+                    store_le64(len_blk + 8, (uint64_t)n);
+                    uint64_t fin_h[3] = {poly[0], poly[1], poly[2]};
+                    poly1305_ref_blocks(fin_h, r0, r1, len_blk, 16);
+                    u128 tag_num = ((u128)fin_h[0] + ((u128)fin_h[1] << 64))
+                                 + ((u128)load_le64(otk + 16) + ((u128)load_le64(otk + 24) << 64));
+                    uint8_t got_tag[16];
+                    store_le64(got_tag, (uint64_t)tag_num);
+                    store_le64(got_tag + 8, (uint64_t)(tag_num >> 64));
+
+                    uint8_t *ossl_ct = malloc(n);
+                    uint8_t ossl_tag[16];
+                    if (!ossl_ct) {
+                        fprintf(stderr, "out of memory\n");
+                        return 1;
+                    }
+                    int outl = 0, finl = 0;
+                    EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, NULL, NULL);
+                    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL);
+                    EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce);
+                    EVP_EncryptUpdate(ctx, ossl_ct, &outl, orig_buf, (int)n);
+                    EVP_EncryptFinal_ex(ctx, ossl_ct + outl, &finl);
+                    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, ossl_tag);
+                    if (memcmp(buf, ossl_ct, n) != 0 || memcmp(got_tag, ossl_tag, 16) != 0) {
+                        fprintf(stderr, "%s: OpenSSL EVP_chacha20_poly1305 mismatch at n=%zu\n",
+                                name, n);
+                        free(ossl_ct);
+                        return 1;
+                    }
+                    free(ossl_ct);
+                }
+#endif
+            }
+        }
+    }
+
+#ifdef HAVE_OPENSSL
+    EVP_CIPHER_CTX_free(ctx);
+#endif
+    free(raw_buf);
+    free(ref_buf);
+    free(orig_buf);
+    return 0;
+}
+
+static void bench_stitched(const char *name, stitched8x_fn fn) {
+    uint8_t key[32];
+    for (int i = 0; i < 32; i++) {
+        key[i] = (uint8_t)i;
+    }
+    const uint8_t nonce[12] = {0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0};
+    const size_t buf_sz = 1024u * 1024u;
+    const int iters = 200;
+    uint8_t *buf = aligned_alloc(64, buf_sz);
+    if (!buf) {
+        fprintf(stderr, "aligned_alloc failed\n");
+        return;
+    }
+    memset(buf, 0x42, buf_sz);
+    uint64_t r0 = 0x0a0b0c0d0e0f0102ULL & 0x0ffffffc0fffffffULL;
+    uint64_t r1 = 0x0102030405060708ULL & 0x0ffffffc0ffffffcULL;
+    uint64_t poly[6] = {0, 0, 0, r0, r1, r1 + (r1 >> 2)};
+    fn(key, 1u, nonce, buf, buf_sz, poly);
+    double t0 = now_sec();
+    for (int i = 0; i < iters; i++) {
+        poly[0] = poly[1] = poly[2] = 0;
+        fn(key, 1u, nonce, buf, buf_sz, poly);
+    }
+    double t1 = now_sec();
+    double gib = ((double)buf_sz * (double)iters) / (1024.0 * 1024.0 * 1024.0);
+    printf("%-28s %6.2f GiB/s (%.3fs for %.1f MiB)\n",
+           name, gib / (t1 - t0), t1 - t0, gib * 1024.0);
+    free(buf);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) {
-        fprintf(stderr, "usage: %s <kernel2x.bin> <kernel6x.bin> <kernel8x.bin> [--bench]\n", argv[0]);
+    if (argc < 5) {
+        fprintf(stderr,
+                "usage: %s <kernel2x.bin> <kernel6x.bin> <kernel8x.bin> <stitched8x.bin> [--bench]\n",
+                argv[0]);
         return 2;
     }
-    int do_bench = (argc >= 5 && strcmp(argv[4], "--bench") == 0);
+    int do_bench = (argc >= 6 && strcmp(argv[5], "--bench") == 0);
 
-    size_t sz2 = 0, sz6 = 0, sz8 = 0;
+    size_t sz2 = 0, sz6 = 0, sz8 = 0, szs = 0;
     void *m2 = load_kernel(argv[1], &sz2);
     void *m6 = load_kernel(argv[2], &sz6);
     void *m8 = load_kernel(argv[3], &sz8);
-    if (!m2 || !m6 || !m8) {
+    void *ms = load_kernel(argv[4], &szs);
+    if (!m2 || !m6 || !m8 || !ms) {
         return 1;
     }
 
     chacha20_fn k2 = (chacha20_fn)(uintptr_t)m2;
     chacha20_fn k6 = (chacha20_fn)(uintptr_t)m6;
     chacha20_fn k8 = (chacha20_fn)(uintptr_t)m8;
+    stitched8x_fn ks = (stitched8x_fn)(uintptr_t)ms;
 
     if (check_kernel("AVX2 2x", k2, 128) != 0) {
         return 1;
@@ -285,13 +523,17 @@ int main(int argc, char **argv) {
     if (check_kernel("AVX2 8x", k8, 512) != 0) {
         return 1;
     }
-    printf("Verified assembled AVX2 2x (%zu B), AVX2 6x (%zu B), and AVX2 8x (%zu B) on silicon.\n",
-           sz2, sz6, sz8);
+    if (check_stitched("AVX2 Stitched 8x", ks) != 0) {
+        return 1;
+    }
+    printf("Verified assembled AVX2 2x (%zu B), 6x (%zu B), 8x (%zu B), and Stitched 8x (%zu B) on silicon.\n",
+           sz2, sz6, sz8, szs);
 
     if (do_bench) {
         bench_kernel("RattleAssembly AVX2 2x:", k2, 128);
         bench_kernel("RattleAssembly AVX2 6x:", k6, 384);
         bench_kernel("RattleAssembly AVX2 8x:", k8, 512);
+        bench_stitched("RattleAssembly Stitched 8x:", ks);
     }
     return 0;
 }

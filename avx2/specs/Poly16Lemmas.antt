@@ -1,0 +1,799 @@
+-- Modular RattleAssembly proof of the radix-2^64 `mulx`/`adc` 16-byte Poly1305 step (`poly16_code`)
+-- and its 4-block (64-byte) composition for the stitched AVX2 8x AEAD seal kernel.
+
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Round8xLemmas use
+    FrameAreaAt, FrameSlot, HasVert, block_col_round_8x_at, block_diag_round_8x_at
+from Rattle.chacha20_avx2.specs.RoundLemmas use step_pure
+from Rattle.chacha20_avx2.specs.Stitched8x use
+    canon_r64_code, poly16_code, stitched_double_round_8x_code
+from Rattle.chacha20_avx2.specs.VectorLemmas use rot16_val, rot8_val
+from Rattle.chacha20_spec.specs.ChaCha20 use Words, column_round, double_round, of_little_endian
+from Rattle.chacha20_spec.specs.Poly1305 use
+    POLY1305_P, eval_r64, poly1305_acc, poly1305_acc_4blocks, poly1305_block_val,
+    poly1305_block_val_eq, poly1305_r64_fold_mod, poly1305_r64_mul_reduce_mod, poly1305_step
+from RattleAssembly.Calls use area, area_at
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    adc, add, and, at, imm, imul, mov, mulx, r11 as m_r11, r12 as m_r12, r13 as m_r13,
+    r14 as m_r14, r15 as m_r15, r8 as m_r8, rax as m_rax, rbp as m_rbp, rbx as m_rbx, rcx as m_rcx,
+    rdx as m_rdx, rsi as m_rsi, shl, shr
+from RattleAssembly.Mnemonics.Places use general
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lt
+from RattleAssembly.Proofs.Running use Block, Contents, Job, areas_in, stored, with_area, within
+from RattleAssembly.Scalar use flags_of
+from RattleAssembly.State use
+    Register, Registers, joined, lane, r10, r11, r14, r8, r9, rbp, rbx, rdi, rdx, rsi, rsp,
+    set_flags, set_general, size32, size64, size8, unknown_flags
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use leb, ltb
+from native.Nat use
+    add-mod, add-mul, le_dest, le_intro, le_trans, mod-eq_of_lt, mod-mod, mod-mul-mod, mul_comm,
+    mul-add
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Arithmetic helpers for 64-bit carry chains, mulx bounds, and 8-byte little-endian loads
+
+mul_le_left : (a A b : ℕ) → a ≤ A → a * b ≤ A * b
+mul_le_left a A b h =
+    let (k, hk) = le_dest h in
+    le_intro (a * b) (k * b) (sym (add-mul a k b) ∙ ap (λ x. x * b) hk)
+
+mul_le_right : (a b B : ℕ) → b ≤ B → a * b ≤ a * B
+mul_le_right a b B h =
+    let (k, hk) = le_dest h in
+    le_intro (a * b) (a * k) (sym (mul-add a b k) ∙ ap (λ x. a * x) hk)
+
+mul_le_mul : (a b c d : ℕ) → a ≤ c → b ≤ d → a * b ≤ c * d
+mul_le_mul a b c d hac hbd =
+    le_trans (mul_le_left a c b hac) (mul_le_right c b d hbd)
+
+mul_lt_bound : (a b A B : ℕ) → a < A → b < B → a * b < A * B
+mul_lt_bound a b A B ha hb =
+    let h1 : suc a * suc b ≤ A * B = mul_le_mul (suc a) (suc b) A B omega omega in
+    omega only h1
+
+carry_val : (n : ℕ) → n < 2 * 2 ^ 64 → cond (leb (2 ^ 64) n) 1 0 ≡ n / 2 ^ 64
+carry_val n hn = grind_qf only hn
+
+carry_le1 : (b : Bool) → cond b 1 0 ≤ 1
+carry_le1 false = omega
+carry_le1 true = omega
+
+add_carry_eq : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → (a + b) % 2 ^ 64 + 2 ^ 64 * cond (leb (2 ^ 64) (a + b)) 1 0 ≡ a + b
+add_carry_eq a b ha hb =
+    ap (λ c. (a + b) % 2 ^ 64 + 2 ^ 64 * c) (carry_val (a + b) omega) ∙ omega
+
+adc_carry_eq : (a b c : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → c ≤ 1
+    → (a + (b + c)) % 2 ^ 64 + 2 ^ 64 * cond (leb (2 ^ 64) (a + (b + c))) 1 0 ≡ a + b + c
+adc_carry_eq a b c ha hb hc =
+    ap (λ k. (a + (b + c)) % 2 ^ 64 + 2 ^ 64 * k) (carry_val (a + (b + c)) omega) ∙ omega
+
+pub joined64_one : (f : ℕ → ℕ) (v : ℕ) → f 0 ≡ v → v < 2 ^ 64 → joined size64 1 f ≡ v
+unfolding joined
+joined64_one f v hf hv = omega (hf, mod-eq_of_lt hv)
+
+-- Exact correspondence between two 8-byte `joined size8 8` loads and `poly1305_block_val` of 16 bytes.
+unfoldable pub block16_bytes : (f : ℕ → ℕ) → List ℕ
+block16_bytes f =
+    [ f 0, f 1, f 2, f 3, f 4, f 5, f 6, f 7
+    , f 8, f 9, f 10, f 11, f 12, f 13, f 14, f 15 ]
+
+pub block16_val_eq : (f : ℕ → ℕ)
+    → ((k : ℕ) → k < 16 → f k < 256)
+    → let m0 = joined size8 8 (λ k. f k) in
+      let m1 = joined size8 8 (λ k. f (8 + k)) in
+      m0 + 2 ^ 64 * m1 + 2 ^ 128 ≡ poly1305_block_val (block16_bytes f)
+unfolding joined block16_bytes
+block16_val_eq f hok =
+    let h0 = mod-eq_of_lt (hok 0 omega) in let h1 = mod-eq_of_lt (hok 1 omega) in
+    let h2 = mod-eq_of_lt (hok 2 omega) in let h3 = mod-eq_of_lt (hok 3 omega) in
+    let h4 = mod-eq_of_lt (hok 4 omega) in let h5 = mod-eq_of_lt (hok 5 omega) in
+    let h6 = mod-eq_of_lt (hok 6 omega) in let h7 = mod-eq_of_lt (hok 7 omega) in
+    let h8 = mod-eq_of_lt (hok 8 omega) in let h9 = mod-eq_of_lt (hok 9 omega) in
+    let h10 = mod-eq_of_lt (hok 10 omega) in let h11 = mod-eq_of_lt (hok 11 omega) in
+    let h12 = mod-eq_of_lt (hok 12 omega) in let h13 = mod-eq_of_lt (hok 13 omega) in
+    let h14 = mod-eq_of_lt (hok 14 omega) in let h15 = mod-eq_of_lt (hok 15 omega) in
+    let ole : joined size8 8 (λ k. f k) + 2 ^ 64 * joined size8 8 (λ k. f (8 + k))
+              ≡ of_little_endian (block16_bytes f) =
+      omega only (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15) in
+    ap (λ x. x + 2 ^ 128) ole ∙ sym (poly1305_block_val_eq (block16_bytes f))
+
+-- ## 2. Pure algebraic proof of one radix-2^64 mulx/adc Poly1305 step
+
+poly16_arith_step : (h0 h1 h2 m0 m1 r0 r1 : ℕ)
+    → h0 < 2 ^ 64 → h1 < 2 ^ 64 → h2 ≤ 4
+    → m0 < 2 ^ 64 → m1 < 2 ^ 64
+    → r0 < 2 ^ 60 → r1 < 2 ^ 60 → r1 % 4 ≡ 0
+    → let s1 = r1 + r1 / 4 in
+      let a0 = (h0 + m0) % 2 ^ 64 in
+      let c0 = cond (leb (2 ^ 64) (h0 + m0)) 1 0 in
+      let a1 = (h1 + (m1 + c0)) % 2 ^ 64 in
+      let c1 = cond (leb (2 ^ 64) (h1 + (m1 + c0))) 1 0 in
+      let a2 = (h2 + (1 + c1)) % 2 ^ 64 in
+      let p0_lo = (r0 * a0) % 2 ^ 64 in let p0_hi = (r0 * a0) / 2 ^ 64 in
+      let p1_lo = (r0 * a1) % 2 ^ 64 in let p1_hi = (r0 * a1) / 2 ^ 64 in
+      let p2_lo = (r1 * a0) % 2 ^ 64 in let p2_hi = (r1 * a0) / 2 ^ 64 in
+      let t1_lo = (p0_hi + p1_lo) % 2 ^ 64 in
+      let tc1 = cond (leb (2 ^ 64) (p0_hi + p1_lo)) 1 0 in
+      let t1_hi = (p1_hi + (0 + tc1)) % 2 ^ 64 in
+      let t2_lo = (t1_lo + p2_lo) % 2 ^ 64 in
+      let tc2 = cond (leb (2 ^ 64) (t1_lo + p2_lo)) 1 0 in
+      let t2_hi = (t1_hi + (p2_hi + tc2)) % 2 ^ 64 in
+      let p3_lo = (s1 * a1) % 2 ^ 64 in let p3_hi = (s1 * a1) / 2 ^ 64 in
+      let u0 = (p0_lo + p3_lo) % 2 ^ 64 in
+      let uc0 = cond (leb (2 ^ 64) (p0_lo + p3_lo)) 1 0 in
+      let u1 = (t2_lo + (p3_hi + uc0)) % 2 ^ 64 in
+      let uc1 = cond (leb (2 ^ 64) (t2_lo + (p3_hi + uc0))) 1 0 in
+      let u2 = (t2_hi + (0 + uc1)) % 2 ^ 64 in
+      let q_s1 = (a2 * s1) % 2 ^ 64 in
+      let q_r0 = (a2 * r0) % 2 ^ 64 in
+      let d1 = (u1 + q_s1) % 2 ^ 64 in
+      let dc1 = cond (leb (2 ^ 64) (u1 + q_s1)) 1 0 in
+      let d2 = (u2 + (q_r0 + dc1)) % 2 ^ 64 in
+      let q = d2 / 4 in
+      let q4 = (q * 4) % 2 ^ 64 in
+      let q5 = (q4 + q) % 2 ^ 64 in
+      let rem2 = bit_and d2 3 in
+      let nh0 = (u0 + q5) % 2 ^ 64 in
+      let nc0 = cond (leb (2 ^ 64) (u0 + q5)) 1 0 in
+      let nh1 = (d1 + (0 + nc0)) % 2 ^ 64 in
+      let nc1 = cond (leb (2 ^ 64) (d1 + (0 + nc0))) 1 0 in
+      let nh2 = (rem2 + (0 + nc1)) % 2 ^ 64 in
+      (nh0 < 2 ^ 64) × (nh1 < 2 ^ 64) × (nh2 ≤ 4)
+      × (eval_r64 nh0 nh1 nh2 % POLY1305_P
+         ≡ (((eval_r64 h0 h1 h2 % POLY1305_P) + (m0 + 2 ^ 64 * m1 + 2 ^ 128))
+            * (r0 + 2 ^ 64 * r1)) % POLY1305_P)
+poly16_arith_step h0 h1 h2 m0 m1 r0 r1 hh0 hh1 hh2 hm0 hm1 hr0 hr1 hr1m =
+    let s1 = r1 + r1 / 4 in
+    let hs1 : s1 < 2 ^ 61 = omega only hr1 in
+    let a0 = (h0 + m0) % 2 ^ 64 in
+    let c0 = cond (leb (2 ^ 64) (h0 + m0)) 1 0 in
+    let a1 = (h1 + (m1 + c0)) % 2 ^ 64 in
+    let c1 = cond (leb (2 ^ 64) (h1 + (m1 + c0))) 1 0 in
+    let a2 = (h2 + (1 + c1)) % 2 ^ 64 in
+    let hc0 : c0 ≤ 1 = carry_le1 _ in
+    let hc1 : c1 ≤ 1 = carry_le1 _ in
+    let ha2_eq : a2 ≡ h2 + 1 + c1 = omega only (hh2, hc1) in
+    let ha2_le : a2 ≤ 6 = omega only (ha2_eq, hh2, hc1) in
+    let add_eq : eval_r64 a0 a1 a2 ≡ eval_r64 h0 h1 h2 + (m0 + 2 ^ 64 * m1 + 2 ^ 128) =
+      let e0 = add_carry_eq h0 m0 hh0 hm0 in
+      let e1 = adc_carry_eq h1 m1 c0 hh1 hm1 hc0 in
+      omega only (e0, e1, ha2_eq) in
+    let p0_lo = (r0 * a0) % 2 ^ 64 in let p0_hi = (r0 * a0) / 2 ^ 64 in
+    let p1_lo = (r0 * a1) % 2 ^ 64 in let p1_hi = (r0 * a1) / 2 ^ 64 in
+    let p2_lo = (r1 * a0) % 2 ^ 64 in let p2_hi = (r1 * a0) / 2 ^ 64 in
+    let hp0_hi : p0_hi < 2 ^ 60 =
+      let mb = mul_lt_bound r0 a0 (2 ^ 60) (2 ^ 64) hr0 omega in omega only mb in
+    let hp1_hi : p1_hi < 2 ^ 60 =
+      let mb = mul_lt_bound r0 a1 (2 ^ 60) (2 ^ 64) hr0 omega in omega only mb in
+    let hp2_hi : p2_hi < 2 ^ 60 =
+      let mb = mul_lt_bound r1 a0 (2 ^ 60) (2 ^ 64) hr1 omega in omega only mb in
+    let t1_lo = (p0_hi + p1_lo) % 2 ^ 64 in
+    let tc1 = cond (leb (2 ^ 64) (p0_hi + p1_lo)) 1 0 in
+    let t1_hi = (p1_hi + (0 + tc1)) % 2 ^ 64 in
+    let htc1 : tc1 ≤ 1 = carry_le1 _ in
+    let ht1_hi_eq : t1_hi ≡ p1_hi + tc1 = omega only (hp1_hi, htc1) in
+    let ht1_eq : t1_lo + 2 ^ 64 * t1_hi ≡ p0_hi + p1_lo + 2 ^ 64 * p1_hi =
+      let e = add_carry_eq p0_hi p1_lo (omega only hp0_hi) omega in
+      omega only (e, ht1_hi_eq) in
+    let t2_lo = (t1_lo + p2_lo) % 2 ^ 64 in
+    let tc2 = cond (leb (2 ^ 64) (t1_lo + p2_lo)) 1 0 in
+    let t2_hi = (t1_hi + (p2_hi + tc2)) % 2 ^ 64 in
+    let htc2 : tc2 ≤ 1 = carry_le1 _ in
+    let ht2_hi_eq : t2_hi ≡ t1_hi + p2_hi + tc2 = omega only (ht1_hi_eq, hp1_hi, hp2_hi, htc1, htc2) in
+    let ht2_hi_lt : t2_hi < 2 * 2 ^ 60 + 2 = omega only (ht2_hi_eq, ht1_hi_eq, hp1_hi, hp2_hi, htc1, htc2) in
+    let ht2_eq : t2_lo + 2 ^ 64 * t2_hi ≡ t1_lo + p2_lo + 2 ^ 64 * (t1_hi + p2_hi) =
+      let e = add_carry_eq t1_lo p2_lo omega omega in
+      omega only (e, ht2_hi_eq) in
+    let p3_lo = (s1 * a1) % 2 ^ 64 in let p3_hi = (s1 * a1) / 2 ^ 64 in
+    let hp3_hi : p3_hi < 2 ^ 61 =
+      let mb = mul_lt_bound s1 a1 (2 ^ 61) (2 ^ 64) hs1 omega in omega only mb in
+    let u0 = (p0_lo + p3_lo) % 2 ^ 64 in
+    let uc0 = cond (leb (2 ^ 64) (p0_lo + p3_lo)) 1 0 in
+    let u1 = (t2_lo + (p3_hi + uc0)) % 2 ^ 64 in
+    let uc1 = cond (leb (2 ^ 64) (t2_lo + (p3_hi + uc0))) 1 0 in
+    let u2 = (t2_hi + (0 + uc1)) % 2 ^ 64 in
+    let huc0 : uc0 ≤ 1 = carry_le1 _ in
+    let huc1 : uc1 ≤ 1 = carry_le1 _ in
+    let hu2_eq : u2 ≡ t2_hi + uc1 = omega only (ht2_hi_lt, huc1) in
+    let hu2_lt : u2 < 2 * 2 ^ 60 + 3 = omega only (hu2_eq, ht2_hi_lt, huc1) in
+    let hu_eq : eval_r64 u0 u1 u2 ≡ p0_lo + p3_lo + 2 ^ 64 * (t2_lo + p3_hi) + 2 ^ 128 * t2_hi =
+      let e0 = add_carry_eq p0_lo p3_lo omega omega in
+      let e1 = adc_carry_eq t2_lo p3_hi uc0 omega (omega only hp3_hi) huc0 in
+      omega only (e0, e1, hu2_eq) in
+    let q_s1 = (a2 * s1) % 2 ^ 64 in
+    let q_r0 = (a2 * r0) % 2 ^ 64 in
+    let hqs1_lt : a2 * s1 < 6 * 2 ^ 61 =
+      let mb = mul_le_mul a2 s1 6 (2 ^ 61 - 1) ha2_le (omega only hs1) in omega only mb in
+    let hqr0_lt : a2 * r0 < 6 * 2 ^ 60 =
+      let mb = mul_le_mul a2 r0 6 (2 ^ 60 - 1) ha2_le (omega only hr0) in omega only mb in
+    let hqs1_eq : q_s1 ≡ a2 * s1 = mod-eq_of_lt (omega only hqs1_lt) in
+    let hqr0_eq : q_r0 ≡ a2 * r0 = mod-eq_of_lt (omega only hqr0_lt) in
+    let d1 = (u1 + q_s1) % 2 ^ 64 in
+    let dc1 = cond (leb (2 ^ 64) (u1 + q_s1)) 1 0 in
+    let d2 = (u2 + (q_r0 + dc1)) % 2 ^ 64 in
+    let hdc1 : dc1 ≤ 1 = carry_le1 _ in
+    let hd2_eq : d2 ≡ u2 + q_r0 + dc1 = omega only (hu2_lt, hqr0_eq, hqr0_lt, hdc1) in
+    let hd2_lt : d2 < 8 * 2 ^ 60 + 4 = omega only (hd2_eq, hu2_lt, hqr0_eq, hqr0_lt, hdc1) in
+    let hd_eq : eval_r64 u0 d1 d2 ≡ eval_r64 u0 u1 u2 + 2 ^ 64 * (a2 * s1) + 2 ^ 128 * (a2 * r0) =
+      let e = add_carry_eq u1 q_s1 omega omega in
+      omega only (e, hd2_eq, hqs1_eq, hqr0_eq) in
+    let mul_sum_eq :
+          eval_r64 u0 d1 d2
+          ≡ a0 * r0 + a1 * s1 + 2 ^ 64 * (a0 * r1 + a1 * r0 + a2 * s1) + 2 ^ 128 * (a2 * r0) =
+      let c00 : r0 * a0 ≡ a0 * r0 = mul_comm r0 a0 in
+      let c10 : r0 * a1 ≡ a1 * r0 = mul_comm r0 a1 in
+      let c01 : r1 * a0 ≡ a0 * r1 = mul_comm r1 a0 in
+      let c1s : s1 * a1 ≡ a1 * s1 = mul_comm s1 a1 in
+      let ep0 : p0_lo + 2 ^ 64 * p0_hi ≡ a0 * r0 = omega ∙ c00 in
+      let ep1 : p1_lo + 2 ^ 64 * p1_hi ≡ a1 * r0 = omega ∙ c10 in
+      let ep2 : p2_lo + 2 ^ 64 * p2_hi ≡ a0 * r1 = omega ∙ c01 in
+      let ep3 : p3_lo + 2 ^ 64 * p3_hi ≡ a1 * s1 = omega ∙ c1s in
+      omega only (hd_eq, hu_eq, ht2_eq, ht1_eq, ep0, ep1, ep2, ep3) in
+    let q = d2 / 4 in
+    let q4 = (q * 4) % 2 ^ 64 in
+    let q5 = (q4 + q) % 2 ^ 64 in
+    let rem2 = bit_and d2 3 in
+    let hrem2 : rem2 ≡ d2 % 4 = bit_and-two-pow-sub-one 2 d2 in
+    let hq5_eq : q5 ≡ 5 * q = omega only hd2_lt in
+    let nh0 = (u0 + q5) % 2 ^ 64 in
+    let nc0 = cond (leb (2 ^ 64) (u0 + q5)) 1 0 in
+    let nh1 = (d1 + (0 + nc0)) % 2 ^ 64 in
+    let nc1 = cond (leb (2 ^ 64) (d1 + (0 + nc0))) 1 0 in
+    let nh2 = (rem2 + (0 + nc1)) % 2 ^ 64 in
+    let hnc0 : nc0 ≤ 1 = carry_le1 _ in
+    let hnc1 : nc1 ≤ 1 = carry_le1 _ in
+    let hnh2_eq : nh2 ≡ rem2 + nc1 = omega only (hrem2, hnc1) in
+    let hnh2_le : nh2 ≤ 4 = omega only (hnh2_eq, hrem2, hnc1) in
+    let hfold_eq : eval_r64 nh0 nh1 nh2 ≡ u0 + 5 * q + 2 ^ 64 * d1 + 2 ^ 128 * (d2 % 4) =
+      let e0 = add_carry_eq u0 q5 omega omega in
+      let e1 = adc_carry_eq d1 0 nc0 omega omega hnc0 in
+      omega only (e0, e1, hq5_eq, hnh2_eq, hrem2) in
+    let hmod :
+          eval_r64 nh0 nh1 nh2 % POLY1305_P
+          ≡ (((eval_r64 h0 h1 h2 % POLY1305_P) + (m0 + 2 ^ 64 * m1 + 2 ^ 128))
+             * (r0 + 2 ^ 64 * r1)) % POLY1305_P =
+      ap (λ x. x % POLY1305_P) hfold_eq
+      ∙ poly1305_r64_fold_mod u0 d1 d2
+      ∙ ap (λ x. x % POLY1305_P) mul_sum_eq
+      ∙ sym (poly1305_r64_mul_reduce_mod a0 a1 a2 r0 r1 hr1m)
+      ∙ ap (λ x. (x * (r0 + 2 ^ 64 * r1)) % POLY1305_P) add_eq
+      ∙ let r = r0 + 2 ^ 64 * r1 in
+        let m = m0 + 2 ^ 64 * m1 + 2 ^ 128 in
+        -- `((h + m) * r) % P == (((h % P) + m) * r) % P`
+        let h_m_eq : (eval_r64 h0 h1 h2 + m) % POLY1305_P ≡ (eval_r64 h0 h1 h2 % POLY1305_P + m) % POLY1305_P =
+          add-mod (eval_r64 h0 h1 h2) m POLY1305_P
+          ∙ ap (λ x. (x + m % POLY1305_P) % POLY1305_P) (sym (mod-mod (eval_r64 h0 h1 h2) POLY1305_P))
+          ∙ sym (add-mod (eval_r64 h0 h1 h2 % POLY1305_P) m POLY1305_P) in
+        sym (mod-mul-mod (eval_r64 h0 h1 h2 + m) r POLY1305_P)
+        ∙ ap (λ x. x * r % POLY1305_P) h_m_eq
+        ∙ mod-mul-mod (eval_r64 h0 h1 h2 % POLY1305_P + m) r POLY1305_P in
+    (omega, omega, hnh2_le, hmod)
+
+-- ## 3. Reusable scalar u64 stack-frame `Block` combinators (area `fa = 4`)
+
+pub block_load_u64_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot_u64 : ℕ) (r : Register) (val : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → base_idx + slot_u64 < 128
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → c fa (base_idx + slot_u64) ≡ val
+    → Block it rest (set_general r val s) c
+    → Block it (mov (general size64 r) (at m_rsi (8 * slot_u64)) ∷ rest) s c
+block_load_u64_at fa it rsp0 base_idx slot_u64 r val rest s c hf hfit hrsi hval next =
+    within fa (base_idx + slot_u64)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 (rw hval next))
+
+pub block_store_u64_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot_u64 : ℕ) (r : Register)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → base_idx + slot_u64 < 128
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → Block it rest s (with_area fa (stored size64 (base_idx + slot_u64) 1 (s.general r) (c fa)) c)
+    → Block it (mov (at m_rsi (8 * slot_u64)) (general size64 r) ∷ rest) s c
+block_store_u64_at fa it rsp0 base_idx slot_u64 r rest s c hf hfit hrsi next =
+    within fa (base_idx + slot_u64)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 next)
+
+pub block_imul_u64_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot_u64 : ℕ) (r : Register) (val : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → base_idx + slot_u64 < 128
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → c fa (base_idx + slot_u64) ≡ val
+    → Block it rest
+        (set_flags unknown_flags (set_general r ((s.general r * val) % 2 ^ 64) s)) c
+    → Block it (imul (general size64 r) (at m_rsi (8 * slot_u64)) ∷ rest) s c
+block_imul_u64_at fa it rsp0 base_idx slot_u64 r val rest s c hf hfit hrsi hval next =
+    within fa (base_idx + slot_u64)
+      (rw hf.0 (rw hrsi omega, omega, refl))
+      (rw hf.0 (rw hval next))
+
+-- ## 4. Proof of `poly16_code off` on `Block`
+
+pub record PolyKeySlots (base_idx : ℕ) (f : ℕ → ℕ) (r0 r1 : ℕ) : Type 0 where
+  pub hr0_lt : r0 < 2 ^ 60
+  pub hr1_lt : r1 < 2 ^ 60
+  pub hr1_mod4 : r1 % 4 ≡ 0
+  pub slot_r0 : f (base_idx + 93) ≡ r0
+  pub slot_r1 : f (base_idx + 94) ≡ r1
+  pub slot_s1 : f (base_idx + 95) ≡ r1 + r1 / 4
+
+pub record PolyAccReg (s : Registers) (r acc : ℕ) : Type 0 where
+  pub h0_lt : s.general r8 < 2 ^ 64
+  pub h1_lt : s.general rbx < 2 ^ 64
+  pub h2_le : s.general rbp ≤ 4
+  pub acc_eq : eval_r64 (s.general r8) (s.general rbx) (s.general rbp) % POLY1305_P ≡ acc % POLY1305_P
+
+pub block_poly16 : (it : Job) (rsp0 base_idx buf_base buf_len pos off r0 r1 acc : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt 4 it rsp0 base_idx
+    → base_idx + 96 ≤ 128
+    → area_at (areas_in it) 2 ≡ area buf_base size8 buf_len true
+    → buf_base + buf_len < 2 ^ 64
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → s.general r11 ≡ buf_base + pos
+    → pos + off + 16 ≤ buf_len
+    → ((k : ℕ) → k < 16 → c 2 (pos + off + k) < 256)
+    → PolyKeySlots base_idx (c 4) r0 r1
+    → PolyAccReg s (r0 + 2 ^ 64 * r1) acc
+    → ((s' : Registers)
+        → PolyAccReg s' (r0 + 2 ^ 64 * r1)
+            (poly1305_step (r0 + 2 ^ 64 * r1) (acc % POLY1305_P)
+               (block16_bytes (λ k. c 2 (pos + off + k))))
+        → s'.vector ≡ s.vector
+        → s'.general rsi ≡ s.general rsi
+        → s'.general rdi ≡ s.general rdi
+        → s'.general r9 ≡ s.general r9
+        → s'.general r10 ≡ s.general r10
+        → s'.general r11 ≡ s.general r11
+        → s'.general rsp ≡ s.general rsp
+        → Block it rest s' c)
+    → Block it (poly16_code off ++ rest) s c
+block_poly16 it rsp0 base_idx buf_base buf_len pos off r0 r1 acc rest s c
+    hf h96 hbuf hbfit hrsi hr11 hfit hbytes hkey hacc cont =
+    let s1_val = r1 + r1 / 4 in
+    let h0 = s.general r8 in
+    let h1 = s.general rbx in
+    let h2 = s.general rbp in
+    let m0 = joined size8 8 (λ k. c 2 (pos + off + k)) in
+    let m1 = joined size8 8 (λ k. c 2 (pos + off + 8 + k)) in
+    let hm0 : m0 < 2 ^ 64 = joined-lt size8 8 _ in
+    let hm1 : m1 < 2 ^ 64 = joined-lt size8 8 _ in
+    let blk = block16_bytes (λ k. c 2 (pos + off + k)) in
+    let c_tail =
+          [ add m_rcx m_r14
+          , adc m_r13 m_rbp
+          , mov m_r15 m_r13
+          , shr m_r15 2
+          , mov m_r14 m_r15
+          , shl m_r14 2
+          , add m_r14 m_r15
+          , and m_r13 (imm 3)
+          , add m_rax m_r14
+          , adc m_rcx (imm 0)
+          , adc m_r13 (imm 0)
+          , mov m_r8 m_rax
+          , mov m_rbx m_rcx
+          , mov m_rbp m_r13
+          ] in
+    let p_imul_r0 = imul m_rbp (at m_rsi 744) ∷ (c_tail ++ rest) in
+    let p_imul_s1 = imul m_r14 (at m_rsi 760) ∷ p_imul_r0 in
+    let p_mul3 =
+          [ mulx m_r15 m_r14 m_rbx
+          , add m_rax m_r14
+          , adc m_rcx m_r15
+          , adc m_r13 (imm 0)
+          , mov m_r14 m_rbp
+          ] in
+    let p_ld_s1 = mov m_rdx (at m_rsi 760) ∷ (p_mul3 ++ p_imul_s1) in
+    let p_mul2 =
+          [ mulx m_r15 m_r14 m_r8
+          , add m_rcx m_r12
+          , adc m_r13 (imm 0)
+          , add m_rcx m_r14
+          , adc m_r13 m_r15
+          ] in
+    let p_ld_r1 = mov m_rdx (at m_rsi 752) ∷ (p_mul2 ++ p_ld_s1) in
+    let p_mul1 = [ mulx m_rcx m_rax m_r8, mulx m_r13 m_r12 m_rbx ] in
+    let p_ld_r0 = mov m_rdx (at m_rsi 744) ∷ (p_mul1 ++ p_ld_r1) in
+    let p_adc2 = adc m_rbp (imm 1) ∷ p_ld_r0 in
+    let p_adc1 = adc m_rbx (at m_r11 (off + 8)) ∷ p_adc2 in
+    let c0_b = leb (2 ^ 64) (h0 + m0) in
+    let s_a0 = set_flags (flags_of size64 ((h0 + m0) % 2 ^ 64) (some c0_b))
+                 (set_general r8 ((h0 + m0) % 2 ^ 64) s) in
+    let c0 = cond c0_b 1 0 in
+    let c1_b = leb (2 ^ 64) (h1 + (m1 + c0)) in
+    let s_a1 = set_flags (flags_of size64 ((h1 + (m1 + c0)) % 2 ^ 64) (some c1_b))
+                 (set_general rbx ((h1 + (m1 + c0)) % 2 ^ 64) s_a0) in
+    -- Step 1: add r8 [r11 + off]
+    within 2 (pos + off) (rw hbuf (rw hr11 omega, omega, refl)) (
+      rw hbuf (
+        -- Step 2: adc rbx [r11 + off + 8]
+        within 2 (pos + off + 8) (rw hbuf (rw hr11 omega, omega, refl)) (
+          rw hbuf (
+            -- Step 3: adc rbp 1 -> s_add
+            let s_add = step_pure [ adc m_rbp (imm 1) ] s_a1 in
+            -- Step 4: mov rdx [rsi + 744] (r0)
+            block_load_u64_at 4 it rsp0 base_idx 93 rdx r0 (p_mul1 ++ p_ld_r1) s_add c
+              hf omega hrsi hkey.slot_r0 (
+                let s_m1 = step_pure p_mul1 (set_general rdx r0 s_add) in
+                -- Step 5: mov rdx [rsi + 752] (r1)
+                block_load_u64_at 4 it rsp0 base_idx 94 rdx r1 (p_mul2 ++ p_ld_s1) s_m1 c
+                  hf omega hrsi hkey.slot_r1 (
+                    let s_m2 = step_pure p_mul2 (set_general rdx r1 s_m1) in
+                    -- Step 6: mov rdx [rsi + 760] (s1)
+                    block_load_u64_at 4 it rsp0 base_idx 95 rdx s1_val (p_mul3 ++ p_imul_s1) s_m2 c
+                      hf omega hrsi hkey.slot_s1 (
+                        let s_m3 = step_pure p_mul3 (set_general rdx s1_val s_m2) in
+                        -- Step 7: imul r14 [rsi + 760] (s1)
+                        block_imul_u64_at 4 it rsp0 base_idx 95 r14 s1_val p_imul_r0 s_m3 c
+                          hf omega hrsi hkey.slot_s1 (
+                            let s_i1 = set_flags unknown_flags
+                                         (set_general r14 ((s_m3.general r14 * s1_val) % 2 ^ 64) s_m3) in
+                            -- Step 8: imul rbp [rsi + 744] (r0)
+                            block_imul_u64_at 4 it rsp0 base_idx 93 rbp r0 (c_tail ++ rest) s_i1 c
+                              hf omega hrsi hkey.slot_r0 (
+                                let s_i2 = set_flags unknown_flags
+                                             (set_general rbp ((s_i1.general rbp * r0) % 2 ^ 64) s_i1) in
+                                let s_end = step_pure c_tail s_i2 in
+                                let (nh0_lt, nh1_lt, nh2_le, hmod) =
+                                      poly16_arith_step h0 h1 h2 m0 m1 r0 r1
+                                        hacc.h0_lt hacc.h1_lt hacc.h2_le hm0 hm1
+                                        hkey.hr0_lt hkey.hr1_lt hkey.hr1_mod4 in
+                                let m1_eq : m1 ≡ joined size8 8 (λ k. c 2 (pos + off + (8 + k))) =
+                                      joined-cong size8 8 _ _ (λ k _. ap (c 2) omega) in
+                                let hblk_v : m0 + 2 ^ 64 * m1 + 2 ^ 128 ≡ poly1305_block_val blk =
+                                      ap (λ x. m0 + 2 ^ 64 * x + 2 ^ 128) m1_eq
+                                      ∙ block16_val_eq (λ k. c 2 (pos + off + k)) hbytes in
+                                let hstep :
+                                      eval_r64 (s_end.general r8) (s_end.general rbx) (s_end.general rbp) % POLY1305_P
+                                      ≡ poly1305_step (r0 + 2 ^ 64 * r1) (acc % POLY1305_P) blk % POLY1305_P =
+                                      hmod
+                                      ∙ (λ t. (((hacc.acc_eq t) + hblk_v t) * (r0 + 2 ^ 64 * r1)) % POLY1305_P)
+                                      ∙ sym (mod-mod ((acc % POLY1305_P + poly1305_block_val blk) * (r0 + 2 ^ 64 * r1)) POLY1305_P) in
+                                cont s_end
+                                  (record {
+                                    h0_lt = nh0_lt;
+                                    h1_lt = nh1_lt;
+                                    h2_le = nh2_le;
+                                    acc_eq = hstep;
+                                  })
+                                  refl refl refl refl refl refl refl)))))))))
+
+-- ## 5. Four consecutive 16-byte Poly1305 blocks (`poly16_code off` + `poly16_code (off + 16)` pair)
+
+pub block_poly32 : (it : Job) (rsp0 base_idx buf_base buf_len pos off r0 r1 acc : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents)
+    → FrameAreaAt 4 it rsp0 base_idx
+    → base_idx + 96 ≤ 128
+    → area_at (areas_in it) 2 ≡ area buf_base size8 buf_len true
+    → buf_base + buf_len < 2 ^ 64
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → s.general r11 ≡ buf_base + pos
+    → pos + off + 32 ≤ buf_len
+    → ((k : ℕ) → k < 32 → c 2 (pos + off + k) < 256)
+    → PolyKeySlots base_idx (c 4) r0 r1
+    → PolyAccReg s (r0 + 2 ^ 64 * r1) acc
+    → ((s' : Registers)
+        → let r = r0 + 2 ^ 64 * r1 in
+          let b0 = block16_bytes (λ k. c 2 (pos + off + k)) in
+          let b1 = block16_bytes (λ k. c 2 (pos + (off + 16) + k)) in
+          PolyAccReg s' r (poly1305_step r (poly1305_step r (acc % POLY1305_P) b0) b1)
+        → s'.vector ≡ s.vector
+        → s'.general rsi ≡ s.general rsi
+        → s'.general rdi ≡ s.general rdi
+        → s'.general r9 ≡ s.general r9
+        → s'.general r10 ≡ s.general r10
+        → s'.general r11 ≡ s.general r11
+        → s'.general rsp ≡ s.general rsp
+        → Block it rest s' c)
+    → Block it (poly16_code off ++ poly16_code (off + 16) ++ rest) s c
+block_poly32 it rsp0 base_idx buf_base buf_len pos off r0 r1 acc rest s c
+    hf h96 hbuf hbfit hrsi hr11 hfit hbytes hkey hacc cont =
+    let r = r0 + 2 ^ 64 * r1 in
+    let b0 = block16_bytes (λ k. c 2 (pos + off + k)) in
+    let b1 = block16_bytes (λ k. c 2 (pos + (off + 16) + k)) in
+    let acc1 = poly1305_step r (acc % POLY1305_P) b0 in
+    block_poly16 it rsp0 base_idx buf_base buf_len pos off r0 r1 acc
+      (poly16_code (off + 16) ++ rest) s c
+      hf h96 hbuf hbfit hrsi hr11 omega (λ k hk. hbytes k omega) hkey hacc
+      (λ s1 hacc1 hv1 hrsi1 hrdi1 hr9_1 hr10_1 hr11_1 hrsp1.
+        block_poly16 it rsp0 base_idx buf_base buf_len pos (off + 16) r0 r1 acc1 rest s1 c
+          hf h96 hbuf hbfit (hrsi1 ∙ hrsi) (hr11_1 ∙ hr11) omega
+          (λ k hk.
+            let eq_idx : pos + (off + 16) + k ≡ pos + off + (16 + k) = omega in
+            rw eq_idx (hbytes (16 + k) omega))
+          hkey hacc1
+          (λ s2 hacc2 hv2 hrsi2 hrdi2 hr9_2 hr10_2 hr11_2 hrsp2.
+            let step_eq : poly1305_step r (acc1 % POLY1305_P) b1 ≡ poly1305_step r acc1 b1 =
+                  ap (λ a. poly1305_step r a b1)
+                    (mod-mod ((acc % POLY1305_P + poly1305_block_val b0) * r) POLY1305_P) in
+            cont s2
+              (record {
+                h0_lt = hacc2.h0_lt;
+                h1_lt = hacc2.h1_lt;
+                h2_le = hacc2.h2_le;
+                acc_eq = hacc2.acc_eq ∙ ap (λ a. a % POLY1305_P) step_eq;
+              })
+              (hv2 ∙ hv1) (hrsi2 ∙ hrsi1) (hrdi2 ∙ hrdi1) (hr9_2 ∙ hr9_1)
+              (hr10_2 ∙ hr10_1) (hr11_2 ∙ hr11_1) (hrsp2 ∙ hrsp1)))
+
+-- ## 6. Stitched ChaCha20 double-round + 4 Poly1305 16-byte blocks (64 bytes)
+
+unfoldable pub block64_bytes : (f : ℕ → ℕ) → List ℕ
+block64_bytes f =
+    block16_bytes (λ k. f k)
+    ++ (block16_bytes (λ k. f (16 + k))
+        ++ (block16_bytes (λ k. f (32 + k)) ++ block16_bytes (λ k. f (48 + k))))
+
+pub has_vert_of_vec : (s1 s2 : Registers) (ws : ℕ → Words) → s2.vector ≡ s1.vector → HasVert s1 ws → HasVert s2 ws
+has_vert_of_vec s1 s2 ws heq hv = record {
+  v0  = λ k hk. ap (λ v. lane size32 k (v 0)) heq ∙ hv.v0 k hk;
+  v1  = λ k hk. ap (λ v. lane size32 k (v 1)) heq ∙ hv.v1 k hk;
+  v2  = λ k hk. ap (λ v. lane size32 k (v 2)) heq ∙ hv.v2 k hk;
+  v3  = λ k hk. ap (λ v. lane size32 k (v 3)) heq ∙ hv.v3 k hk;
+  v4  = λ k hk. ap (λ v. lane size32 k (v 4)) heq ∙ hv.v4 k hk;
+  v5  = λ k hk. ap (λ v. lane size32 k (v 5)) heq ∙ hv.v5 k hk;
+  v6  = λ k hk. ap (λ v. lane size32 k (v 6)) heq ∙ hv.v6 k hk;
+  v7  = λ k hk. ap (λ v. lane size32 k (v 7)) heq ∙ hv.v7 k hk;
+  v8  = λ k hk. ap (λ v. lane size32 k (v 8)) heq ∙ hv.v8 k hk;
+  v9  = λ k hk. ap (λ v. lane size32 k (v 9)) heq ∙ hv.v9 k hk;
+  v10 = λ k hk. ap (λ v. lane size32 k (v 10)) heq ∙ hv.v10 k hk;
+  v11 = λ k hk. ap (λ v. lane size32 k (v 11)) heq ∙ hv.v11 k hk;
+  v12 = λ k hk. ap (λ v. lane size32 k (v 12)) heq ∙ hv.v12 k hk;
+  v13 = λ k hk. ap (λ v. lane size32 k (v 13)) heq ∙ hv.v13 k hk;
+  v14 = λ k hk. ap (λ v. lane size32 k (v 14)) heq ∙ hv.v14 k hk;
+  v15 = λ k hk. ap (λ v. lane size32 k (v 15)) heq ∙ hv.v15 k hk;
+  b8 = rw heq hv.b8;
+  b9 = rw heq hv.b9;
+}
+
+pub block_stitched_double_round : (it : Job) (rsp0 base_idx buf_base buf_len pos r0 r1 acc : ℕ)
+    (rest : List Instruction) (s : Registers) (c : Contents) (ws : ℕ → Words)
+    → FrameAreaAt 4 it rsp0 base_idx
+    → base_idx + 96 ≤ 128
+    → area_at (areas_in it) 2 ≡ area buf_base size8 buf_len true
+    → buf_base + buf_len < 2 ^ 64
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → s.general r11 ≡ buf_base + pos
+    → pos + 64 ≤ buf_len
+    → ((k : ℕ) → k < 64 → c 2 (pos + k) < 256)
+    → FrameSlot base_idx (c 4) 1 rot16_val
+    → FrameSlot base_idx (c 4) 2 rot8_val
+    → PolyKeySlots base_idx (c 4) r0 r1
+    → HasVert s ws
+    → PolyAccReg s (r0 + 2 ^ 64 * r1) acc
+    → ((s' : Registers) (c' : Contents)
+        → HasVert s' (λ k. double_round (ws k))
+        → PolyAccReg s' (r0 + 2 ^ 64 * r1)
+            (poly1305_acc (r0 + 2 ^ 64 * r1) (acc % POLY1305_P) (block64_bytes (λ k. c 2 (pos + k))))
+        → s'.general rsi ≡ s.general rsi
+        → s'.general rdi ≡ s.general rdi
+        → s'.general r9 ≡ s.general r9
+        → s'.general r10 ≡ s.general r10
+        → s'.general r11 ≡ s.general r11
+        → s'.general rsp ≡ s.general rsp
+        → ((a : ℕ) → (a ≡ 4 → ⊥) → c' a ≡ c a)
+        → ((slot w : ℕ) → 1 ≤ slot → slot ≤ 19
+            → FrameSlot base_idx (c 4) slot w → FrameSlot base_idx (c' 4) slot w)
+        → ((idx : ℕ) → base_idx + 84 ≤ idx → c' 4 idx ≡ c 4 idx)
+        → Block it rest s' c')
+    → Block it (stitched_double_round_8x_code ++ rest) s c
+unfolding block16_bytes block64_bytes
+block_stitched_double_round it rsp0 base_idx buf_base buf_len pos r0 r1 acc rest s c ws
+    hf h96 hbuf hbfit hrsi hr11 hfit hbytes hm16 hm8 hkey hv hacc cont =
+    let r = r0 + 2 ^ 64 * r1 in
+    let rest_after_col =
+          poly16_code 0 ++ poly16_code 16
+          ++ Rattle.chacha20_avx2.specs.Kernel8x.diag_round_8x_code
+          ++ poly16_code 32 ++ poly16_code 48 ++ rest in
+    block_col_round_8x_at 4 it rsp0 base_idx rest_after_col s c ws hf hrsi hm16 hm8 hv
+      (λ s1 c1 hv1 hg1 _ hca1 hfs1 hsc1.
+        let hkey1 : PolyKeySlots base_idx (c1 4) r0 r1 = record {
+          hr0_lt = hkey.hr0_lt;
+          hr1_lt = hkey.hr1_lt;
+          hr1_mod4 = hkey.hr1_mod4;
+          slot_r0 = hsc1 (base_idx + 93) omega ∙ hkey.slot_r0;
+          slot_r1 = hsc1 (base_idx + 94) omega ∙ hkey.slot_r1;
+          slot_s1 = hsc1 (base_idx + 95) omega ∙ hkey.slot_s1;
+        } in
+        let hacc1 : PolyAccReg s1 r acc = record {
+          h0_lt = rw (ap (λ g. g r8) hg1) hacc.h0_lt;
+          h1_lt = rw (ap (λ g. g rbx) hg1) hacc.h1_lt;
+          h2_le = rw (ap (λ g. g rbp) hg1) hacc.h2_le;
+          acc_eq = rw (ap (λ g. g r8) hg1, ap (λ g. g rbx) hg1, ap (λ g. g rbp) hg1) hacc.acc_eq;
+        } in
+        let hc2_1 : c1 2 ≡ c 2 = hca1 2 omega in
+        let hbytes1 : (k : ℕ) → k < 32 → c1 2 (pos + 0 + k) < 256 =
+          λ k hk.
+            let eq_i : pos + 0 + k ≡ pos + k = omega in
+            rw (ap (λ f. f (pos + 0 + k)) hc2_1, eq_i) (hbytes k omega) in
+        block_poly32 it rsp0 base_idx buf_base buf_len pos 0 r0 r1 acc
+          (Rattle.chacha20_avx2.specs.Kernel8x.diag_round_8x_code ++ poly16_code 32 ++ poly16_code 48 ++ rest)
+          s1 c1 hf h96 hbuf hbfit (ap (λ g. g rsi) hg1 ∙ hrsi) (ap (λ g. g r11) hg1 ∙ hr11)
+          omega hbytes1 hkey1 hacc1
+          (λ s2 hacc2 hv2 hrsi2 hrdi2 hr9_2 hr10_2 hr11_2 hrsp2.
+            let hv_s2 : HasVert s2 (λ k. column_round (ws k)) = has_vert_of_vec s1 s2 _ hv2 hv1 in
+            block_diag_round_8x_at 4 it rsp0 base_idx (poly16_code 32 ++ poly16_code 48 ++ rest)
+              s2 c1 (λ k. column_round (ws k)) hf
+              (hrsi2 ∙ ap (λ g. g rsi) hg1 ∙ hrsi)
+              (hfs1 1 rot16_val omega omega hm16)
+              (hfs1 2 rot8_val omega omega hm8)
+              hv_s2
+              (λ s3 c3 hv3 hg3 _ hca3 hfs3 hsc3.
+                let hkey3 : PolyKeySlots base_idx (c3 4) r0 r1 = record {
+                  hr0_lt = hkey.hr0_lt;
+                  hr1_lt = hkey.hr1_lt;
+                  hr1_mod4 = hkey.hr1_mod4;
+                  slot_r0 = hsc3 (base_idx + 93) omega ∙ hkey1.slot_r0;
+                  slot_r1 = hsc3 (base_idx + 94) omega ∙ hkey1.slot_r1;
+                  slot_s1 = hsc3 (base_idx + 95) omega ∙ hkey1.slot_s1;
+                } in
+                let acc_mid = poly1305_step r
+                                (poly1305_step r (acc % POLY1305_P) (block16_bytes (λ k. c1 2 (pos + 0 + k))))
+                                (block16_bytes (λ k. c1 2 (pos + (0 + 16) + k))) in
+                let hacc3 : PolyAccReg s3 r acc_mid = record {
+                  h0_lt = rw (ap (λ g. g r8) hg3) hacc2.h0_lt;
+                  h1_lt = rw (ap (λ g. g rbx) hg3) hacc2.h1_lt;
+                  h2_le = rw (ap (λ g. g rbp) hg3) hacc2.h2_le;
+                  acc_eq = rw (ap (λ g. g r8) hg3, ap (λ g. g rbx) hg3, ap (λ g. g rbp) hg3) hacc2.acc_eq;
+                } in
+                let hc2_3 : c3 2 ≡ c 2 = hca3 2 omega ∙ hc2_1 in
+                let hbytes3 : (k : ℕ) → k < 32 → c3 2 (pos + 32 + k) < 256 =
+                  λ k hk.
+                    let eq_i : pos + 32 + k ≡ pos + (32 + k) = omega in
+                    rw (ap (λ f. f (pos + 32 + k)) hc2_3, eq_i) (hbytes (32 + k) omega) in
+                block_poly32 it rsp0 base_idx buf_base buf_len pos 32 r0 r1 acc_mid
+                  rest s3 c3 hf h96 hbuf hbfit
+                  (ap (λ g. g rsi) hg3 ∙ hrsi2 ∙ ap (λ g. g rsi) hg1 ∙ hrsi)
+                  (ap (λ g. g r11) hg3 ∙ hr11_2 ∙ ap (λ g. g r11) hg1 ∙ hr11)
+                  omega hbytes3 hkey3 hacc3
+                  (λ s4 hacc4 hv4 hrsi4 hrdi4 hr9_4 hr10_4 hr11_4 hrsp4.
+                    let hv_s4 : HasVert s4 (λ k. double_round (ws k)) = has_vert_of_vec s3 s4 _ hv4 hv3 in
+                    let b0_eq : block16_bytes (λ k. c1 2 (pos + 0 + k)) ≡ block16_bytes (λ k. c 2 (pos + k)) =
+                      let pt = λ (k : ℕ).
+                            let e : pos + 0 + k ≡ pos + k = omega in
+                            ap (λ f. f (pos + 0 + k)) hc2_1 ∙ ap (c 2) e in
+                      λ t. [ pt 0 t, pt 1 t, pt 2 t, pt 3 t, pt 4 t, pt 5 t, pt 6 t, pt 7 t,
+                             pt 8 t, pt 9 t, pt 10 t, pt 11 t, pt 12 t, pt 13 t, pt 14 t, pt 15 t ] in
+                    let b1_eq : block16_bytes (λ k. c1 2 (pos + (0 + 16) + k)) ≡ block16_bytes (λ k. c 2 (pos + (16 + k))) =
+                      let pt = λ (k : ℕ).
+                            let e : pos + (0 + 16) + k ≡ pos + (16 + k) = omega in
+                            ap (λ f. f (pos + (0 + 16) + k)) hc2_1 ∙ ap (c 2) e in
+                      λ t. [ pt 0 t, pt 1 t, pt 2 t, pt 3 t, pt 4 t, pt 5 t, pt 6 t, pt 7 t,
+                             pt 8 t, pt 9 t, pt 10 t, pt 11 t, pt 12 t, pt 13 t, pt 14 t, pt 15 t ] in
+                    let b2_eq : block16_bytes (λ k. c3 2 (pos + 32 + k)) ≡ block16_bytes (λ k. c 2 (pos + (32 + k))) =
+                      let pt = λ (k : ℕ).
+                            let e : pos + 32 + k ≡ pos + (32 + k) = omega in
+                            ap (λ f. f (pos + 32 + k)) hc2_3 ∙ ap (c 2) e in
+                      λ t. [ pt 0 t, pt 1 t, pt 2 t, pt 3 t, pt 4 t, pt 5 t, pt 6 t, pt 7 t,
+                             pt 8 t, pt 9 t, pt 10 t, pt 11 t, pt 12 t, pt 13 t, pt 14 t, pt 15 t ] in
+                    let b3_eq : block16_bytes (λ k. c3 2 (pos + (32 + 16) + k)) ≡ block16_bytes (λ k. c 2 (pos + (48 + k))) =
+                      let pt = λ (k : ℕ).
+                            let e : pos + (32 + 16) + k ≡ pos + (48 + k) = omega in
+                            ap (λ f. f (pos + (32 + 16) + k)) hc2_3 ∙ ap (c 2) e in
+                      λ t. [ pt 0 t, pt 1 t, pt 2 t, pt 3 t, pt 4 t, pt 5 t, pt 6 t, pt 7 t,
+                             pt 8 t, pt 9 t, pt 10 t, pt 11 t, pt 12 t, pt 13 t, pt 14 t, pt 15 t ] in
+                    let acc_mid_mod : acc_mid % POLY1305_P ≡ acc_mid =
+                      mod-mod ((poly1305_step r (acc % POLY1305_P) (block16_bytes (λ k. c1 2 (pos + 0 + k)))
+                                + poly1305_block_val (block16_bytes (λ k. c1 2 (pos + (0 + 16) + k)))) * r)
+                              POLY1305_P in
+                    let acc_4eq :
+                          poly1305_step r
+                            (poly1305_step r (acc_mid % POLY1305_P) (block16_bytes (λ k. c3 2 (pos + 32 + k))))
+                            (block16_bytes (λ k. c3 2 (pos + (32 + 16) + k)))
+                          ≡ poly1305_acc r (acc % POLY1305_P) (block64_bytes (λ k. c 2 (pos + k))) =
+                      ap (λ a. poly1305_step r (poly1305_step r a (block16_bytes (λ k. c3 2 (pos + 32 + k))))
+                                 (block16_bytes (λ k. c3 2 (pos + (32 + 16) + k)))) acc_mid_mod
+                      ∙ (λ t. poly1305_step r
+                                (poly1305_step r
+                                   (poly1305_step r (poly1305_step r (acc % POLY1305_P) (b0_eq t)) (b1_eq t))
+                                   (b2_eq t))
+                                (b3_eq t))
+                      ∙ sym (poly1305_acc_4blocks r (acc % POLY1305_P)
+                               (block16_bytes (λ k. c 2 (pos + k)))
+                               (block16_bytes (λ k. c 2 (pos + (16 + k))))
+                               (block16_bytes (λ k. c 2 (pos + (32 + k))))
+                               (block16_bytes (λ k. c 2 (pos + (48 + k))))
+                               refl refl refl refl) in
+                    cont s4 c3 hv_s4
+                      (record {
+                        h0_lt = hacc4.h0_lt;
+                        h1_lt = hacc4.h1_lt;
+                        h2_le = hacc4.h2_le;
+                        acc_eq = hacc4.acc_eq ∙ ap (λ a. a % POLY1305_P) acc_4eq;
+                      })
+                      (hrsi4 ∙ ap (λ g. g rsi) hg3 ∙ hrsi2 ∙ ap (λ g. g rsi) hg1)
+                      (hrdi4 ∙ ap (λ g. g rdi) hg3 ∙ hrdi2 ∙ ap (λ g. g rdi) hg1)
+                      (hr9_4 ∙ ap (λ g. g r9) hg3 ∙ hr9_2 ∙ ap (λ g. g r9) hg1)
+                      (hr10_4 ∙ ap (λ g. g r10) hg3 ∙ hr10_2 ∙ ap (λ g. g r10) hg1)
+                      (hr11_4 ∙ ap (λ g. g r11) hg3 ∙ hr11_2 ∙ ap (λ g. g r11) hg1)
+                      (hrsp4 ∙ ap (λ g. g rsp) hg3 ∙ hrsp2 ∙ ap (λ g. g rsp) hg1)
+                      (λ a hne. hca3 a hne ∙ hca1 a hne)
+                      (λ slot w h1 h19 hs. hfs3 slot w h1 h19 (hfs1 slot w h1 h19 hs))
+                      (λ idx hge. hsc3 idx hge ∙ hsc1 idx hge)))))
+
+-- ## 7. Constant-time canonical reduction of radix-2^64 `(r8, rbx, rbp)` modulo `2^130 - 5`
+
+pub canon_r64_ok : (s : Registers)
+    → s.general r8 < 2 ^ 64
+    → s.general rbx < 2 ^ 64
+    → s.general rbp ≤ 4
+    → let s' = step_pure canon_r64_code s in
+      let res = eval_r64 (s.general r8) (s.general rbx) (s.general rbp) % POLY1305_P in
+      (s'.general r8 ≡ res % 2 ^ 64)
+      × (s'.general rbx ≡ (res / 2 ^ 64) % 2 ^ 64)
+      × (s'.general rbp ≡ res / 2 ^ 128)
+      × (s'.general rsi ≡ s.general rsi)
+      × (s'.general rsp ≡ s.general rsp)
+canon_r64_ok s hh0 hh1 hh2 =
+    let h0 = s.general r8 in
+    let h1 = s.general rbx in
+    let h2 = s.general rbp in
+    let q = h2 / 4 in
+    let q5 = ((q * 4) % 2 ^ 64 + q) % 2 ^ 64 in
+    let hq5 : q5 ≡ 5 * q = omega only hh2 in
+    let r2 = bit_and h2 3 in
+    let hr2 : r2 ≡ h2 % 4 = bit_and-two-pow-sub-one 2 h2 in
+    let f0 = (h0 + q5) % 2 ^ 64 in
+    let c0 = cond (leb (2 ^ 64) (h0 + q5)) 1 0 in
+    let f1 = (h1 + (0 + c0)) % 2 ^ 64 in
+    let c1 = cond (leb (2 ^ 64) (h1 + (0 + c0))) 1 0 in
+    let f2 = (r2 + (0 + c1)) % 2 ^ 64 in
+    let hc0_v : c0 ≡ (h0 + q5) / 2 ^ 64 = carry_val (h0 + q5) (omega only (hh0, hh2, hq5)) in
+    let hc1_v : c1 ≡ (h1 + (0 + c0)) / 2 ^ 64 = carry_val (h1 + (0 + c0)) (omega only (hh1, hc0_v, hh0, hh2, hq5)) in
+    let hf2_eq : f2 ≡ h2 % 4 + c1 = omega only (hr2, hc1_v, hh1, hc0_v, hh0, hh2, hq5) in
+    let hf2_le : f2 ≤ 3 = omega only (hf2_eq, hc1_v, hc0_v, hh0, hh1, hh2, hq5) in
+    let F = eval_r64 f0 f1 f2 in
+    let hF_lt : F < 2 ^ 130 = omega only hf2_le in
+    let hF_eq : F ≡ h0 + 5 * q + 2 ^ 64 * h1 + 2 ^ 128 * (h2 % 4) =
+      let e0 = add_carry_eq h0 q5 hh0 (omega only (hh2, hq5)) in
+      let e1 = adc_carry_eq h1 0 c0 hh1 omega (carry_le1 _) in
+      omega only (e0, e1, hq5, hf2_eq) in
+    let hF_mod : F % POLY1305_P ≡ eval_r64 h0 h1 h2 % POLY1305_P =
+      ap (λ x. x % POLY1305_P) hF_eq ∙ poly1305_r64_fold_mod h0 h1 h2 in
+    let g0 = (f0 + 5) % 2 ^ 64 in
+    let k0 = cond (leb (2 ^ 64) (f0 + 5)) 1 0 in
+    let g1 = (f1 + (0 + k0)) % 2 ^ 64 in
+    let k1 = cond (leb (2 ^ 64) (f1 + (0 + k0))) 1 0 in
+    let g2 = (f2 + (0 + k1)) % 2 ^ 64 in
+    let hk0 : k0 ≤ 1 = carry_le1 _ in
+    let hk1 : k1 ≤ 1 = carry_le1 _ in
+    let hg2_eq : g2 ≡ f2 + k1 = omega only (hf2_le, hk1) in
+    let hG_eq : eval_r64 g0 g1 g2 ≡ F + 5 =
+      let e0 = add_carry_eq f0 5 omega omega in
+      let e1 = adc_carry_eq f1 0 k0 omega omega hk0 in
+      omega only (e0, e1, hg2_eq) in
+    let res = eval_r64 h0 h1 h2 % POLY1305_P in
+    let cases : F < POLY1305_P ⊎ POLY1305_P ≤ F = omega in
+    let parts :
+          (cond (not (ltb g2 4)) g0 f0 ≡ res % 2 ^ 64)
+          × (cond (not (ltb g2 4)) g1 f1 ≡ (res / 2 ^ 64) % 2 ^ 64)
+          × (cond (not (ltb g2 4)) 0 f2 ≡ res / 2 ^ 128) =
+      elim cases [
+        | inl hlt ↦
+            let hg2_lt : g2 < 4 = omega only (hG_eq, hlt) in
+            let hb : not (ltb g2 4) ≡ false = grind_qf only hg2_lt in
+            let hres : res ≡ F = sym hF_mod ∙ mod-eq_of_lt hlt in
+            ( ap (λ b. cond b g0 f0) hb ∙ omega only hres
+            , ap (λ b. cond b g1 f1) hb ∙ omega only hres
+            , ap (λ b. cond b 0 f2) hb ∙ omega only (hres, hf2_le) )
+        | inr hge ↦
+            let hg2_4 : g2 ≡ 4 = omega only (hG_eq, hge, hF_lt) in
+            let hb : not (ltb g2 4) ≡ true = grind_qf only hg2_4 in
+            let hres_sub : F % POLY1305_P ≡ F - POLY1305_P = omega only (hge, hF_lt) in
+            let hres : res ≡ F - POLY1305_P = sym hF_mod ∙ hres_sub in
+            ( ap (λ b. cond b g0 f0) hb ∙ omega only (hres, hG_eq, hg2_4, hge, hF_lt)
+            , ap (λ b. cond b g1 f1) hb ∙ omega only (hres, hG_eq, hg2_4, hge, hF_lt)
+            , ap (λ b. cond b 0 f2) hb ∙ omega only (hres, hG_eq, hg2_4, hge, hF_lt) )
+      ] in
+    (parts.0, parts.1, parts.2, refl, refl)

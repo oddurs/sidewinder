@@ -10,8 +10,13 @@ pub mod Kernel8x
 pub mod Round8xLemmas
 pub mod Transpose8xLemmas
 pub mod Kernel8xProof
+pub mod Stitched8x
+pub mod Poly16Lemmas
+pub mod Stitched8xProof
 
 pub from Kernel use kernel_body, kernel_code
 pub from Kernel6x use kernel6x_body, kernel6x_code
 pub from Kernel8x use kernel8x_body, kernel8x_code
+pub from Stitched8x use stitched8x_body, stitched8x_code
+pub from Stitched8xProof use IsStitchedSeal8x, implements_stitched8x
 pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, keystream_byte
