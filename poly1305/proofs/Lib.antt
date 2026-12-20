@@ -4,42 +4,49 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_spec.specs.ChaCha20 use little_endian, of_little_endian
 from Rattle.chacha20_spec.specs.Poly1305 use
-    CLAMP_HI, CLAMP_LO, CLAMP_MASK, POLY1305_P, clamp_halves_eq, clamp_r, eval3,
-    of_little_endian_append, pad16, pad16_len, poly1305_acc, poly1305_acc_append,
-    poly1305_acc_mod, poly1305_acc_single, poly1305_block_val_eq, poly1305_carry_mod,
-    poly1305_final_mod, poly1305_finish, poly1305_mac, poly1305_mul_reduce_mod, poly1305_step,
-    poly1305_step_mod, read_s
+    CLAMP_HI, CLAMP_LO, CLAMP_MASK, POLY1305_P, clamp_halves_eq, clamp_r, eval3, eval5,
+    of_little_endian_append, pad16, pad16_len, poly1305_acc, poly1305_acc_4blocks,
+    poly1305_acc_append, poly1305_acc_mod, poly1305_acc_single, poly1305_block_val_eq,
+    poly1305_carry5_mod, poly1305_carry_mod, poly1305_eval3_of_eval5, poly1305_eval5_of_eval3,
+    poly1305_final_mod, poly1305_finish, poly1305_lane4_advance, poly1305_lanes4_cong,
+    poly1305_mac, poly1305_mul5_reduce_mod, poly1305_mul_reduce_mod, poly1305_step,
+    poly1305_step4_horner, poly1305_step_mod, read_s
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, lanes
 from Rattle.poly1305.crate.needs use
-    ct_eq_16-eq-preserved-goal, ct_eq_16-returns-goal, poly1305_finalize-returns-goal,
-    poly1305_init-returns-goal, poly1305_mac-returns-goal, poly1305_mul_step-cast-c2-goal,
+    ct_eq_16-eq-preserved-goal, ct_eq_16-returns-goal, load_blocks4-returns-goal,
+    mul5_x4-returns-goal, poly1305_finalize-returns-goal, poly1305_init-returns-goal,
+    poly1305_mac-returns-goal, poly1305_mul_step-cast-c2-goal,
     poly1305_mul_step-overflow_add-e1-goal, poly1305_mul_step-overflow_add-e2-goal,
     poly1305_mul_step-overflow_add-f0-goal, poly1305_mul_step-overflow_mul-f0-goal,
     poly1305_mul_step-returns-goal, poly1305_update_block-returns-goal,
     poly1305_update_blocks-blocks-preserved-goal, poly1305_update_blocks-returns-goal,
-    poly1305_update_padded-copy-init-goal, poly1305_update_padded-copy-preserved-goal,
-    poly1305_update_padded-returns-goal, poly1305_update_partial-copy-init-goal,
-    poly1305_update_partial-copy-preserved-goal, poly1305_update_partial-returns-goal,
-    read_u128_le-returns-goal, read_u64_le-returns-goal
-from Rattle.poly1305.specs use LimbsValid
+    poly1305_update_blocks_4x-blocks4-init-goal, poly1305_update_blocks_4x-blocks4-preserved-goal,
+    poly1305_update_blocks_4x-returns-goal, poly1305_update_padded-copy-init-goal,
+    poly1305_update_padded-copy-preserved-goal, poly1305_update_padded-returns-goal,
+    poly1305_update_partial-copy-init-goal, poly1305_update_partial-copy-preserved-goal,
+    poly1305_update_partial-returns-goal, poly44_to_26-returns-goal, read_u128_le-returns-goal,
+    read_u64_le-returns-goal, reduce_vec5_to_44-returns-goal
+from Rattle.poly1305.specs use
+    LimbsValid, PolyKey4xValid, Vec5Loose, Vec5Tight, key4x_r4_eval, key4x_rp_eval, lane_eval5
 from native.Bits use
     bit_and-le_right, bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff
 from native.Bool use eqb-eq-true_iff
 from native.Decide use dec_lt, ℕ_discrete
 from native.List use
-    drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append,
-    get_or-append_right, get_or-drop, get_or-replicate, get_or-set-ne, get_or-set_same, get_or-take,
-    length, length-append, length-drop, length-replicate, length-set, length-take, lengths,
-    replicate, set, take, take-add, take_of_length-le
+    drop, drop-drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or,
+    get_or-append, get_or-append_right, get_or-drop, get_or-replicate, get_or-set-ne,
+    get_or-set_same, get_or-take, length, length-append, length-drop, length-replicate, length-set,
+    length-take, lengths, replicate, set, take, take-add, take_of_length-le
 from native.Nat use
     add-mul, le_dest, le_intro, le_trans, mod-add-mod, mod-eq_of_lt, mod-mod, mul_comm
 from std.Bool use true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+pub ruleset default_tactic = (auto, with_elements, elements, lengths, lanes, get_or-zip_with)
 
 -- ## Shared list and arithmetic helpers
 
@@ -891,3 +898,1064 @@ ct_eq_16-returns known =
         let hd0 : known.eq.diff ≡ 0 =
           h_from (λ k _. ap (λ xs. get_or xs k 0) hab) in
         (eqb-eq-true_iff known.eq.diff 0).1 hd0 )
+
+-- ## 8. 4-lane AVX2 radix-2^26 SIMD engine proofs
+
+lane_zip4 : (f : ℕ → ℕ → ℕ) (a b r : List ℕ) (k : ℕ)
+    → r ≡ zip_with f a b → length a ≡ 4 → length b ≡ 4 → k < 4
+    → get_or r k 0 ≡ f (get_or a k 0) (get_or b k 0)
+lane_zip4 f a b r k hr ha hb hk =
+    ap (λ l. get_or l k 0) hr
+    ∙ get_or-zip_with f a b k 0 0 0 (omega only (ha, hk)) (omega only (hb, hk))
+
+lane_splat4 : (v : ℕ) (r : List ℕ) (k : ℕ)
+    → r ≡ replicate 4 v → k < 4 → get_or r k 0 ≡ v
+lane_splat4 v r k hr hk = ap (λ l. get_or l k 0) hr ∙ get_or-replicate v 0 4 hk
+
+take64_split : (xs : List ℕ) (off : ℕ)
+    → take 64 (drop off xs)
+      ≡ take 16 (drop off xs)
+        ++ (take 16 (drop (off + 16) xs)
+            ++ (take 16 (drop (off + 32) xs) ++ take 16 (drop (off + 48) xs)))
+take64_split xs off =
+    let d1 : drop 16 (drop off xs) ≡ drop (off + 16) xs = drop-drop 16 off xs in
+    let d2 : drop 16 (drop (off + 16) xs) ≡ drop (off + 32) xs =
+      drop-drop 16 (off + 16) xs ∙ ap (λ n. drop n xs) (omega only) in
+    let d3 : drop 16 (drop (off + 32) xs) ≡ drop (off + 48) xs =
+      drop-drop 16 (off + 32) xs ∙ ap (λ n. drop n xs) (omega only) in
+    take-add 16 48 (drop off xs)
+    ∙ ap (λ t. take 16 (drop off xs) ++ t)
+        (ap (take 48) d1
+         ∙ take-add 16 32 (drop (off + 16) xs)
+         ∙ ap (λ t. take 16 (drop (off + 16) xs) ++ t)
+             (ap (take 32) d2
+              ∙ take-add 16 16 (drop (off + 32) xs)
+              ∙ ap (λ t. take 16 (drop (off + 32) xs) ++ take 16 t) d3))
+
+block5_limbs_eval : (lo hi : ℕ) → lo < 2 ^ 64 → hi < 2 ^ 64
+    → let v0 = bit_and lo 67108863 in
+      let v1 = bit_and (lo / 2 ^ 26) 67108863 in
+      let v2 = bit_and ((lo / 2 ^ 52 + ((hi * 2 ^ 12) % 2 ^ 64)) % 2 ^ 64) 67108863 in
+      let v3 = bit_and (hi / 2 ^ 14) 67108863 in
+      let v4 = (hi / 2 ^ 40 + 16777216) % 2 ^ 64 in
+      (v0 < 2 ^ 26) × (v1 < 2 ^ 26) × (v2 < 2 ^ 26) × (v3 < 2 ^ 26) × (v4 < 2 ^ 25)
+      × (eval5 v0 v1 v2 v3 v4 ≡ lo + 2 ^ 64 * hi + 2 ^ 128)
+block5_limbs_eval lo hi hlo hhi =
+    let e0 : bit_and lo 67108863 ≡ lo % 2 ^ 26 = bit_and-two-pow-sub-one 26 lo in
+    let e1 : bit_and (lo / 2 ^ 26) 67108863 ≡ (lo / 2 ^ 26) % 2 ^ 26 =
+      bit_and-two-pow-sub-one 26 (lo / 2 ^ 26) in
+    let e2 : bit_and ((lo / 2 ^ 52 + ((hi * 2 ^ 12) % 2 ^ 64)) % 2 ^ 64) 67108863
+             ≡ ((lo / 2 ^ 52 + ((hi * 2 ^ 12) % 2 ^ 64)) % 2 ^ 64) % 2 ^ 26 =
+      bit_and-two-pow-sub-one 26 ((lo / 2 ^ 52 + ((hi * 2 ^ 12) % 2 ^ 64)) % 2 ^ 64) in
+    let e3 : bit_and (hi / 2 ^ 14) 67108863 ≡ (hi / 2 ^ 14) % 2 ^ 26 =
+      bit_and-two-pow-sub-one 26 (hi / 2 ^ 14) in
+    ( omega only e0
+    , omega only e1
+    , omega only e2
+    , omega only e3
+    , omega only hhi
+    , omega only (hlo, hhi, e0, e1, e2, e3) )
+
+mul5_lane_bounds : (a0 a1 a2 a3 a4 q0 q1 q2 q3 q4 t1 t2 t3 t4 : ℕ)
+    → a0 < 2 ^ 28 → a1 < 2 ^ 28 → a2 < 2 ^ 28 → a3 < 2 ^ 28 → a4 < 2 ^ 28
+    → q0 < 2 ^ 26 → q1 < 2 ^ 26 → q2 < 2 ^ 26 → q3 < 2 ^ 26 → q4 ≤ 2 ^ 26
+    → t1 ≡ 5 * q1 → t2 ≡ 5 * q2 → t3 ≡ 5 * q3 → t4 ≡ 5 * q4
+    → let d0 = a0 * q0 + a1 * t4 + a2 * t3 + a3 * t2 + a4 * t1 in
+      let d1 = a0 * q1 + a1 * q0 + a2 * t4 + a3 * t3 + a4 * t2 in
+      let d2 = a0 * q2 + a1 * q1 + a2 * q0 + a3 * t4 + a4 * t3 in
+      let d3 = a0 * q3 + a1 * q2 + a2 * q1 + a3 * q0 + a4 * t4 in
+      let d4 = a0 * q4 + a1 * q3 + a2 * q2 + a3 * q1 + a4 * q0 in
+      (d0 ≤ 21 * 2 ^ 54) × (d1 ≤ 17 * 2 ^ 54) × (d2 ≤ 13 * 2 ^ 54)
+      × (d3 ≤ 9 * 2 ^ 54) × (d4 ≤ 5 * 2 ^ 54)
+mul5_lane_bounds a0 a1 a2 a3 a4 q0 q1 q2 q3 q4 t1 t2 t3 t4
+    ha0 ha1 ha2 ha3 ha4 hq0 hq1 hq2 hq3 hq4 ht1 ht2 ht3 ht4 =
+    let bA = 2 ^ 28 in
+    let bQ = 2 ^ 26 in
+    let bT = 5 * 2 ^ 26 in
+    let ha0' : a0 ≤ bA = omega only ha0 in
+    let ha1' : a1 ≤ bA = omega only ha1 in
+    let ha2' : a2 ≤ bA = omega only ha2 in
+    let ha3' : a3 ≤ bA = omega only ha3 in
+    let ha4' : a4 ≤ bA = omega only ha4 in
+    let hq0' : q0 ≤ bQ = omega only hq0 in
+    let hq1' : q1 ≤ bQ = omega only hq1 in
+    let hq2' : q2 ≤ bQ = omega only hq2 in
+    let hq3' : q3 ≤ bQ = omega only hq3 in
+    let ht1' : t1 ≤ bT = omega only (ht1, hq1) in
+    let ht2' : t2 ≤ bT = omega only (ht2, hq2) in
+    let ht3' : t3 ≤ bT = omega only (ht3, hq3) in
+    let ht4' : t4 ≤ bT = omega only (ht4, hq4) in
+    let m00 = mul_le_mul a0 bA q0 bQ ha0' hq0' in
+    let m01 = mul_le_mul a0 bA q1 bQ ha0' hq1' in
+    let m02 = mul_le_mul a0 bA q2 bQ ha0' hq2' in
+    let m03 = mul_le_mul a0 bA q3 bQ ha0' hq3' in
+    let m04 = mul_le_mul a0 bA q4 bQ ha0' hq4 in
+    let m10 = mul_le_mul a1 bA q0 bQ ha1' hq0' in
+    let m11 = mul_le_mul a1 bA q1 bQ ha1' hq1' in
+    let m12 = mul_le_mul a1 bA q2 bQ ha1' hq2' in
+    let m13 = mul_le_mul a1 bA q3 bQ ha1' hq3' in
+    let m1t4 = mul_le_mul a1 bA t4 bT ha1' ht4' in
+    let m20 = mul_le_mul a2 bA q0 bQ ha2' hq0' in
+    let m21 = mul_le_mul a2 bA q1 bQ ha2' hq1' in
+    let m22 = mul_le_mul a2 bA q2 bQ ha2' hq2' in
+    let m2t3 = mul_le_mul a2 bA t3 bT ha2' ht3' in
+    let m2t4 = mul_le_mul a2 bA t4 bT ha2' ht4' in
+    let m30 = mul_le_mul a3 bA q0 bQ ha3' hq0' in
+    let m31 = mul_le_mul a3 bA q1 bQ ha3' hq1' in
+    let m3t2 = mul_le_mul a3 bA t2 bT ha3' ht2' in
+    let m3t3 = mul_le_mul a3 bA t3 bT ha3' ht3' in
+    let m3t4 = mul_le_mul a3 bA t4 bT ha3' ht4' in
+    let m40 = mul_le_mul a4 bA q0 bQ ha4' hq0' in
+    let m4t1 = mul_le_mul a4 bA t1 bT ha4' ht1' in
+    let m4t2 = mul_le_mul a4 bA t2 bT ha4' ht2' in
+    let m4t3 = mul_le_mul a4 bA t3 bT ha4' ht3' in
+    let m4t4 = mul_le_mul a4 bA t4 bT ha4' ht4' in
+    ( omega only (m00, m1t4, m2t3, m3t2, m4t1)
+    , omega only (m01, m10, m2t4, m3t3, m4t2)
+    , omega only (m02, m11, m20, m3t4, m4t3)
+    , omega only (m03, m12, m21, m30, m4t4)
+    , omega only (m04, m13, m22, m31, m40) )
+
+pub poly44_to_26-returns {𝓁} : poly44_to_26-returns-goal {𝓁}
+poly44_to_26-returns known =
+    let (ha0, ha1, ha2) = known.requires in
+    let a0 = known.args.a0 in
+    let a1 = known.args.a1 in
+    let a2 = known.args.a2 in
+    let eq0 : known.q0.result ≡ a0 % 2 ^ 26 =
+      known.q0.is ∙ bit_and-two-pow-sub-one 26 a0 in
+    let ea1m : bit_and a1 255 ≡ a1 % 2 ^ 8 = bit_and-two-pow-sub-one 8 a1 in
+    let eq1 : known.q1.result ≡ a0 / 2 ^ 26 + 2 ^ 18 * (a1 % 2 ^ 8) =
+      omega only (known.q1.is, ea1m, ha0, ha1) in
+    let eq2 : known.q2.result ≡ (a1 / 2 ^ 8) % 2 ^ 26 =
+      known.q2.is ∙ bit_and-two-pow-sub-one 26 (a1 / 2 ^ 8) in
+    let ea2m : bit_and a2 65535 ≡ a2 % 2 ^ 16 = bit_and-two-pow-sub-one 16 a2 in
+    let eq3 : known.q3.result ≡ a1 / 2 ^ 34 + 2 ^ 10 * (a2 % 2 ^ 16) =
+      omega only (known.q3.is, ea2m, ha1, ha2) in
+    let eq4 : known.q4.result ≡ a2 / 2 ^ 16 = known.q4.is in
+    ( omega only eq0
+    , omega only (eq1, ha0)
+    , omega only eq2
+    , omega only (eq3, ha1)
+    , omega only (eq4, ha2)
+    , (λ t. eval5 (eq0 t) (eq1 t) (eq2 t) (eq3 t) (eq4 t))
+      ∙ poly1305_eval5_of_eval3 a0 a1 a2 ha0 ha1 )
+
+pub load_blocks4-returns {𝓁} : load_blocks4-returns-goal {𝓁}
+load_blocks4-returns known =
+    let bs = known.args.data.now in
+    let off = known.args.off in
+    let lo_v = known.from_array-lo.result in
+    let hi_v = known.from_array-hi.result in
+    let l_lo : length lo_v ≡ 4 = known.from_array-lo.range-length in
+    let l_hi : length hi_v ≡ 4 = known.from_array-hi.range-length in
+    let l_m26 : length known.splat-m26.result ≡ 4 = known.splat-m26.range-length in
+    let l_hib : length known.splat-hibit.result ≡ 4 = known.splat-hibit.range-length in
+    ( known.bitand-v0.range-length
+    , known.bitand-v1.range-length
+    , known.bitand-v2.range-length
+    , known.bitand-v3.range-length
+    , known.add-v4.range-length
+    , λ k hk.
+        let lo_k = get_or lo_v k 0 in
+        let hi_k = get_or hi_v k 0 in
+        let hm26 = lane_splat4 67108863 known.splat-m26.result k known.splat-m26.ensures.value hk in
+        let hhib = lane_splat4 16777216 known.splat-hibit.result k known.splat-hibit.ensures.value hk in
+        let hs26 = lane_splat4 26 known.splat.result k known.splat.ensures.value hk in
+        let hs52 = lane_splat4 52 known.splat-2.result k known.splat-2.ensures.value hk in
+        let hs12 = lane_splat4 12 known.splat-3.result k known.splat-3.ensures.value hk in
+        let hs14 = lane_splat4 14 known.splat-4.result k known.splat-4.ensures.value hk in
+        let hs40 = lane_splat4 40 known.splat-5.result k known.splat-5.ensures.value hk in
+        let ev0 : get_or known.bitand-v0.result k 0 ≡ bit_and lo_k 67108863 =
+          lane_zip4 _ _ _ _ k known.bitand-v0.ensures.value l_lo l_m26 hk
+          ∙ ap (bit_and lo_k) hm26 in
+        let eshr1 : get_or known.shr.result k 0 ≡ lo_k / 2 ^ 26 =
+          lane_zip4 _ _ _ _ k known.shr.ensures.value l_lo known.splat.range-length hk
+          ∙ ap (λ s. lo_k / 2 ^ (s % 64)) hs26 in
+        let ev1 : get_or known.bitand-v1.result k 0 ≡ bit_and (lo_k / 2 ^ 26) 67108863 =
+          lane_zip4 _ _ _ _ k known.bitand-v1.ensures.value known.shr.range-length l_m26 hk
+          ∙ (λ t. bit_and (eshr1 t) (hm26 t)) in
+        let eshr2 : get_or known.shr-2.result k 0 ≡ lo_k / 2 ^ 52 =
+          lane_zip4 _ _ _ _ k known.shr-2.ensures.value l_lo known.splat-2.range-length hk
+          ∙ ap (λ s. lo_k / 2 ^ (s % 64)) hs52 in
+        let eshl : get_or known.shl.result k 0 ≡ (hi_k * 2 ^ 12) % 2 ^ 64 =
+          lane_zip4 _ _ _ _ k known.shl.ensures.value l_hi known.splat-3.range-length hk
+          ∙ ap (λ s. (hi_k * 2 ^ (s % 64)) % 2 ^ 64) hs12 in
+        let eadd : get_or known.add.result k 0 ≡ (lo_k / 2 ^ 52 + ((hi_k * 2 ^ 12) % 2 ^ 64)) % 2 ^ 64 =
+          lane_zip4 _ _ _ _ k known.add.ensures.value known.shr-2.range-length known.shl.range-length hk
+          ∙ (λ t. (eshr2 t + eshl t) % 2 ^ 64) in
+        let ev2 : get_or known.bitand-v2.result k 0
+                  ≡ bit_and ((lo_k / 2 ^ 52 + ((hi_k * 2 ^ 12) % 2 ^ 64)) % 2 ^ 64) 67108863 =
+          lane_zip4 _ _ _ _ k known.bitand-v2.ensures.value known.add.range-length l_m26 hk
+          ∙ (λ t. bit_and (eadd t) (hm26 t)) in
+        let eshr3 : get_or known.shr-3.result k 0 ≡ hi_k / 2 ^ 14 =
+          lane_zip4 _ _ _ _ k known.shr-3.ensures.value l_hi known.splat-4.range-length hk
+          ∙ ap (λ s. hi_k / 2 ^ (s % 64)) hs14 in
+        let ev3 : get_or known.bitand-v3.result k 0 ≡ bit_and (hi_k / 2 ^ 14) 67108863 =
+          lane_zip4 _ _ _ _ k known.bitand-v3.ensures.value known.shr-3.range-length l_m26 hk
+          ∙ (λ t. bit_and (eshr3 t) (hm26 t)) in
+        let eshr4 : get_or known.shr-4.result k 0 ≡ hi_k / 2 ^ 40 =
+          lane_zip4 _ _ _ _ k known.shr-4.ensures.value l_hi known.splat-5.range-length hk
+          ∙ ap (λ s. hi_k / 2 ^ (s % 64)) hs40 in
+        let ev4 : get_or known.add-v4.result k 0 ≡ (hi_k / 2 ^ 40 + 16777216) % 2 ^ 64 =
+          lane_zip4 _ _ _ _ k known.add-v4.ensures.value known.shr-4.range-length l_hib hk
+          ∙ (λ t. (eshr4 t + hhib t) % 2 ^ 64) in
+        let lane_info :
+              (lo_k < 2 ^ 64) × (hi_k < 2 ^ 64)
+              × (lo_k ≡ of_little_endian (take 8 (drop (off + 16 * k) bs)))
+              × (hi_k ≡ of_little_endian (take 8 (drop (off + 16 * k + 8) bs))) =
+          elim k as (λ j. j < 4 →
+              (get_or lo_v j 0 < 2 ^ 64) × (get_or hi_v j 0 < 2 ^ 64)
+              × (get_or lo_v j 0 ≡ of_little_endian (take 8 (drop (off + 16 * j) bs)))
+              × (get_or hi_v j 0 ≡ of_little_endian (take 8 (drop (off + 16 * j + 8) bs)))) [
+            | zero ↦ λ _.
+                let pl : get_or lo_v 0 0 ≡ known.read_u64_le.result = ap (λ l. get_or l 0 0) known.from_array-lo.ensures.value in
+                let ph : get_or hi_v 0 0 ≡ known.read_u64_le-5.result = ap (λ l. get_or l 0 0) known.from_array-hi.ensures.value in
+                let e0 : off ≡ off + 16 * 0 = omega only in
+                let e8 : off + 8 ≡ off + 16 * 0 + 8 = omega only in
+                ( rw pl known.read_u64_le.range
+                , rw ph known.read_u64_le-5.range
+                , pl ∙ known.read_u64_le.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e0
+                , ph ∙ known.read_u64_le-5.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e8 )
+            | suc zero ↦ λ _.
+                let pl : get_or lo_v 1 0 ≡ known.read_u64_le-2.result = ap (λ l. get_or l 1 0) known.from_array-lo.ensures.value in
+                let ph : get_or hi_v 1 0 ≡ known.read_u64_le-6.result = ap (λ l. get_or l 1 0) known.from_array-hi.ensures.value in
+                let e0 : off + 16 ≡ off + 16 * 1 = omega only in
+                let e8 : off + 24 ≡ off + 16 * 1 + 8 = omega only in
+                ( rw pl known.read_u64_le-2.range
+                , rw ph known.read_u64_le-6.range
+                , pl ∙ known.read_u64_le-2.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e0
+                , ph ∙ known.read_u64_le-6.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e8 )
+            | suc (suc zero) ↦ λ _.
+                let pl : get_or lo_v 2 0 ≡ known.read_u64_le-3.result = ap (λ l. get_or l 2 0) known.from_array-lo.ensures.value in
+                let ph : get_or hi_v 2 0 ≡ known.read_u64_le-7.result = ap (λ l. get_or l 2 0) known.from_array-hi.ensures.value in
+                let e0 : off + 32 ≡ off + 16 * 2 = omega only in
+                let e8 : off + 40 ≡ off + 16 * 2 + 8 = omega only in
+                ( rw pl known.read_u64_le-3.range
+                , rw ph known.read_u64_le-7.range
+                , pl ∙ known.read_u64_le-3.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e0
+                , ph ∙ known.read_u64_le-7.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e8 )
+            | suc (suc (suc zero)) ↦ λ _.
+                let pl : get_or lo_v 3 0 ≡ known.read_u64_le-4.result = ap (λ l. get_or l 3 0) known.from_array-lo.ensures.value in
+                let ph : get_or hi_v 3 0 ≡ known.read_u64_le-8.result = ap (λ l. get_or l 3 0) known.from_array-hi.ensures.value in
+                let e0 : off + 48 ≡ off + 16 * 3 = omega only in
+                let e8 : off + 56 ≡ off + 16 * 3 + 8 = omega only in
+                ( rw pl known.read_u64_le-4.range
+                , rw ph known.read_u64_le-8.range
+                , pl ∙ known.read_u64_le-4.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e0
+                , ph ∙ known.read_u64_le-8.ensures.value ∙ ap (λ n. of_little_endian (take 8 (drop n bs))) e8 )
+            | suc (suc (suc (suc _))) ↦ λ h. absurd (omega only h)
+          ] hk in
+        let (hlo, hhi, elo, ehi) = lane_info in
+        let (b0, b1, b2, b3, b4, bev) = block5_limbs_eval lo_k hi_k hlo hhi in
+        let hfit : (off + 16 * k) + 16 ≤ length bs = omega only (known.requires, hk) in
+        let blk_k = take 16 (drop (off + 16 * k) bs) in
+        let hblk_len : length blk_k ≡ 16 =
+          length-take 16 (drop (off + 16 * k) bs)
+          ∙ ap (λ d. min 16 d) (length-drop (off + 16 * k) bs)
+          ∙ omega only hfit in
+        let e128 : 128 ≡ 8 * length blk_k = omega only hblk_len in
+        ( rw ev0 b0
+        , rw ev1 b1
+        , rw ev2 b2
+        , rw ev3 b3
+        , rw ev4 b4
+        , (λ t. eval5 (ev0 t) (ev1 t) (ev2 t) (ev3 t) (ev4 t))
+          ∙ bev
+          ∙ ap (λ x. x + 2 ^ 128) ((λ t. elo t + 2 ^ 64 * ehi t) ∙ of_le_take16_halves bs (off + 16 * k) hfit)
+          ∙ ap (λ e. of_little_endian blk_k + 2 ^ e) e128
+          ∙ sym (poly1305_block_val_eq blk_k) ) )
+
+pub mul5_x4-returns {𝓁} : mul5_x4-returns-goal {𝓁}
+mul5_x4-returns known =
+    let (h_loose, h_key) = known.requires in
+    let fh = known.fields_of-h in
+    let h_loose' = subst Vec5Loose fh.is h_loose in
+    let (_, _, _, _, _, ha_lanes) = h_loose' in
+    let (_, _, _, _, _, _, _, _, _, hq_lanes) = h_key in
+    let l_m32 = known.splat-m32.range-length in
+    let l_m26 = known.splat-m26.range-length in
+    let l_sh26 = known.splat-sh26.range-length in
+    let l_sh2 = known.splat-sh2.range-length in
+    let per_lane : (k : ℕ) → k < 4 →
+          (get_or known.bitand-h0.result k 0 < 2 ^ 26)
+          × (get_or known.add-h1.result k 0 < 2 ^ 26 + 2 ^ 8)
+          × (get_or known.bitand-h2.result k 0 < 2 ^ 26)
+          × (get_or known.bitand-h3.result k 0 < 2 ^ 26)
+          × (get_or known.add-h4.result k 0 < 2 ^ 26 + 2 ^ 8)
+          × (eval5 (get_or known.bitand-h0.result k 0) (get_or known.add-h1.result k 0)
+               (get_or known.bitand-h2.result k 0) (get_or known.bitand-h3.result k 0)
+               (get_or known.add-h4.result k 0) % POLY1305_P
+             ≡ (eval5 (get_or fh.v0 k 0) (get_or fh.v1 k 0) (get_or fh.v2 k 0)
+                  (get_or fh.v3 k 0) (get_or fh.v4 k 0)
+                * eval5 (get_or known.args.q0 k 0) (get_or known.args.q1 k 0)
+                    (get_or known.args.q2 k 0) (get_or known.args.q3 k 0)
+                    (get_or known.args.q4 k 0)) % POLY1305_P) =
+      λ k hk.
+        let (ha0, ha1, ha2, ha3, ha4) = ha_lanes k hk in
+        let (hq0, hq1, hq2, hq3, hq4, ht1, ht2, ht3, ht4) = hq_lanes k hk in
+        let a0 = get_or fh.v0 k 0 in let a1 = get_or fh.v1 k 0 in let a2 = get_or fh.v2 k 0 in
+        let a3 = get_or fh.v3 k 0 in let a4 = get_or fh.v4 k 0 in
+        let q0 = get_or known.args.q0 k 0 in let q1 = get_or known.args.q1 k 0 in
+        let q2 = get_or known.args.q2 k 0 in let q3 = get_or known.args.q3 k 0 in
+        let q4 = get_or known.args.q4 k 0 in
+        let t1 = get_or known.args.t1 k 0 in let t2 = get_or known.args.t2 k 0 in
+        let t3 = get_or known.args.t3 k 0 in let t4 = get_or known.args.t4 k 0 in
+        let hm32 = lane_splat4 4294967295 known.splat-m32.result k known.splat-m32.ensures.value hk in
+        let hm26 = lane_splat4 67108863 known.splat-m26.result k known.splat-m26.ensures.value hk in
+        let hsh26 = lane_splat4 26 known.splat-sh26.result k known.splat-sh26.ensures.value hk in
+        let hsh2 = lane_splat4 2 known.splat-sh2.result k known.splat-sh2.ensures.value hk in
+        let mask32_id : (x : ℕ) → x < 2 ^ 32 → bit_and x 4294967295 ≡ x =
+          λ x hx. bit_and-two-pow-sub-one 32 x ∙ mod-eq_of_lt hx in
+        let ea0 : get_or known.bitand-a0.result k 0 ≡ a0 =
+          lane_zip4 _ _ _ _ k known.bitand-a0.ensures.value known.ranges-fields_of-h.h-v0-length l_m32 hk
+          ∙ ap (bit_and a0) hm32 ∙ mask32_id a0 (omega only ha0) in
+        let ea1 : get_or known.bitand-a1.result k 0 ≡ a1 =
+          lane_zip4 _ _ _ _ k known.bitand-a1.ensures.value known.ranges-fields_of-h.h-v1-length l_m32 hk
+          ∙ ap (bit_and a1) hm32 ∙ mask32_id a1 (omega only ha1) in
+        let ea2 : get_or known.bitand-a2.result k 0 ≡ a2 =
+          lane_zip4 _ _ _ _ k known.bitand-a2.ensures.value known.ranges-fields_of-h.h-v2-length l_m32 hk
+          ∙ ap (bit_and a2) hm32 ∙ mask32_id a2 (omega only ha2) in
+        let ea3 : get_or known.bitand-a3.result k 0 ≡ a3 =
+          lane_zip4 _ _ _ _ k known.bitand-a3.ensures.value known.ranges-fields_of-h.h-v3-length l_m32 hk
+          ∙ ap (bit_and a3) hm32 ∙ mask32_id a3 (omega only ha3) in
+        let ea4 : get_or known.bitand-a4.result k 0 ≡ a4 =
+          lane_zip4 _ _ _ _ k known.bitand-a4.ensures.value known.ranges-fields_of-h.h-v4-length l_m32 hk
+          ∙ ap (bit_and a4) hm32 ∙ mask32_id a4 (omega only ha4) in
+        let eq0 : get_or known.bitand-uq0.result k 0 ≡ q0 =
+          lane_zip4 _ _ _ _ k known.bitand-uq0.ensures.value known.ranges.q0-length l_m32 hk
+          ∙ ap (bit_and q0) hm32 ∙ mask32_id q0 (omega only hq0) in
+        let eq1 : get_or known.bitand-uq1.result k 0 ≡ q1 =
+          lane_zip4 _ _ _ _ k known.bitand-uq1.ensures.value known.ranges.q1-length l_m32 hk
+          ∙ ap (bit_and q1) hm32 ∙ mask32_id q1 (omega only hq1) in
+        let eq2 : get_or known.bitand-uq2.result k 0 ≡ q2 =
+          lane_zip4 _ _ _ _ k known.bitand-uq2.ensures.value known.ranges.q2-length l_m32 hk
+          ∙ ap (bit_and q2) hm32 ∙ mask32_id q2 (omega only hq2) in
+        let eq3 : get_or known.bitand-uq3.result k 0 ≡ q3 =
+          lane_zip4 _ _ _ _ k known.bitand-uq3.ensures.value known.ranges.q3-length l_m32 hk
+          ∙ ap (bit_and q3) hm32 ∙ mask32_id q3 (omega only hq3) in
+        let eq4 : get_or known.bitand-uq4.result k 0 ≡ q4 =
+          lane_zip4 _ _ _ _ k known.bitand-uq4.ensures.value known.ranges.q4-length l_m32 hk
+          ∙ ap (bit_and q4) hm32 ∙ mask32_id q4 (omega only hq4) in
+        let et1 : get_or known.bitand-ut1.result k 0 ≡ t1 =
+          lane_zip4 _ _ _ _ k known.bitand-ut1.ensures.value known.ranges.t1-length l_m32 hk
+          ∙ ap (bit_and t1) hm32 ∙ mask32_id t1 (omega only (ht1, hq1)) in
+        let et2 : get_or known.bitand-ut2.result k 0 ≡ t2 =
+          lane_zip4 _ _ _ _ k known.bitand-ut2.ensures.value known.ranges.t2-length l_m32 hk
+          ∙ ap (bit_and t2) hm32 ∙ mask32_id t2 (omega only (ht2, hq2)) in
+        let et3 : get_or known.bitand-ut3.result k 0 ≡ t3 =
+          lane_zip4 _ _ _ _ k known.bitand-ut3.ensures.value known.ranges.t3-length l_m32 hk
+          ∙ ap (bit_and t3) hm32 ∙ mask32_id t3 (omega only (ht3, hq3)) in
+        let et4 : get_or known.bitand-ut4.result k 0 ≡ t4 =
+          lane_zip4 _ _ _ _ k known.bitand-ut4.ensures.value known.ranges.t4-length l_m32 hk
+          ∙ ap (bit_and t4) hm32 ∙ mask32_id t4 (omega only (ht4, hq4)) in
+        let (bd0, bd1, bd2, bd3, bd4) =
+          mul5_lane_bounds a0 a1 a2 a3 a4 q0 q1 q2 q3 q4 t1 t2 t3 t4
+            ha0 ha1 ha2 ha3 ha4 hq0 hq1 hq2 hq3 hq4 ht1 ht2 ht3 ht4 in
+        let d0_v = a0 * q0 + a1 * t4 + a2 * t3 + a3 * t2 + a4 * t1 in
+        let d1_v = a0 * q1 + a1 * q0 + a2 * t4 + a3 * t3 + a4 * t2 in
+        let d2_v = a0 * q2 + a1 * q1 + a2 * q0 + a3 * t4 + a4 * t3 in
+        let d3_v = a0 * q3 + a1 * q2 + a2 * q1 + a3 * q0 + a4 * t4 in
+        let d4_v = a0 * q4 + a1 * q3 + a2 * q2 + a3 * q1 + a4 * q0 in
+        let em1 : get_or known.mul.result k 0 ≡ a0 * q0 =
+          lane_zip4 _ _ _ _ k known.mul.ensures.value known.bitand-a0.range-length known.bitand-uq0.range-length hk
+          ∙ (λ t. (ea0 t * eq0 t) % 2 ^ 64) ∙ omega only bd0 in
+        let em2 : get_or known.mul-2.result k 0 ≡ a1 * t4 =
+          lane_zip4 _ _ _ _ k known.mul-2.ensures.value known.bitand-a1.range-length known.bitand-ut4.range-length hk
+          ∙ (λ t. (ea1 t * et4 t) % 2 ^ 64) ∙ omega only bd0 in
+        let em3 : get_or known.mul-3.result k 0 ≡ a2 * t3 =
+          lane_zip4 _ _ _ _ k known.mul-3.ensures.value known.bitand-a2.range-length known.bitand-ut3.range-length hk
+          ∙ (λ t. (ea2 t * et3 t) % 2 ^ 64) ∙ omega only bd0 in
+        let em4 : get_or known.mul-4.result k 0 ≡ a3 * t2 =
+          lane_zip4 _ _ _ _ k known.mul-4.ensures.value known.bitand-a3.range-length known.bitand-ut2.range-length hk
+          ∙ (λ t. (ea3 t * et2 t) % 2 ^ 64) ∙ omega only bd0 in
+        let em5 : get_or known.mul-5.result k 0 ≡ a4 * t1 =
+          lane_zip4 _ _ _ _ k known.mul-5.ensures.value known.bitand-a4.range-length known.bitand-ut1.range-length hk
+          ∙ (λ t. (ea4 t * et1 t) % 2 ^ 64) ∙ omega only bd0 in
+        let ed0 : get_or known.add-d0.result k 0 ≡ d0_v =
+          let s1 : get_or known.add.result k 0 ≡ a0 * q0 + a1 * t4 =
+            lane_zip4 _ _ _ _ k known.add.ensures.value known.mul.range-length known.mul-2.range-length hk
+            ∙ (λ t. (em1 t + em2 t) % 2 ^ 64) ∙ omega only bd0 in
+          let s2 : get_or known.add-2.result k 0 ≡ a0 * q0 + a1 * t4 + a2 * t3 =
+            lane_zip4 _ _ _ _ k known.add-2.ensures.value known.add.range-length known.mul-3.range-length hk
+            ∙ (λ t. (s1 t + em3 t) % 2 ^ 64) ∙ omega only bd0 in
+          let s3 : get_or known.add-3.result k 0 ≡ a0 * q0 + a1 * t4 + a2 * t3 + a3 * t2 =
+            lane_zip4 _ _ _ _ k known.add-3.ensures.value known.add-2.range-length known.mul-4.range-length hk
+            ∙ (λ t. (s2 t + em4 t) % 2 ^ 64) ∙ omega only bd0 in
+          lane_zip4 _ _ _ _ k known.add-d0.ensures.value known.add-3.range-length known.mul-5.range-length hk
+          ∙ (λ t. (s3 t + em5 t) % 2 ^ 64) ∙ omega only bd0 in
+        let em6 : get_or known.mul-6.result k 0 ≡ a0 * q1 =
+          lane_zip4 _ _ _ _ k known.mul-6.ensures.value known.bitand-a0.range-length known.bitand-uq1.range-length hk
+          ∙ (λ t. (ea0 t * eq1 t) % 2 ^ 64) ∙ omega only bd1 in
+        let em7 : get_or known.mul-7.result k 0 ≡ a1 * q0 =
+          lane_zip4 _ _ _ _ k known.mul-7.ensures.value known.bitand-a1.range-length known.bitand-uq0.range-length hk
+          ∙ (λ t. (ea1 t * eq0 t) % 2 ^ 64) ∙ omega only bd1 in
+        let em8 : get_or known.mul-8.result k 0 ≡ a2 * t4 =
+          lane_zip4 _ _ _ _ k known.mul-8.ensures.value known.bitand-a2.range-length known.bitand-ut4.range-length hk
+          ∙ (λ t. (ea2 t * et4 t) % 2 ^ 64) ∙ omega only bd1 in
+        let em9 : get_or known.mul-9.result k 0 ≡ a3 * t3 =
+          lane_zip4 _ _ _ _ k known.mul-9.ensures.value known.bitand-a3.range-length known.bitand-ut3.range-length hk
+          ∙ (λ t. (ea3 t * et3 t) % 2 ^ 64) ∙ omega only bd1 in
+        let em10 : get_or known.mul-10.result k 0 ≡ a4 * t2 =
+          lane_zip4 _ _ _ _ k known.mul-10.ensures.value known.bitand-a4.range-length known.bitand-ut2.range-length hk
+          ∙ (λ t. (ea4 t * et2 t) % 2 ^ 64) ∙ omega only bd1 in
+        let ed1 : get_or known.add-d1.result k 0 ≡ d1_v =
+          let s1 : get_or known.add-4.result k 0 ≡ a0 * q1 + a1 * q0 =
+            lane_zip4 _ _ _ _ k known.add-4.ensures.value known.mul-6.range-length known.mul-7.range-length hk
+            ∙ (λ t. (em6 t + em7 t) % 2 ^ 64) ∙ omega only bd1 in
+          let s2 : get_or known.add-5.result k 0 ≡ a0 * q1 + a1 * q0 + a2 * t4 =
+            lane_zip4 _ _ _ _ k known.add-5.ensures.value known.add-4.range-length known.mul-8.range-length hk
+            ∙ (λ t. (s1 t + em8 t) % 2 ^ 64) ∙ omega only bd1 in
+          let s3 : get_or known.add-6.result k 0 ≡ a0 * q1 + a1 * q0 + a2 * t4 + a3 * t3 =
+            lane_zip4 _ _ _ _ k known.add-6.ensures.value known.add-5.range-length known.mul-9.range-length hk
+            ∙ (λ t. (s2 t + em9 t) % 2 ^ 64) ∙ omega only bd1 in
+          lane_zip4 _ _ _ _ k known.add-d1.ensures.value known.add-6.range-length known.mul-10.range-length hk
+          ∙ (λ t. (s3 t + em10 t) % 2 ^ 64) ∙ omega only bd1 in
+        let em11 : get_or known.mul-11.result k 0 ≡ a0 * q2 =
+          lane_zip4 _ _ _ _ k known.mul-11.ensures.value known.bitand-a0.range-length known.bitand-uq2.range-length hk
+          ∙ (λ t. (ea0 t * eq2 t) % 2 ^ 64) ∙ omega only bd2 in
+        let em12 : get_or known.mul-12.result k 0 ≡ a1 * q1 =
+          lane_zip4 _ _ _ _ k known.mul-12.ensures.value known.bitand-a1.range-length known.bitand-uq1.range-length hk
+          ∙ (λ t. (ea1 t * eq1 t) % 2 ^ 64) ∙ omega only bd2 in
+        let em13 : get_or known.mul-13.result k 0 ≡ a2 * q0 =
+          lane_zip4 _ _ _ _ k known.mul-13.ensures.value known.bitand-a2.range-length known.bitand-uq0.range-length hk
+          ∙ (λ t. (ea2 t * eq0 t) % 2 ^ 64) ∙ omega only bd2 in
+        let em14 : get_or known.mul-14.result k 0 ≡ a3 * t4 =
+          lane_zip4 _ _ _ _ k known.mul-14.ensures.value known.bitand-a3.range-length known.bitand-ut4.range-length hk
+          ∙ (λ t. (ea3 t * et4 t) % 2 ^ 64) ∙ omega only bd2 in
+        let em15 : get_or known.mul-15.result k 0 ≡ a4 * t3 =
+          lane_zip4 _ _ _ _ k known.mul-15.ensures.value known.bitand-a4.range-length known.bitand-ut3.range-length hk
+          ∙ (λ t. (ea4 t * et3 t) % 2 ^ 64) ∙ omega only bd2 in
+        let ed2 : get_or known.add-d2.result k 0 ≡ d2_v =
+          let s1 : get_or known.add-7.result k 0 ≡ a0 * q2 + a1 * q1 =
+            lane_zip4 _ _ _ _ k known.add-7.ensures.value known.mul-11.range-length known.mul-12.range-length hk
+            ∙ (λ t. (em11 t + em12 t) % 2 ^ 64) ∙ omega only bd2 in
+          let s2 : get_or known.add-8.result k 0 ≡ a0 * q2 + a1 * q1 + a2 * q0 =
+            lane_zip4 _ _ _ _ k known.add-8.ensures.value known.add-7.range-length known.mul-13.range-length hk
+            ∙ (λ t. (s1 t + em13 t) % 2 ^ 64) ∙ omega only bd2 in
+          let s3 : get_or known.add-9.result k 0 ≡ a0 * q2 + a1 * q1 + a2 * q0 + a3 * t4 =
+            lane_zip4 _ _ _ _ k known.add-9.ensures.value known.add-8.range-length known.mul-14.range-length hk
+            ∙ (λ t. (s2 t + em14 t) % 2 ^ 64) ∙ omega only bd2 in
+          lane_zip4 _ _ _ _ k known.add-d2.ensures.value known.add-9.range-length known.mul-15.range-length hk
+          ∙ (λ t. (s3 t + em15 t) % 2 ^ 64) ∙ omega only bd2 in
+        let em16 : get_or known.mul-16.result k 0 ≡ a0 * q3 =
+          lane_zip4 _ _ _ _ k known.mul-16.ensures.value known.bitand-a0.range-length known.bitand-uq3.range-length hk
+          ∙ (λ t. (ea0 t * eq3 t) % 2 ^ 64) ∙ omega only bd3 in
+        let em17 : get_or known.mul-17.result k 0 ≡ a1 * q2 =
+          lane_zip4 _ _ _ _ k known.mul-17.ensures.value known.bitand-a1.range-length known.bitand-uq2.range-length hk
+          ∙ (λ t. (ea1 t * eq2 t) % 2 ^ 64) ∙ omega only bd3 in
+        let em18 : get_or known.mul-18.result k 0 ≡ a2 * q1 =
+          lane_zip4 _ _ _ _ k known.mul-18.ensures.value known.bitand-a2.range-length known.bitand-uq1.range-length hk
+          ∙ (λ t. (ea2 t * eq1 t) % 2 ^ 64) ∙ omega only bd3 in
+        let em19 : get_or known.mul-19.result k 0 ≡ a3 * q0 =
+          lane_zip4 _ _ _ _ k known.mul-19.ensures.value known.bitand-a3.range-length known.bitand-uq0.range-length hk
+          ∙ (λ t. (ea3 t * eq0 t) % 2 ^ 64) ∙ omega only bd3 in
+        let em20 : get_or known.mul-20.result k 0 ≡ a4 * t4 =
+          lane_zip4 _ _ _ _ k known.mul-20.ensures.value known.bitand-a4.range-length known.bitand-ut4.range-length hk
+          ∙ (λ t. (ea4 t * et4 t) % 2 ^ 64) ∙ omega only bd3 in
+        let ed3 : get_or known.add-d3.result k 0 ≡ d3_v =
+          let s1 : get_or known.add-10.result k 0 ≡ a0 * q3 + a1 * q2 =
+            lane_zip4 _ _ _ _ k known.add-10.ensures.value known.mul-16.range-length known.mul-17.range-length hk
+            ∙ (λ t. (em16 t + em17 t) % 2 ^ 64) ∙ omega only bd3 in
+          let s2 : get_or known.add-11.result k 0 ≡ a0 * q3 + a1 * q2 + a2 * q1 =
+            lane_zip4 _ _ _ _ k known.add-11.ensures.value known.add-10.range-length known.mul-18.range-length hk
+            ∙ (λ t. (s1 t + em18 t) % 2 ^ 64) ∙ omega only bd3 in
+          let s3 : get_or known.add-12.result k 0 ≡ a0 * q3 + a1 * q2 + a2 * q1 + a3 * q0 =
+            lane_zip4 _ _ _ _ k known.add-12.ensures.value known.add-11.range-length known.mul-19.range-length hk
+            ∙ (λ t. (s2 t + em19 t) % 2 ^ 64) ∙ omega only bd3 in
+          lane_zip4 _ _ _ _ k known.add-d3.ensures.value known.add-12.range-length known.mul-20.range-length hk
+          ∙ (λ t. (s3 t + em20 t) % 2 ^ 64) ∙ omega only bd3 in
+        let em21 : get_or known.mul-21.result k 0 ≡ a0 * q4 =
+          lane_zip4 _ _ _ _ k known.mul-21.ensures.value known.bitand-a0.range-length known.bitand-uq4.range-length hk
+          ∙ (λ t. (ea0 t * eq4 t) % 2 ^ 64) ∙ omega only bd4 in
+        let em22 : get_or known.mul-22.result k 0 ≡ a1 * q3 =
+          lane_zip4 _ _ _ _ k known.mul-22.ensures.value known.bitand-a1.range-length known.bitand-uq3.range-length hk
+          ∙ (λ t. (ea1 t * eq3 t) % 2 ^ 64) ∙ omega only bd4 in
+        let em23 : get_or known.mul-23.result k 0 ≡ a2 * q2 =
+          lane_zip4 _ _ _ _ k known.mul-23.ensures.value known.bitand-a2.range-length known.bitand-uq2.range-length hk
+          ∙ (λ t. (ea2 t * eq2 t) % 2 ^ 64) ∙ omega only bd4 in
+        let em24 : get_or known.mul-24.result k 0 ≡ a3 * q1 =
+          lane_zip4 _ _ _ _ k known.mul-24.ensures.value known.bitand-a3.range-length known.bitand-uq1.range-length hk
+          ∙ (λ t. (ea3 t * eq1 t) % 2 ^ 64) ∙ omega only bd4 in
+        let em25 : get_or known.mul-25.result k 0 ≡ a4 * q0 =
+          lane_zip4 _ _ _ _ k known.mul-25.ensures.value known.bitand-a4.range-length known.bitand-uq0.range-length hk
+          ∙ (λ t. (ea4 t * eq0 t) % 2 ^ 64) ∙ omega only bd4 in
+        let ed4 : get_or known.add-d4.result k 0 ≡ d4_v =
+          let s1 : get_or known.add-13.result k 0 ≡ a0 * q4 + a1 * q3 =
+            lane_zip4 _ _ _ _ k known.add-13.ensures.value known.mul-21.range-length known.mul-22.range-length hk
+            ∙ (λ t. (em21 t + em22 t) % 2 ^ 64) ∙ omega only bd4 in
+          let s2 : get_or known.add-14.result k 0 ≡ a0 * q4 + a1 * q3 + a2 * q2 =
+            lane_zip4 _ _ _ _ k known.add-14.ensures.value known.add-13.range-length known.mul-23.range-length hk
+            ∙ (λ t. (s1 t + em23 t) % 2 ^ 64) ∙ omega only bd4 in
+          let s3 : get_or known.add-15.result k 0 ≡ a0 * q4 + a1 * q3 + a2 * q2 + a3 * q1 =
+            lane_zip4 _ _ _ _ k known.add-15.ensures.value known.add-14.range-length known.mul-24.range-length hk
+            ∙ (λ t. (s2 t + em24 t) % 2 ^ 64) ∙ omega only bd4 in
+          lane_zip4 _ _ _ _ k known.add-d4.ensures.value known.add-15.range-length known.mul-25.range-length hk
+          ∙ (λ t. (s3 t + em25 t) % 2 ^ 64) ∙ omega only bd4 in
+        let c0_v = d0_v / 2 ^ 26 in let h0_0_v = d0_v % 2 ^ 26 in
+        let c3_v = d3_v / 2 ^ 26 in let h3_0_v = d3_v % 2 ^ 26 in
+        let e1_v = d1_v + c0_v in let c1_v = e1_v / 2 ^ 26 in let h1_0_v = e1_v % 2 ^ 26 in
+        let e4_v = d4_v + c3_v in let c4_v = e4_v / 2 ^ 26 in let h4_0_v = e4_v % 2 ^ 26 in
+        let e2_v = d2_v + c1_v in let c2_v = e2_v / 2 ^ 26 in let h2_v = e2_v % 2 ^ 26 in
+        let f0_v = h0_0_v + 5 * c4_v in let cf_v = f0_v / 2 ^ 26 in let h0_v = f0_v % 2 ^ 26 in
+        let f3_v = h3_0_v + c2_v in let c3b_v = f3_v / 2 ^ 26 in let h3_v = f3_v % 2 ^ 26 in
+        let h1_v = h1_0_v + cf_v in
+        let h4_v = h4_0_v + c3b_v in
+        let ec0 : get_or known.shr-c0.result k 0 ≡ c0_v =
+          lane_zip4 _ _ _ _ k known.shr-c0.ensures.value known.add-d0.range-length l_sh26 hk
+          ∙ (λ t. ed0 t / 2 ^ (hsh26 t % 64)) in
+        let eh0_0 : get_or known.bitand-h0_0.result k 0 ≡ h0_0_v =
+          lane_zip4 _ _ _ _ k known.bitand-h0_0.ensures.value known.add-d0.range-length l_m26 hk
+          ∙ (λ t. bit_and (ed0 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 d0_v in
+        let ec3 : get_or known.shr-c3.result k 0 ≡ c3_v =
+          lane_zip4 _ _ _ _ k known.shr-c3.ensures.value known.add-d3.range-length l_sh26 hk
+          ∙ (λ t. ed3 t / 2 ^ (hsh26 t % 64)) in
+        let eh3_0 : get_or known.bitand-h3_0.result k 0 ≡ h3_0_v =
+          lane_zip4 _ _ _ _ k known.bitand-h3_0.ensures.value known.add-d3.range-length l_m26 hk
+          ∙ (λ t. bit_and (ed3 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 d3_v in
+        let ee1 : get_or known.add-e1.result k 0 ≡ e1_v =
+          lane_zip4 _ _ _ _ k known.add-e1.ensures.value known.add-d1.range-length known.shr-c0.range-length hk
+          ∙ (λ t. (ed1 t + ec0 t) % 2 ^ 64) ∙ omega only (bd0, bd1) in
+        let ee4 : get_or known.add-e4.result k 0 ≡ e4_v =
+          lane_zip4 _ _ _ _ k known.add-e4.ensures.value known.add-d4.range-length known.shr-c3.range-length hk
+          ∙ (λ t. (ed4 t + ec3 t) % 2 ^ 64) ∙ omega only (bd3, bd4) in
+        let ec1 : get_or known.shr-c1.result k 0 ≡ c1_v =
+          lane_zip4 _ _ _ _ k known.shr-c1.ensures.value known.add-e1.range-length l_sh26 hk
+          ∙ (λ t. ee1 t / 2 ^ (hsh26 t % 64)) in
+        let eh1_0 : get_or known.bitand-h1_0.result k 0 ≡ h1_0_v =
+          lane_zip4 _ _ _ _ k known.bitand-h1_0.ensures.value known.add-e1.range-length l_m26 hk
+          ∙ (λ t. bit_and (ee1 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 e1_v in
+        let ec4 : get_or known.shr-c4.result k 0 ≡ c4_v =
+          lane_zip4 _ _ _ _ k known.shr-c4.ensures.value known.add-e4.range-length l_sh26 hk
+          ∙ (λ t. ee4 t / 2 ^ (hsh26 t % 64)) in
+        let eh4_0 : get_or known.bitand-h4_0.result k 0 ≡ h4_0_v =
+          lane_zip4 _ _ _ _ k known.bitand-h4_0.ensures.value known.add-e4.range-length l_m26 hk
+          ∙ (λ t. bit_and (ee4 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 e4_v in
+        let ee2 : get_or known.add-e2.result k 0 ≡ e2_v =
+          lane_zip4 _ _ _ _ k known.add-e2.ensures.value known.add-d2.range-length known.shr-c1.range-length hk
+          ∙ (λ t. (ed2 t + ec1 t) % 2 ^ 64) ∙ omega only (bd0, bd1, bd2) in
+        let e16 : get_or known.add-16.result k 0 ≡ h0_0_v + c4_v =
+          lane_zip4 _ _ _ _ k known.add-16.ensures.value known.bitand-h0_0.range-length known.shr-c4.range-length hk
+          ∙ (λ t. (eh0_0 t + ec4 t) % 2 ^ 64) ∙ omega only (bd3, bd4) in
+        let eshl2 : get_or known.shl.result k 0 ≡ 4 * c4_v =
+          lane_zip4 _ _ _ _ k known.shl.ensures.value known.shr-c4.range-length l_sh2 hk
+          ∙ (λ t. (ec4 t * 2 ^ (hsh2 t % 64)) % 2 ^ 64) ∙ omega only (bd3, bd4) in
+        let ef0 : get_or known.add-f0.result k 0 ≡ f0_v =
+          lane_zip4 _ _ _ _ k known.add-f0.ensures.value known.add-16.range-length known.shl.range-length hk
+          ∙ (λ t. (e16 t + eshl2 t) % 2 ^ 64) ∙ omega only (bd3, bd4) in
+        let ec2 : get_or known.shr-c2.result k 0 ≡ c2_v =
+          lane_zip4 _ _ _ _ k known.shr-c2.ensures.value known.add-e2.range-length l_sh26 hk
+          ∙ (λ t. ee2 t / 2 ^ (hsh26 t % 64)) in
+        let eh2 : get_or known.bitand-h2.result k 0 ≡ h2_v =
+          lane_zip4 _ _ _ _ k known.bitand-h2.ensures.value known.add-e2.range-length l_m26 hk
+          ∙ (λ t. bit_and (ee2 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 e2_v in
+        let ecf : get_or known.shr-cf.result k 0 ≡ cf_v =
+          lane_zip4 _ _ _ _ k known.shr-cf.ensures.value known.add-f0.range-length l_sh26 hk
+          ∙ (λ t. ef0 t / 2 ^ (hsh26 t % 64)) in
+        let eh0 : get_or known.bitand-h0.result k 0 ≡ h0_v =
+          lane_zip4 _ _ _ _ k known.bitand-h0.ensures.value known.add-f0.range-length l_m26 hk
+          ∙ (λ t. bit_and (ef0 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 f0_v in
+        let ef3 : get_or known.add-f3.result k 0 ≡ f3_v =
+          lane_zip4 _ _ _ _ k known.add-f3.ensures.value known.bitand-h3_0.range-length known.shr-c2.range-length hk
+          ∙ (λ t. (eh3_0 t + ec2 t) % 2 ^ 64) ∙ omega only (bd0, bd1, bd2) in
+        let eh1 : get_or known.add-h1.result k 0 ≡ h1_v =
+          lane_zip4 _ _ _ _ k known.add-h1.ensures.value known.bitand-h1_0.range-length known.shr-cf.range-length hk
+          ∙ (λ t. (eh1_0 t + ecf t) % 2 ^ 64) ∙ omega only (bd3, bd4) in
+        let ec3b : get_or known.shr-c3b.result k 0 ≡ c3b_v =
+          lane_zip4 _ _ _ _ k known.shr-c3b.ensures.value known.add-f3.range-length l_sh26 hk
+          ∙ (λ t. ef3 t / 2 ^ (hsh26 t % 64)) in
+        let eh3 : get_or known.bitand-h3.result k 0 ≡ h3_v =
+          lane_zip4 _ _ _ _ k known.bitand-h3.ensures.value known.add-f3.range-length l_m26 hk
+          ∙ (λ t. bit_and (ef3 t) (hm26 t)) ∙ bit_and-two-pow-sub-one 26 f3_v in
+        let eh4 : get_or known.add-h4.result k 0 ≡ h4_v =
+          lane_zip4 _ _ _ _ k known.add-h4.ensures.value known.bitand-h4_0.range-length known.shr-c3b.range-length hk
+          ∙ (λ t. (eh4_0 t + ec3b t) % 2 ^ 64) ∙ omega only (bd0, bd1, bd2) in
+        let ev_d : eval5 d0_v d1_v d2_v d3_v d4_v % POLY1305_P
+                   ≡ (eval5 a0 a1 a2 a3 a4 * eval5 q0 q1 q2 q3 q4) % POLY1305_P =
+          ap (λ x. x % POLY1305_P) (rw (ht1, ht2, ht3, ht4) refl)
+          ∙ sym (poly1305_mul5_reduce_mod a0 a1 a2 a3 a4 q0 q1 q2 q3 q4) in
+        ( omega only eh0
+        , omega only (eh1, bd3, bd4)
+        , omega only eh2
+        , omega only eh3
+        , omega only (eh4, bd0, bd1, bd2)
+        , (λ t. eval5 (eh0 t) (eh1 t) (eh2 t) (eh3 t) (eh4 t) % POLY1305_P)
+          ∙ poly1305_carry5_mod d0_v d1_v d2_v d3_v d4_v
+          ∙ ev_d ) in
+    ( ( known.bitand-h0.range-length
+      , known.add-h1.range-length
+      , known.bitand-h2.range-length
+      , known.bitand-h3.range-length
+      , known.add-h4.range-length
+      , λ k hk.
+          let (b0, b1, b2, b3, b4, _) = per_lane k hk in
+          (b0, b1, b2, b3, b4) )
+    , rw fh.is (λ k hk. (per_lane k hk).5) )
+
+pub reduce_vec5_to_44-returns {𝓁} : reduce_vec5_to_44-returns-goal {𝓁}
+reduce_vec5_to_44-returns known =
+    let fv = known.fields_of-v in
+    let hv = subst Vec5Tight fv.is known.requires in
+    let (_, _, _, _, _, hv_lanes) = hv in
+    let (h00, h01, h02, h03, h04) = hv_lanes 0 (omega only) in
+    let (h10, h11, h12, h13, h14) = hv_lanes 1 (omega only) in
+    let (h20, h21, h22, h23, h24) = hv_lanes 2 (omega only) in
+    let (h30, h31, h32, h33, h34) = hv_lanes 3 (omega only) in
+    let a0_0 = elem_eq_get_or _ 0 _ known.element-a0.is ∙ ap (λ l. get_or l 0 0) known.to_array-a0.ensures.value in
+    let a0_1 = elem_eq_get_or _ 1 _ known.element-a0-2.is ∙ ap (λ l. get_or l 1 0) known.to_array-a0.ensures.value in
+    let a0_2 = elem_eq_get_or _ 2 _ known.element-a0-3.is ∙ ap (λ l. get_or l 2 0) known.to_array-a0.ensures.value in
+    let a0_3 = elem_eq_get_or _ 3 _ known.element-a0-4.is ∙ ap (λ l. get_or l 3 0) known.to_array-a0.ensures.value in
+    let a1_0 = elem_eq_get_or _ 0 _ known.element-a1.is ∙ ap (λ l. get_or l 0 0) known.to_array-a1.ensures.value in
+    let a1_1 = elem_eq_get_or _ 1 _ known.element-a1-2.is ∙ ap (λ l. get_or l 1 0) known.to_array-a1.ensures.value in
+    let a1_2 = elem_eq_get_or _ 2 _ known.element-a1-3.is ∙ ap (λ l. get_or l 2 0) known.to_array-a1.ensures.value in
+    let a1_3 = elem_eq_get_or _ 3 _ known.element-a1-4.is ∙ ap (λ l. get_or l 3 0) known.to_array-a1.ensures.value in
+    let a2_0 = elem_eq_get_or _ 0 _ known.element-a2.is ∙ ap (λ l. get_or l 0 0) known.to_array-a2.ensures.value in
+    let a2_1 = elem_eq_get_or _ 1 _ known.element-a2-2.is ∙ ap (λ l. get_or l 1 0) known.to_array-a2.ensures.value in
+    let a2_2 = elem_eq_get_or _ 2 _ known.element-a2-3.is ∙ ap (λ l. get_or l 2 0) known.to_array-a2.ensures.value in
+    let a2_3 = elem_eq_get_or _ 3 _ known.element-a2-4.is ∙ ap (λ l. get_or l 3 0) known.to_array-a2.ensures.value in
+    let a3_0 = elem_eq_get_or _ 0 _ known.element-a3.is ∙ ap (λ l. get_or l 0 0) known.to_array-a3.ensures.value in
+    let a3_1 = elem_eq_get_or _ 1 _ known.element-a3-2.is ∙ ap (λ l. get_or l 1 0) known.to_array-a3.ensures.value in
+    let a3_2 = elem_eq_get_or _ 2 _ known.element-a3-3.is ∙ ap (λ l. get_or l 2 0) known.to_array-a3.ensures.value in
+    let a3_3 = elem_eq_get_or _ 3 _ known.element-a3-4.is ∙ ap (λ l. get_or l 3 0) known.to_array-a3.ensures.value in
+    let a4_0 = elem_eq_get_or _ 0 _ known.element-a4.is ∙ ap (λ l. get_or l 0 0) known.to_array-a4.ensures.value in
+    let a4_1 = elem_eq_get_or _ 1 _ known.element-a4-2.is ∙ ap (λ l. get_or l 1 0) known.to_array-a4.ensures.value in
+    let a4_2 = elem_eq_get_or _ 2 _ known.element-a4-3.is ∙ ap (λ l. get_or l 2 0) known.to_array-a4.ensures.value in
+    let a4_3 = elem_eq_get_or _ 3 _ known.element-a4-4.is ∙ ap (λ l. get_or l 3 0) known.to_array-a4.ensures.value in
+    let es0 : known.s0.result ≡ get_or fv.v0 0 0 + get_or fv.v0 1 0 + get_or fv.v0 2 0 + get_or fv.v0 3 0 =
+      omega only (known.s0.is, a0_0, a0_1, a0_2, a0_3) in
+    let es1 : known.s1.result ≡ get_or fv.v1 0 0 + get_or fv.v1 1 0 + get_or fv.v1 2 0 + get_or fv.v1 3 0 =
+      omega only (known.s1.is, a1_0, a1_1, a1_2, a1_3) in
+    let es2 : known.s2.result ≡ get_or fv.v2 0 0 + get_or fv.v2 1 0 + get_or fv.v2 2 0 + get_or fv.v2 3 0 =
+      omega only (known.s2.is, a2_0, a2_1, a2_2, a2_3) in
+    let es3 : known.s3.result ≡ get_or fv.v3 0 0 + get_or fv.v3 1 0 + get_or fv.v3 2 0 + get_or fv.v3 3 0 =
+      omega only (known.s3.is, a3_0, a3_1, a3_2, a3_3) in
+    let es4 : known.s4.result ≡ get_or fv.v4 0 0 + get_or fv.v4 1 0 + get_or fv.v4 2 0 + get_or fv.v4 3 0 =
+      omega only (known.s4.is, a4_0, a4_1, a4_2, a4_3) in
+    let hs0 : known.s0.result < 2 ^ 29 = omega only (es0, h00, h10, h20, h30) in
+    let hs1 : known.s1.result < 2 ^ 29 = omega only (es1, h01, h11, h21, h31) in
+    let hs2 : known.s2.result < 2 ^ 29 = omega only (es2, h02, h12, h22, h32) in
+    let hs3 : known.s3.result < 2 ^ 29 = omega only (es3, h03, h13, h23, h33) in
+    let hs4 : known.s4.result < 2 ^ 29 = omega only (es4, h04, h14, h24, h34) in
+    let es1m : bit_and known.s1.result 262143 ≡ known.s1.result % 2 ^ 18 =
+      bit_and-two-pow-sub-one 18 known.s1.result in
+    let es3m : bit_and known.s3.result 1023 ≡ known.s3.result % 2 ^ 10 =
+      bit_and-two-pow-sub-one 10 known.s3.result in
+    let ed0 : known.d0.result ≡ known.s0.result + 2 ^ 26 * (known.s1.result % 2 ^ 18) =
+      omega only (known.d0.is, es1m, hs0, hs1) in
+    let ed1 : known.d1.result ≡ known.s1.result / 2 ^ 18 + 2 ^ 8 * known.s2.result + 2 ^ 34 * (known.s3.result % 2 ^ 10) =
+      omega only (known.d1.is, es3m, hs1, hs2, hs3) in
+    let ed2 : known.d2.result ≡ known.s3.result / 2 ^ 10 + 2 ^ 16 * known.s4.result =
+      omega only (known.d2.is, hs3, hs4) in
+    let h0_eq : known.h0.result ≡ known.d0.result % 2 ^ 44 =
+      known.h0.is ∙ bit_and-two-pow-sub-one 44 known.d0.result in
+    let h1_eq : known.h1.result ≡ known.e1.result % 2 ^ 44 =
+      known.h1.is ∙ bit_and-two-pow-sub-one 44 known.e1.result in
+    let h2_eq : known.h2.result ≡ known.e2.result % 2 ^ 42 =
+      known.h2.is ∙ bit_and-two-pow-sub-one 42 known.e2.result in
+    let nh0_eq : known.nh0.result ≡ known.f0.result % 2 ^ 44 =
+      known.nh0.is ∙ bit_and-two-pow-sub-one 44 known.f0.result in
+    let nh1_eq : known.nh1.result ≡ known.f1.result % 2 ^ 44 =
+      known.nh1.is ∙ bit_and-two-pow-sub-one 44 known.f1.result in
+    let carry_eq :
+          eval3 known.nh0.result known.nh1.result known.nh2.result % POLY1305_P
+          ≡ eval3 known.d0.result known.d1.result known.d2.result % POLY1305_P =
+      ap (λ x. x % POLY1305_P)
+        (omega only (nh0_eq, nh1_eq, known.nh2.is, known.f1.is, known.f0.is,
+                     h0_eq, h1_eq, h2_eq, known.c2.is, known.e2.is, known.c1.is, known.e1.is, known.c0.is))
+      ∙ poly1305_carry_mod known.d0.result known.d1.result known.d2.result in
+    let ev_sum :
+          eval3 known.d0.result known.d1.result known.d2.result
+          ≡ eval5 (get_or fv.v0 0 0) (get_or fv.v1 0 0) (get_or fv.v2 0 0) (get_or fv.v3 0 0) (get_or fv.v4 0 0)
+            + eval5 (get_or fv.v0 1 0) (get_or fv.v1 1 0) (get_or fv.v2 1 0) (get_or fv.v3 1 0) (get_or fv.v4 1 0)
+            + eval5 (get_or fv.v0 2 0) (get_or fv.v1 2 0) (get_or fv.v2 2 0) (get_or fv.v3 2 0) (get_or fv.v4 2 0)
+            + eval5 (get_or fv.v0 3 0) (get_or fv.v1 3 0) (get_or fv.v2 3 0) (get_or fv.v3 3 0) (get_or fv.v4 3 0) =
+      (λ t. eval3 (ed0 t) (ed1 t) (ed2 t))
+      ∙ poly1305_eval3_of_eval5 known.s0.result known.s1.result known.s2.result known.s3.result known.s4.result
+      ∙ omega only (es0, es1, es2, es3, es4) in
+    rw fv.is
+      ( omega only nh0_eq
+      , omega only nh1_eq
+      , omega only (known.nh2.is, h2_eq, known.f1.is, h1_eq, known.f0.is, h0_eq,
+                    known.c2.is, known.e2.is, known.c1.is, known.e1.is, known.c0.is,
+                    ed0, ed1, ed2, hs0, hs1, hs2, hs3, hs4)
+      , carry_eq ∙ ap (λ x. x % POLY1305_P) ev_sum )
+
+pub poly1305_update_blocks_4x-blocks4-init {𝓁} : poly1305_update_blocks_4x-blocks4-init-goal {𝓁}
+poly1305_update_blocks_4x-blocks4-init known =
+    let bs = known.args.data.now in
+    let f = known.fields_of-st in
+    let fk = known.fields_of-k4 in
+    let ff = known.fields_of-first in
+    let (_, hk4, hlen64) = known.requires in
+    let (_, _, hr1, hr2, hr3, hr4, _) = hk4 in
+    let (hs0, hs1, hs2, hs3, hs4, hev_s) = known.poly44_to_26-s0.ensures.value in
+    let (_, _, _, _, _, hf_lanes) = subst (λ v.
+        (length v.v0 ≡ 4) × (length v.v1 ≡ 4) × (length v.v2 ≡ 4)
+        × (length v.v3 ≡ 4) × (length v.v4 ≡ 4)
+        × ((k : ℕ) → k < 4 →
+            (get_or v.v0 k 0 < 2 ^ 26) × (get_or v.v1 k 0 < 2 ^ 26)
+            × (get_or v.v2 k 0 < 2 ^ 26) × (get_or v.v3 k 0 < 2 ^ 26)
+            × (get_or v.v4 k 0 < 2 ^ 25)
+            × (lane_eval5 v k ≡ of_little_endian (take 16 (drop (0 + 16 * k) bs) ++ [ 1 ]))))
+        ff.is known.load_blocks4-first.ensures.value in
+    let lane_add : (k : ℕ) → k < 4 →
+          (get_or known.add.result k 0 < 2 ^ 28)
+          × (get_or known.add-2.result k 0 < 2 ^ 28)
+          × (get_or known.add-3.result k 0 < 2 ^ 28)
+          × (get_or known.add-4.result k 0 < 2 ^ 28)
+          × (get_or known.add-5.result k 0 < 2 ^ 28)
+          × (get_or known.add.result k 0 ≡ get_or ff.v0 k 0 + get_or known.from_array.result k 0)
+          × (get_or known.add-2.result k 0 ≡ get_or ff.v1 k 0 + get_or known.from_array-2.result k 0)
+          × (get_or known.add-3.result k 0 ≡ get_or ff.v2 k 0 + get_or known.from_array-3.result k 0)
+          × (get_or known.add-4.result k 0 ≡ get_or ff.v3 k 0 + get_or known.from_array-4.result k 0)
+          × (get_or known.add-5.result k 0 ≡ get_or ff.v4 k 0 + get_or known.from_array-5.result k 0) =
+      λ k hk.
+        let (f0, f1, f2, f3, f4, _) = hf_lanes k hk in
+        let b_s : (s : ℕ) (arr : List ℕ) → s ≤ 2 ^ 26 → arr ≡ [ s, 0, 0, 0 ] → get_or arr k 0 ≤ 2 ^ 26 =
+          λ s arr hs harr.
+            rw (ap (λ l. get_or l k 0) harr)
+              (elim k as (λ j. j < 4 → get_or [ s, 0, 0, 0 ] j 0 ≤ 2 ^ 26) [
+                | zero ↦ λ _. hs
+                | suc zero ↦ λ _. omega only
+                | suc (suc zero) ↦ λ _. omega only
+                | suc (suc (suc zero)) ↦ λ _. omega only
+                | suc (suc (suc (suc _))) ↦ λ h. absurd (omega only h)
+              ] hk) in
+        let bs0 = b_s _ _ (omega only hs0) known.from_array.ensures.value in
+        let bs1 = b_s _ _ (omega only hs1) known.from_array-2.ensures.value in
+        let bs2 = b_s _ _ (omega only hs2) known.from_array-3.ensures.value in
+        let bs3 = b_s _ _ (omega only hs3) known.from_array-4.ensures.value in
+        let bs4 = b_s _ _ hs4 known.from_array-5.ensures.value in
+        let e0 : get_or known.add.result k 0 ≡ get_or ff.v0 k 0 + get_or known.from_array.result k 0 =
+          lane_zip4 _ _ _ _ k known.add.ensures.value known.ranges-fields_of-first.first-v0-length known.from_array.range-length hk ∙ omega only (f0, bs0) in
+        let e1 : get_or known.add-2.result k 0 ≡ get_or ff.v1 k 0 + get_or known.from_array-2.result k 0 =
+          lane_zip4 _ _ _ _ k known.add-2.ensures.value known.ranges-fields_of-first.first-v1-length known.from_array-2.range-length hk ∙ omega only (f1, bs1) in
+        let e2 : get_or known.add-3.result k 0 ≡ get_or ff.v2 k 0 + get_or known.from_array-3.result k 0 =
+          lane_zip4 _ _ _ _ k known.add-3.ensures.value known.ranges-fields_of-first.first-v2-length known.from_array-3.range-length hk ∙ omega only (f2, bs2) in
+        let e3 : get_or known.add-4.result k 0 ≡ get_or ff.v3 k 0 + get_or known.from_array-4.result k 0 =
+          lane_zip4 _ _ _ _ k known.add-4.ensures.value known.ranges-fields_of-first.first-v3-length known.from_array-4.range-length hk ∙ omega only (f3, bs3) in
+        let e4 : get_or known.add-5.result k 0 ≡ get_or ff.v4 k 0 + get_or known.from_array-5.result k 0 =
+          lane_zip4 _ _ _ _ k known.add-5.ensures.value known.ranges-fields_of-first.first-v4-length known.from_array-5.range-length hk ∙ omega only (f4, bs4) in
+        ( omega only (e0, f0, bs0), omega only (e1, f1, bs1), omega only (e2, f2, bs2)
+        , omega only (e3, f3, bs3), omega only (e4, f4, bs4)
+        , e0, e1, e2, e3, e4 ) in
+    let hfit : 64 ≤ length bs = omega only (known.len-len.ensures.value, known.if-len-eq0.is, hlen64) in
+    let b0 = take 16 (drop 0 bs) in
+    let b1 = take 16 (drop 16 bs) in
+    let b2 = take 16 (drop 32 bs) in
+    let b3 = take 16 (drop 48 bs) in
+    let lb0 : length b0 ≡ 16 = length-take 16 bs ∙ omega only hfit in
+    let lb1 : length b1 ≡ 16 = length-take 16 (drop 16 bs) ∙ ap (λ d. min 16 d) (length-drop 16 bs) ∙ omega only hfit in
+    let lb2 : length b2 ≡ 16 = length-take 16 (drop 32 bs) ∙ ap (λ d. min 16 d) (length-drop 32 bs) ∙ omega only hfit in
+    let lb3 : length b3 ≡ 16 = length-take 16 (drop 48 bs) ∙ ap (λ d. min 16 d) (length-drop 48 bs) ∙ omega only hfit in
+    let (_, _, _, _, _, l0_0, l0_1, l0_2, l0_3, l0_4) = lane_add 0 (omega only) in
+    let (_, _, _, _, _, l1_0, l1_1, l1_2, l1_3, l1_4) = lane_add 1 (omega only) in
+    let (_, _, _, _, _, l2_0, l2_1, l2_2, l2_3, l2_4) = lane_add 2 (omega only) in
+    let (_, _, _, _, _, l3_0, l3_1, l3_2, l3_3, l3_4) = lane_add 3 (omega only) in
+    let h0_eq :
+          eval5 (get_or known.add.result 0 0) (get_or known.add-2.result 0 0)
+            (get_or known.add-3.result 0 0) (get_or known.add-4.result 0 0)
+            (get_or known.add-5.result 0 0)
+          ≡ eval3 f.h0 f.h1 f.h2 + of_little_endian (b0 ++ [ 1 ]) =
+      let s0 = ap (λ l. get_or l 0 0) known.from_array.ensures.value in
+      let s1 = ap (λ l. get_or l 0 0) known.from_array-2.ensures.value in
+      let s2 = ap (λ l. get_or l 0 0) known.from_array-3.ensures.value in
+      let s3 = ap (λ l. get_or l 0 0) known.from_array-4.ensures.value in
+      let s4 = ap (λ l. get_or l 0 0) known.from_array-5.ensures.value in
+      omega only (l0_0, l0_1, l0_2, l0_3, l0_4, s0, s1, s2, s3, s4, hev_s, (hf_lanes 0 (omega only)).5) in
+    let h1_eq :
+          eval5 (get_or known.add.result 1 0) (get_or known.add-2.result 1 0)
+            (get_or known.add-3.result 1 0) (get_or known.add-4.result 1 0)
+            (get_or known.add-5.result 1 0)
+          ≡ of_little_endian (b1 ++ [ 1 ]) =
+      let z0 = ap (λ l. get_or l 1 0) known.from_array.ensures.value in
+      let z1 = ap (λ l. get_or l 1 0) known.from_array-2.ensures.value in
+      let z2 = ap (λ l. get_or l 1 0) known.from_array-3.ensures.value in
+      let z3 = ap (λ l. get_or l 1 0) known.from_array-4.ensures.value in
+      let z4 = ap (λ l. get_or l 1 0) known.from_array-5.ensures.value in
+      omega only (l1_0, l1_1, l1_2, l1_3, l1_4, z0, z1, z2, z3, z4, (hf_lanes 1 (omega only)).5) in
+    let h2_eq :
+          eval5 (get_or known.add.result 2 0) (get_or known.add-2.result 2 0)
+            (get_or known.add-3.result 2 0) (get_or known.add-4.result 2 0)
+            (get_or known.add-5.result 2 0)
+          ≡ of_little_endian (b2 ++ [ 1 ]) =
+      let z0 = ap (λ l. get_or l 2 0) known.from_array.ensures.value in
+      let z1 = ap (λ l. get_or l 2 0) known.from_array-2.ensures.value in
+      let z2 = ap (λ l. get_or l 2 0) known.from_array-3.ensures.value in
+      let z3 = ap (λ l. get_or l 2 0) known.from_array-4.ensures.value in
+      let z4 = ap (λ l. get_or l 2 0) known.from_array-5.ensures.value in
+      omega only (l2_0, l2_1, l2_2, l2_3, l2_4, z0, z1, z2, z3, z4, (hf_lanes 2 (omega only)).5) in
+    let h3_eq :
+          eval5 (get_or known.add.result 3 0) (get_or known.add-2.result 3 0)
+            (get_or known.add-3.result 3 0) (get_or known.add-4.result 3 0)
+            (get_or known.add-5.result 3 0)
+          ≡ of_little_endian (b3 ++ [ 1 ]) =
+      let z0 = ap (λ l. get_or l 3 0) known.from_array.ensures.value in
+      let z1 = ap (λ l. get_or l 3 0) known.from_array-2.ensures.value in
+      let z2 = ap (λ l. get_or l 3 0) known.from_array-3.ensures.value in
+      let z3 = ap (λ l. get_or l 3 0) known.from_array-4.ensures.value in
+      let z4 = ap (λ l. get_or l 3 0) known.from_array-5.ensures.value in
+      omega only (l3_0, l3_1, l3_2, l3_3, l3_4, z0, z1, z2, z3, z4, (hf_lanes 3 (omega only)).5) in
+    let r = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let h_init = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 in
+    let h_f_eq : eval3 f.h0 f.h1 f.h2 ≡ h_init = sym (ap (λ s. eval3 s.h0 s.h1 s.h2) f.is) in
+    let r4_v = key4x_rp_eval known.args.k4.now 0 in
+    let r3_v = key4x_rp_eval known.args.k4.now 1 in
+    let r2_v = key4x_rp_eval known.args.k4.now 2 in
+    let r1_v = key4x_rp_eval known.args.k4.now 3 in
+    let v0 = of_little_endian (b0 ++ [ 1 ]) in
+    let v1 = of_little_endian (b1 ++ [ 1 ]) in
+    let v2 = of_little_endian (b2 ++ [ 1 ]) in
+    let v3 = of_little_endian (b3 ++ [ 1 ]) in
+    let mod_h0 : (h_init + v0) % POLY1305_P ≡ (h_init % POLY1305_P + v0) % POLY1305_P =
+      sym (mod-add-mod h_init POLY1305_P v0) in
+    let horner_eq :
+          (eval5 (get_or known.add.result 0 0) (get_or known.add-2.result 0 0)
+             (get_or known.add-3.result 0 0) (get_or known.add-4.result 0 0)
+             (get_or known.add-5.result 0 0) * r4_v
+           + eval5 (get_or known.add.result 1 0) (get_or known.add-2.result 1 0)
+               (get_or known.add-3.result 1 0) (get_or known.add-4.result 1 0)
+               (get_or known.add-5.result 1 0) * r3_v
+           + eval5 (get_or known.add.result 2 0) (get_or known.add-2.result 2 0)
+               (get_or known.add-3.result 2 0) (get_or known.add-4.result 2 0)
+               (get_or known.add-5.result 2 0) * r2_v
+           + eval5 (get_or known.add.result 3 0) (get_or known.add-2.result 3 0)
+               (get_or known.add-3.result 3 0) (get_or known.add-4.result 3 0)
+               (get_or known.add-5.result 3 0) * r1_v) % POLY1305_P
+          ≡ poly1305_acc r (h_init % POLY1305_P) (take 64 bs) =
+      (λ t. (((h0_eq ∙ ap (λ x. x + v0) h_f_eq) t) * r4_v + h1_eq t * r3_v + h2_eq t * r2_v + h3_eq t * hr1 t) % POLY1305_P)
+      ∙ poly1305_lanes4_cong (h_init + v0) v1 v2 v3 (h_init % POLY1305_P + v0) v1 v2 v3 r r2_v r3_v r4_v mod_h0 refl refl refl
+      ∙ sym (poly1305_step4_horner r r2_v r3_v r4_v (h_init % POLY1305_P) v0 v1 v2 v3 hr2 hr3 hr4)
+      ∙ sym (poly1305_acc_4blocks r (h_init % POLY1305_P) b0 b1 b2 b3 lb0 lb1 lb2 lb3)
+      ∙ ap (poly1305_acc r (h_init % POLY1305_P)) (sym (take64_split bs 0)) in
+    ( ( known.add.range-length, known.add-2.range-length, known.add-3.range-length
+      , known.add-4.range-length, known.add-5.range-length
+      , λ k hk.
+          let (b0', b1', b2', b3', b4', _, _, _, _, _) = lane_add k hk in
+          (b0', b1', b2', b3', b4') )
+    , omega only
+    , omega only (hfit, known.len-len.ensures.value)
+    , refl
+    , horner_eq )
+
+pub poly1305_update_blocks_4x-blocks4-preserved {𝓁} : poly1305_update_blocks_4x-blocks4-preserved-goal {𝓁}
+poly1305_update_blocks_4x-blocks4-preserved known =
+    let bs = known.args.data.now in
+    let off = known.blocks4.off in
+    let (_, hk4, hlen64) = known.requires in
+    let (_, _, hr1, hr2, hr3, hr4, hr4_lanes) = hk4 in
+    let (_, _, _, off_mod, k_horner) = known.blocks4.invariant in
+    let fp = known.fields_of-prod in
+    let fb = known.fields_of-blk in
+    let fk = known.fields_of-k4 in
+    let (hprod_tight, hprod_eval) = known.mul5_x4-prod.ensures.value in
+    let (_, _, _, _, _, hp_lanes) = subst Vec5Tight fp.is hprod_tight in
+    let (_, _, _, _, _, hb_lanes) = subst (λ v.
+        (length v.v0 ≡ 4) × (length v.v1 ≡ 4) × (length v.v2 ≡ 4)
+        × (length v.v3 ≡ 4) × (length v.v4 ≡ 4)
+        × ((k : ℕ) → k < 4 →
+            (get_or v.v0 k 0 < 2 ^ 26) × (get_or v.v1 k 0 < 2 ^ 26)
+            × (get_or v.v2 k 0 < 2 ^ 26) × (get_or v.v3 k 0 < 2 ^ 26)
+            × (get_or v.v4 k 0 < 2 ^ 25)
+            × (lane_eval5 v k ≡ of_little_endian (take 16 (drop (off + 16 * k) bs) ++ [ 1 ]))))
+        fb.is known.load_blocks4-blk.ensures.value in
+    let lane_step : (k : ℕ) → k < 4 →
+          (get_or known.add-6.result k 0 < 2 ^ 28)
+          × (get_or known.add-7.result k 0 < 2 ^ 28)
+          × (get_or known.add-8.result k 0 < 2 ^ 28)
+          × (get_or known.add-9.result k 0 < 2 ^ 28)
+          × (get_or known.add-10.result k 0 < 2 ^ 28)
+          × (eval5 (get_or known.add-6.result k 0) (get_or known.add-7.result k 0)
+               (get_or known.add-8.result k 0) (get_or known.add-9.result k 0)
+               (get_or known.add-10.result k 0) % POLY1305_P
+             ≡ (lane_eval5 known.blocks4.h k * key4x_rp_eval known.args.k4.now 0
+                + of_little_endian (take 16 (drop (off + 16 * k) bs) ++ [ 1 ])) % POLY1305_P) =
+      λ k hk.
+        let (p0, p1, p2, p3, p4) = hp_lanes k hk in
+        let (b0, b1, b2, b3, b4, bev) = hb_lanes k hk in
+        let e0 : get_or known.add-6.result k 0 ≡ get_or fp.v0 k 0 + get_or fb.v0 k 0 =
+          lane_zip4 _ _ _ _ k known.add-6.ensures.value known.ranges-fields_of-prod.prod-v0-length known.ranges-fields_of-blk.blk-v0-length hk ∙ omega only (p0, b0) in
+        let e1 : get_or known.add-7.result k 0 ≡ get_or fp.v1 k 0 + get_or fb.v1 k 0 =
+          lane_zip4 _ _ _ _ k known.add-7.ensures.value known.ranges-fields_of-prod.prod-v1-length known.ranges-fields_of-blk.blk-v1-length hk ∙ omega only (p1, b1) in
+        let e2 : get_or known.add-8.result k 0 ≡ get_or fp.v2 k 0 + get_or fb.v2 k 0 =
+          lane_zip4 _ _ _ _ k known.add-8.ensures.value known.ranges-fields_of-prod.prod-v2-length known.ranges-fields_of-blk.blk-v2-length hk ∙ omega only (p2, b2) in
+        let e3 : get_or known.add-9.result k 0 ≡ get_or fp.v3 k 0 + get_or fb.v3 k 0 =
+          lane_zip4 _ _ _ _ k known.add-9.ensures.value known.ranges-fields_of-prod.prod-v3-length known.ranges-fields_of-blk.blk-v3-length hk ∙ omega only (p3, b3) in
+        let e4 : get_or known.add-10.result k 0 ≡ get_or fp.v4 k 0 + get_or fb.v4 k 0 =
+          lane_zip4 _ _ _ _ k known.add-10.ensures.value known.ranges-fields_of-prod.prod-v4-length known.ranges-fields_of-blk.blk-v4-length hk ∙ omega only (p4, b4) in
+        let ev_sum :
+              eval5 (get_or known.add-6.result k 0) (get_or known.add-7.result k 0)
+                (get_or known.add-8.result k 0) (get_or known.add-9.result k 0)
+                (get_or known.add-10.result k 0)
+              ≡ lane_eval5 known.mul5_x4-prod.result k
+                + of_little_endian (take 16 (drop (off + 16 * k) bs) ++ [ 1 ]) =
+          omega only (e0, e1, e2, e3, e4, bev)
+          ∙ ap (λ v. lane_eval5 v k + of_little_endian (take 16 (drop (off + 16 * k) bs) ++ [ 1 ])) (sym fp.is) in
+        let hr4_k :
+              eval5 (get_or fk.r4_0 k 0) (get_or fk.r4_1 k 0) (get_or fk.r4_2 k 0)
+                (get_or fk.r4_3 k 0) (get_or fk.r4_4 k 0)
+              ≡ key4x_rp_eval known.args.k4.now 0 =
+          ap (λ s. key4x_r4_eval s k) (sym fk.is) ∙ hr4_lanes k hk in
+        let prod_mod :
+              lane_eval5 known.mul5_x4-prod.result k % POLY1305_P
+              ≡ (lane_eval5 known.blocks4.h k * key4x_rp_eval known.args.k4.now 0) % POLY1305_P =
+          hprod_eval k hk ∙ ap (λ x. (lane_eval5 known.blocks4.h k * x) % POLY1305_P) hr4_k in
+        let vk = of_little_endian (take 16 (drop (off + 16 * k) bs) ++ [ 1 ]) in
+        ( omega only (e0, p0, b0), omega only (e1, p1, b1), omega only (e2, p2, b2)
+        , omega only (e3, p3, b3), omega only (e4, p4, b4)
+        , ap (λ x. x % POLY1305_P) ev_sum
+          ∙ sym (mod-add-mod (lane_eval5 known.mul5_x4-prod.result k) POLY1305_P vk)
+          ∙ ap (λ x. (x + vk) % POLY1305_P) prod_mod
+          ∙ mod-add-mod (lane_eval5 known.blocks4.h k * key4x_rp_eval known.args.k4.now 0) POLY1305_P vk ) in
+    let hfit : off + 64 ≤ length bs =
+      omega only (known.blocks4-test.is, known.len-len.ensures.value, off_mod, hlen64) in
+    let b0 = take 16 (drop off bs) in
+    let b1 = take 16 (drop (off + 16) bs) in
+    let b2 = take 16 (drop (off + 32) bs) in
+    let b3 = take 16 (drop (off + 48) bs) in
+    let lb0 : length b0 ≡ 16 = length-take 16 (drop off bs) ∙ ap (λ d. min 16 d) (length-drop off bs) ∙ omega only hfit in
+    let lb1 : length b1 ≡ 16 = length-take 16 (drop (off + 16) bs) ∙ ap (λ d. min 16 d) (length-drop (off + 16) bs) ∙ omega only hfit in
+    let lb2 : length b2 ≡ 16 = length-take 16 (drop (off + 32) bs) ∙ ap (λ d. min 16 d) (length-drop (off + 32) bs) ∙ omega only hfit in
+    let lb3 : length b3 ≡ 16 = length-take 16 (drop (off + 48) bs) ∙ ap (λ d. min 16 d) (length-drop (off + 48) bs) ∙ omega only hfit in
+    let r = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let acc0 = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P in
+    let acc_cur = poly1305_acc r acc0 (take off bs) in
+    let r4_v = key4x_rp_eval known.args.k4.now 0 in
+    let r3_v = key4x_rp_eval known.args.k4.now 1 in
+    let r2_v = key4x_rp_eval known.args.k4.now 2 in
+    let r1_v = key4x_rp_eval known.args.k4.now 3 in
+    let v0 = of_little_endian (b0 ++ [ 1 ]) in
+    let v1 = of_little_endian (b1 ++ [ 1 ]) in
+    let v2 = of_little_endian (b2 ++ [ 1 ]) in
+    let v3 = of_little_endian (b3 ++ [ 1 ]) in
+    let n0_eq :
+          eval5 (get_or known.add-6.result 0 0) (get_or known.add-7.result 0 0)
+            (get_or known.add-8.result 0 0) (get_or known.add-9.result 0 0)
+            (get_or known.add-10.result 0 0) % POLY1305_P
+          ≡ (lane_eval5 known.blocks4.h 0 * r4_v + v0) % POLY1305_P =
+      let e : off + 16 * 0 ≡ off = omega only in
+      (lane_step 0 (omega only)).5 ∙ ap (λ n. (lane_eval5 known.blocks4.h 0 * r4_v + of_little_endian (take 16 (drop n bs) ++ [ 1 ])) % POLY1305_P) e in
+    let n1_eq :
+          eval5 (get_or known.add-6.result 1 0) (get_or known.add-7.result 1 0)
+            (get_or known.add-8.result 1 0) (get_or known.add-9.result 1 0)
+            (get_or known.add-10.result 1 0) % POLY1305_P
+          ≡ (lane_eval5 known.blocks4.h 1 * r4_v + v1) % POLY1305_P =
+      let e : off + 16 * 1 ≡ off + 16 = omega only in
+      (lane_step 1 (omega only)).5 ∙ ap (λ n. (lane_eval5 known.blocks4.h 1 * r4_v + of_little_endian (take 16 (drop n bs) ++ [ 1 ])) % POLY1305_P) e in
+    let n2_eq :
+          eval5 (get_or known.add-6.result 2 0) (get_or known.add-7.result 2 0)
+            (get_or known.add-8.result 2 0) (get_or known.add-9.result 2 0)
+            (get_or known.add-10.result 2 0) % POLY1305_P
+          ≡ (lane_eval5 known.blocks4.h 2 * r4_v + v2) % POLY1305_P =
+      let e : off + 16 * 2 ≡ off + 32 = omega only in
+      (lane_step 2 (omega only)).5 ∙ ap (λ n. (lane_eval5 known.blocks4.h 2 * r4_v + of_little_endian (take 16 (drop n bs) ++ [ 1 ])) % POLY1305_P) e in
+    let n3_eq :
+          eval5 (get_or known.add-6.result 3 0) (get_or known.add-7.result 3 0)
+            (get_or known.add-8.result 3 0) (get_or known.add-9.result 3 0)
+            (get_or known.add-10.result 3 0) % POLY1305_P
+          ≡ (lane_eval5 known.blocks4.h 3 * r4_v + v3) % POLY1305_P =
+      let e : off + 16 * 3 ≡ off + 48 = omega only in
+      (lane_step 3 (omega only)).5 ∙ ap (λ n. (lane_eval5 known.blocks4.h 3 * r4_v + of_little_endian (take 16 (drop n bs) ++ [ 1 ])) % POLY1305_P) e in
+    let htake_len : length (take off bs) % 16 ≡ 0 =
+      let tl : length (take off bs) ≡ off = length-take off bs ∙ omega only hfit in
+      ap (λ n. n % 16) tl ∙ omega only off_mod in
+    let horner_next :
+          (eval5 (get_or known.add-6.result 0 0) (get_or known.add-7.result 0 0)
+             (get_or known.add-8.result 0 0) (get_or known.add-9.result 0 0)
+             (get_or known.add-10.result 0 0) * r4_v
+           + eval5 (get_or known.add-6.result 1 0) (get_or known.add-7.result 1 0)
+               (get_or known.add-8.result 1 0) (get_or known.add-9.result 1 0)
+               (get_or known.add-10.result 1 0) * r3_v
+           + eval5 (get_or known.add-6.result 2 0) (get_or known.add-7.result 2 0)
+               (get_or known.add-8.result 2 0) (get_or known.add-9.result 2 0)
+               (get_or known.add-10.result 2 0) * r2_v
+           + eval5 (get_or known.add-6.result 3 0) (get_or known.add-7.result 3 0)
+               (get_or known.add-8.result 3 0) (get_or known.add-9.result 3 0)
+               (get_or known.add-10.result 3 0) * r1_v) % POLY1305_P
+          ≡ poly1305_acc r acc0 (take known.off.result bs) =
+      poly1305_lanes4_cong _ _ _ _
+        (lane_eval5 known.blocks4.h 0 * r4_v + v0)
+        (lane_eval5 known.blocks4.h 1 * r4_v + v1)
+        (lane_eval5 known.blocks4.h 2 * r4_v + v2)
+        (lane_eval5 known.blocks4.h 3 * r4_v + v3)
+        r1_v r2_v r3_v r4_v n0_eq n1_eq n2_eq n3_eq
+      ∙ ap (λ rv. ((lane_eval5 known.blocks4.h 0 * r4_v + v0) * r4_v
+                   + (lane_eval5 known.blocks4.h 1 * r4_v + v1) * r3_v
+                   + (lane_eval5 known.blocks4.h 2 * r4_v + v2) * r2_v
+                   + (lane_eval5 known.blocks4.h 3 * r4_v + v3) * rv) % POLY1305_P) hr1
+      ∙ poly1305_lane4_advance r r2_v r3_v r4_v acc_cur
+          (lane_eval5 known.blocks4.h 0) (lane_eval5 known.blocks4.h 1)
+          (lane_eval5 known.blocks4.h 2) (lane_eval5 known.blocks4.h 3)
+          v0 v1 v2 v3
+          (ap (λ rv. (lane_eval5 known.blocks4.h 0 * r4_v + lane_eval5 known.blocks4.h 1 * r3_v
+                      + lane_eval5 known.blocks4.h 2 * r2_v + lane_eval5 known.blocks4.h 3 * rv) % POLY1305_P) (sym hr1)
+           ∙ k_horner
+           ∙ sym (poly1305_acc_mod r acc0 (take off bs) (mod-mod _ POLY1305_P)))
+      ∙ sym (poly1305_step4_horner r r2_v r3_v r4_v acc_cur v0 v1 v2 v3 hr2 hr3 hr4)
+      ∙ sym (poly1305_acc_4blocks r acc_cur b0 b1 b2 b3 lb0 lb1 lb2 lb3)
+      ∙ ap (poly1305_acc r acc_cur) (sym (take64_split bs off))
+      ∙ sym (poly1305_acc_append r acc0 (take off bs) (take 64 (drop off bs)) htake_len)
+      ∙ ap (poly1305_acc r acc0) (sym (take-add off 64 bs) ∙ ap (λ n. take n bs) (sym known.off.is)) in
+    ( ( known.add-6.range-length, known.add-7.range-length, known.add-8.range-length
+      , known.add-9.range-length, known.add-10.range-length
+      , λ k hk.
+          let (b0', b1', b2', b3', b4', _) = lane_step k hk in
+          (b0', b1', b2', b3', b4') )
+    , omega only (known.off.is, known.blocks4.invariant.1)
+    , omega only (known.off.is, hfit, known.len-len.ensures.value)
+    , omega only (known.off.is, off_mod)
+    , horner_next )
+
+pub poly1305_update_blocks_4x-returns {𝓁} : poly1305_update_blocks_4x-returns-goal {𝓁}
+poly1305_update_blocks_4x-returns known =
+    let bs = known.args.data.now in
+    let f = known.fields_of-st in
+    let fk = known.fields_of-k4 in
+    let (lv, _, _) = known.requires in
+    let (_, _, _, hr0, hr1, hr2, hs1, hs2, hpad) = subst LimbsValid f.is lv in
+    let (_, _, off_le, _, k_horner) = known.blocks4.invariant in
+    let (_, hfold_eval) = known.mul5_x4-folded.ensures.value in
+    let (nh0_lt, nh1_lt, nh2_le, hred_mod) = known.reduce_vec5_to_44-nh0.ensures.value in
+    let off_eq : known.blocks4.off ≡ length bs =
+      omega only (off_le, known.blocks4-test.is, known.len-len.ensures.value) in
+    let take_all : take known.blocks4.off bs ≡ bs =
+      take_of_length-le bs (omega only off_eq) in
+    let f_lane : (k : ℕ) → k < 4 →
+          lane_eval5 known.mul5_x4-folded.result k % POLY1305_P
+          ≡ (lane_eval5 known.blocks4.h k * key4x_rp_eval known.args.k4.now k) % POLY1305_P =
+      λ k hk.
+        hfold_eval k hk
+        ∙ ap (λ s. (lane_eval5 known.blocks4.h k * key4x_rp_eval s k) % POLY1305_P) (sym fk.is) in
+    let mod_sum4 : (a0 a1 a2 a3 b0 b1 b2 b3 : ℕ)
+        → a0 % POLY1305_P ≡ b0 % POLY1305_P → a1 % POLY1305_P ≡ b1 % POLY1305_P
+        → a2 % POLY1305_P ≡ b2 % POLY1305_P → a3 % POLY1305_P ≡ b3 % POLY1305_P
+        → (a0 + a1 + a2 + a3) % POLY1305_P ≡ (b0 + b1 + b2 + b3) % POLY1305_P =
+      λ a0 a1 a2 a3 b0 b1 b2 b3 e0 e1 e2 e3.
+        ap (λ x. x % POLY1305_P) (omega only)
+        ∙ poly1305_lanes4_cong a0 a1 a2 a3 b0 b1 b2 b3 1 1 1 1 e0 e1 e2 e3
+        ∙ ap (λ x. x % POLY1305_P) (omega only) in
+    let acc_eq :
+          eval3 known.reduce_vec5_to_44-nh0.result.0 known.reduce_vec5_to_44-nh0.result.1
+            known.reduce_vec5_to_44-nh0.result.2 % POLY1305_P
+          ≡ poly1305_acc (eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2)
+              (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P) bs =
+      hred_mod
+      ∙ mod_sum4
+          (lane_eval5 known.mul5_x4-folded.result 0) (lane_eval5 known.mul5_x4-folded.result 1)
+          (lane_eval5 known.mul5_x4-folded.result 2) (lane_eval5 known.mul5_x4-folded.result 3)
+          (lane_eval5 known.blocks4.h 0 * key4x_rp_eval known.args.k4.now 0)
+          (lane_eval5 known.blocks4.h 1 * key4x_rp_eval known.args.k4.now 1)
+          (lane_eval5 known.blocks4.h 2 * key4x_rp_eval known.args.k4.now 2)
+          (lane_eval5 known.blocks4.h 3 * key4x_rp_eval known.args.k4.now 3)
+          (f_lane 0 (omega only)) (f_lane 1 (omega only)) (f_lane 2 (omega only)) (f_lane 3 (omega only))
+      ∙ k_horner
+      ∙ ap (poly1305_acc _ _) take_all in
+    rw known.end-st
+      ( (nh0_lt, nh1_lt, nh2_le, hr0, hr1, hr2, hs1, hs2, hpad)
+      , ap (λ s. s.r0) (sym f.is)
+      , ap (λ s. s.r1) (sym f.is)
+      , ap (λ s. s.r2) (sym f.is)
+      , ap (λ s. s.s1) (sym f.is)
+      , ap (λ s. s.s2) (sym f.is)
+      , ap (λ s. s.pad) (sym f.is)
+      , acc_eq )

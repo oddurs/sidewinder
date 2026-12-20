@@ -70,7 +70,7 @@ fn bench_poly1305(key: &[u8; 32], buf: &[u8], iters: usize) -> u8 {
     }
     let elapsed_us = start.elapsed().as_micros();
     let total_bytes = (buf.len() as u128) * (iters as u128);
-    print_rate("Rattle Poly1305 (radix-2^44)", total_bytes, elapsed_us);
+    print_rate("Rattle Poly1305 (Simd<u64, 4>)", total_bytes, elapsed_us);
     sink
 }
 

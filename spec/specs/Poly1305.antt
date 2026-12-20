@@ -9,7 +9,7 @@ from native.Bits use
 from native.List use drop, length, replicate, take
 from native.Nat use
     add-mod, add-mul, add_assoc, mod-eq_of_lt, mod-mod, mod-mul-mod, mul-add, mul-add-mod_self_left,
-    mul_assoc, mul_left_comm, pow-add
+    mul_assoc, mul_comm, mul_left_comm, pow-add
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -359,3 +359,304 @@ clamp_halves_eq lo hi hlo hhi =
       bit_and-div-two-pow 64 (lo + 2 ^ 64 * hi) CLAMP_MASK
       ∙ (λ t. bit_and (e_hi t) (m_hi t)) in
     omega only (lhs_lo, lhs_hi)
+
+-- ## 4. Radix-2^26 5-limb arithmetic and 4-lane parallel Horner lemmas
+
+abbrev pub MASK26 : ℕ
+MASK26 = 0x3ffffff
+
+abbrev pub eval5 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+eval5 h0 h1 h2 h3 h4 = h0 + 2 ^ 26 * h1 + 2 ^ 52 * h2 + 2 ^ 78 * h3 + 2 ^ 104 * h4
+
+mul_pow_mul : (c1 a c2 q : ℕ) → (c1 * a) * (c2 * q) ≡ (c1 * c2) * (a * q)
+mul_pow_mul c1 a c2 q =
+    mul_assoc c1 a (c2 * q)
+    ∙ ap (λ x. c1 * x) (mul_left_comm a c2 q)
+    ∙ sym (mul_assoc c1 c2 (a * q))
+
+expand_eval5_left : (a0 a1 a2 a3 a4 y : ℕ)
+    → eval5 a0 a1 a2 a3 a4 * y
+      ≡ a0 * y + (2 ^ 26 * a1) * y + (2 ^ 52 * a2) * y + (2 ^ 78 * a3) * y + (2 ^ 104 * a4) * y
+expand_eval5_left a0 a1 a2 a3 a4 y =
+    add-mul (a0 + 2 ^ 26 * a1 + 2 ^ 52 * a2 + 2 ^ 78 * a3) (2 ^ 104 * a4) y
+    ∙ ap (λ s. s + (2 ^ 104 * a4) * y)
+        (add-mul (a0 + 2 ^ 26 * a1 + 2 ^ 52 * a2) (2 ^ 78 * a3) y
+         ∙ ap (λ s. s + (2 ^ 78 * a3) * y)
+             (add-mul (a0 + 2 ^ 26 * a1) (2 ^ 52 * a2) y
+              ∙ ap (λ s. s + (2 ^ 52 * a2) * y) (add-mul a0 (2 ^ 26 * a1) y)))
+
+expand_eval5_right : (x q0 q1 q2 q3 q4 : ℕ)
+    → x * eval5 q0 q1 q2 q3 q4
+      ≡ x * q0 + x * (2 ^ 26 * q1) + x * (2 ^ 52 * q2) + x * (2 ^ 78 * q3) + x * (2 ^ 104 * q4)
+expand_eval5_right x q0 q1 q2 q3 q4 =
+    mul-add x (q0 + 2 ^ 26 * q1 + 2 ^ 52 * q2 + 2 ^ 78 * q3) (2 ^ 104 * q4)
+    ∙ ap (λ s. s + x * (2 ^ 104 * q4))
+        (mul-add x (q0 + 2 ^ 26 * q1 + 2 ^ 52 * q2) (2 ^ 78 * q3)
+         ∙ ap (λ s. s + x * (2 ^ 78 * q3))
+             (mul-add x (q0 + 2 ^ 26 * q1) (2 ^ 52 * q2)
+              ∙ ap (λ s. s + x * (2 ^ 52 * q2)) (mul-add x q0 (2 ^ 26 * q1))))
+
+-- Exact radix-2^26 5-limb multiply-reduce modulo 2^130 - 5.
+pub poly1305_mul5_reduce_mod : (a0 a1 a2 a3 a4 q0 q1 q2 q3 q4 : ℕ) →
+    let d0 = a0 * q0 + a1 * (5 * q4) + a2 * (5 * q3) + a3 * (5 * q2) + a4 * (5 * q1) in
+    let d1 = a0 * q1 + a1 * q0 + a2 * (5 * q4) + a3 * (5 * q3) + a4 * (5 * q2) in
+    let d2 = a0 * q2 + a1 * q1 + a2 * q0 + a3 * (5 * q4) + a4 * (5 * q3) in
+    let d3 = a0 * q3 + a1 * q2 + a2 * q1 + a3 * q0 + a4 * (5 * q4) in
+    let d4 = a0 * q4 + a1 * q3 + a2 * q2 + a3 * q1 + a4 * q0 in
+    (eval5 a0 a1 a2 a3 a4 * eval5 q0 q1 q2 q3 q4) % POLY1305_P ≡ eval5 d0 d1 d2 d3 d4 % POLY1305_P
+poly1305_mul5_reduce_mod a0 a1 a2 a3 a4 q0 q1 q2 q3 q4 =
+    let p00 = a0 * q0 in let p01 = a0 * q1 in let p02 = a0 * q2 in let p03 = a0 * q3 in let p04 = a0 * q4 in
+    let p10 = a1 * q0 in let p11 = a1 * q1 in let p12 = a1 * q2 in let p13 = a1 * q3 in let p14 = a1 * q4 in
+    let p20 = a2 * q0 in let p21 = a2 * q1 in let p22 = a2 * q2 in let p23 = a2 * q3 in let p24 = a2 * q4 in
+    let p30 = a3 * q0 in let p31 = a3 * q1 in let p32 = a3 * q2 in let p33 = a3 * q3 in let p34 = a3 * q4 in
+    let p40 = a4 * q0 in let p41 = a4 * q1 in let p42 = a4 * q2 in let p43 = a4 * q3 in let p44 = a4 * q4 in
+    let d0 = p00 + a1 * (5 * q4) + a2 * (5 * q3) + a3 * (5 * q2) + a4 * (5 * q1) in
+    let d1 = p01 + p10 + a2 * (5 * q4) + a3 * (5 * q3) + a4 * (5 * q2) in
+    let d2 = p02 + p11 + p20 + a3 * (5 * q4) + a4 * (5 * q3) in
+    let d3 = p03 + p12 + p21 + p30 + a4 * (5 * q4) in
+    let d4 = p04 + p13 + p22 + p31 + p40 in
+    let k14 : a1 * (5 * q4) ≡ 5 * p14 = mul_left_comm a1 5 q4 in
+    let k23 : a2 * (5 * q3) ≡ 5 * p23 = mul_left_comm a2 5 q3 in
+    let k24 : a2 * (5 * q4) ≡ 5 * p24 = mul_left_comm a2 5 q4 in
+    let k32 : a3 * (5 * q2) ≡ 5 * p32 = mul_left_comm a3 5 q2 in
+    let k33 : a3 * (5 * q3) ≡ 5 * p33 = mul_left_comm a3 5 q3 in
+    let k34 : a3 * (5 * q4) ≡ 5 * p34 = mul_left_comm a3 5 q4 in
+    let k41 : a4 * (5 * q1) ≡ 5 * p41 = mul_left_comm a4 5 q1 in
+    let k42 : a4 * (5 * q2) ≡ 5 * p42 = mul_left_comm a4 5 q2 in
+    let k43 : a4 * (5 * q3) ≡ 5 * p43 = mul_left_comm a4 5 q3 in
+    let k44 : a4 * (5 * q4) ≡ 5 * p44 = mul_left_comm a4 5 q4 in
+    let col0 :
+          eval5 a0 a1 a2 a3 a4 * q0
+          ≡ p00 + 2 ^ 26 * p10 + 2 ^ 52 * p20 + 2 ^ 78 * p30 + 2 ^ 104 * p40 =
+      expand_eval5_left a0 a1 a2 a3 a4 q0
+      ∙ (λ t. p00 + mul_assoc (2 ^ 26) a1 q0 t + mul_assoc (2 ^ 52) a2 q0 t
+              + mul_assoc (2 ^ 78) a3 q0 t + mul_assoc (2 ^ 104) a4 q0 t) in
+    let col1 :
+          eval5 a0 a1 a2 a3 a4 * (2 ^ 26 * q1)
+          ≡ 2 ^ 26 * p01 + 2 ^ 52 * p11 + 2 ^ 78 * p21 + 2 ^ 104 * p31 + 2 ^ 130 * p41 =
+      expand_eval5_left a0 a1 a2 a3 a4 (2 ^ 26 * q1)
+      ∙ (λ t. mul_left_comm a0 (2 ^ 26) q1 t + mul_pow_mul (2 ^ 26) a1 (2 ^ 26) q1 t
+              + mul_pow_mul (2 ^ 52) a2 (2 ^ 26) q1 t + mul_pow_mul (2 ^ 78) a3 (2 ^ 26) q1 t
+              + mul_pow_mul (2 ^ 104) a4 (2 ^ 26) q1 t) in
+    let col2 :
+          eval5 a0 a1 a2 a3 a4 * (2 ^ 52 * q2)
+          ≡ 2 ^ 52 * p02 + 2 ^ 78 * p12 + 2 ^ 104 * p22 + 2 ^ 130 * p32 + 2 ^ 156 * p42 =
+      expand_eval5_left a0 a1 a2 a3 a4 (2 ^ 52 * q2)
+      ∙ (λ t. mul_left_comm a0 (2 ^ 52) q2 t + mul_pow_mul (2 ^ 26) a1 (2 ^ 52) q2 t
+              + mul_pow_mul (2 ^ 52) a2 (2 ^ 52) q2 t + mul_pow_mul (2 ^ 78) a3 (2 ^ 52) q2 t
+              + mul_pow_mul (2 ^ 104) a4 (2 ^ 52) q2 t) in
+    let col3 :
+          eval5 a0 a1 a2 a3 a4 * (2 ^ 78 * q3)
+          ≡ 2 ^ 78 * p03 + 2 ^ 104 * p13 + 2 ^ 130 * p23 + 2 ^ 156 * p33 + 2 ^ 182 * p43 =
+      expand_eval5_left a0 a1 a2 a3 a4 (2 ^ 78 * q3)
+      ∙ (λ t. mul_left_comm a0 (2 ^ 78) q3 t + mul_pow_mul (2 ^ 26) a1 (2 ^ 78) q3 t
+              + mul_pow_mul (2 ^ 52) a2 (2 ^ 78) q3 t + mul_pow_mul (2 ^ 78) a3 (2 ^ 78) q3 t
+              + mul_pow_mul (2 ^ 104) a4 (2 ^ 78) q3 t) in
+    let col4 :
+          eval5 a0 a1 a2 a3 a4 * (2 ^ 104 * q4)
+          ≡ 2 ^ 104 * p04 + 2 ^ 130 * p14 + 2 ^ 156 * p24 + 2 ^ 182 * p34 + 2 ^ 208 * p44 =
+      expand_eval5_left a0 a1 a2 a3 a4 (2 ^ 104 * q4)
+      ∙ (λ t. mul_left_comm a0 (2 ^ 104) q4 t + mul_pow_mul (2 ^ 26) a1 (2 ^ 104) q4 t
+              + mul_pow_mul (2 ^ 52) a2 (2 ^ 104) q4 t + mul_pow_mul (2 ^ 78) a3 (2 ^ 104) q4 t
+              + mul_pow_mul (2 ^ 104) a4 (2 ^ 104) q4 t) in
+    let q_fold =
+      (p14 + p23 + p32 + p41)
+      + 2 ^ 26 * (p24 + p33 + p42)
+      + 2 ^ 52 * (p34 + p43)
+      + 2 ^ 78 * p44 in
+    let exp_lhs =
+      expand_eval5_right (eval5 a0 a1 a2 a3 a4) q0 q1 q2 q3 q4
+      ∙ (λ t. col0 t + col1 t + col2 t + col3 t + col4 t) in
+    let exact : eval5 a0 a1 a2 a3 a4 * eval5 q0 q1 q2 q3 q4 ≡ POLY1305_P * q_fold + eval5 d0 d1 d2 d3 d4 =
+      exp_lhs ∙ omega only (k14, k23, k24, k32, k33, k34, k41, k42, k43, k44) in
+    ap (λ x. x % POLY1305_P) exact ∙ mul-add-mod_self_left POLY1305_P q_fold (eval5 d0 d1 d2 d3 d4)
+
+-- 2-chain parallel carry propagation `(d0->d1->d2->h3->h4) || (d3->d4->h0->h1)` preserves `eval5 % POLY1305_P`.
+pub poly1305_carry5_mod : (d0 d1 d2 d3 d4 : ℕ) →
+    let h0_0 = d0 % 2 ^ 26 in let c0 = d0 / 2 ^ 26 in
+    let h3_0 = d3 % 2 ^ 26 in let c3 = d3 / 2 ^ 26 in
+    let e1 = d1 + c0 in let h1_0 = e1 % 2 ^ 26 in let c1 = e1 / 2 ^ 26 in
+    let e4 = d4 + c3 in let h4_0 = e4 % 2 ^ 26 in let c4 = e4 / 2 ^ 26 in
+    let e2 = d2 + c1 in let h2 = e2 % 2 ^ 26 in let c2 = e2 / 2 ^ 26 in
+    let f0 = h0_0 + 5 * c4 in let h0 = f0 % 2 ^ 26 in let cf = f0 / 2 ^ 26 in
+    let f3 = h3_0 + c2 in let h3 = f3 % 2 ^ 26 in let c3b = f3 / 2 ^ 26 in
+    let h1 = h1_0 + cf in
+    let h4 = h4_0 + c3b in
+    eval5 h0 h1 h2 h3 h4 % POLY1305_P ≡ eval5 d0 d1 d2 d3 d4 % POLY1305_P
+poly1305_carry5_mod d0 d1 d2 d3 d4 =
+    let h0_0 = d0 % 2 ^ 26 in let c0 = d0 / 2 ^ 26 in
+    let h3_0 = d3 % 2 ^ 26 in let c3 = d3 / 2 ^ 26 in
+    let e1 = d1 + c0 in let h1_0 = e1 % 2 ^ 26 in let c1 = e1 / 2 ^ 26 in
+    let e4 = d4 + c3 in let h4_0 = e4 % 2 ^ 26 in let c4 = e4 / 2 ^ 26 in
+    let e2 = d2 + c1 in let h2 = e2 % 2 ^ 26 in let c2 = e2 / 2 ^ 26 in
+    let f0 = h0_0 + 5 * c4 in let h0 = f0 % 2 ^ 26 in let cf = f0 / 2 ^ 26 in
+    let f3 = h3_0 + c2 in let h3 = f3 % 2 ^ 26 in let c3b = f3 / 2 ^ 26 in
+    let h1 = h1_0 + cf in
+    let h4 = h4_0 + c3b in
+    let exact : eval5 d0 d1 d2 d3 d4 ≡ POLY1305_P * c4 + eval5 h0 h1 h2 h3 h4 = omega in
+    sym (ap (λ x. x % POLY1305_P) exact ∙ mul-add-mod_self_left POLY1305_P c4 (eval5 h0 h1 h2 h3 h4))
+
+-- Exact radix-2^44 -> radix-2^26 conversion in ℕ.
+pub poly1305_eval5_of_eval3 : (a0 a1 a2 : ℕ) → a0 < 2 ^ 44 → a1 < 2 ^ 44
+    → eval5 (a0 % 2 ^ 26)
+        (a0 / 2 ^ 26 + 2 ^ 18 * (a1 % 2 ^ 8))
+        ((a1 / 2 ^ 8) % 2 ^ 26)
+        (a1 / 2 ^ 34 + 2 ^ 10 * (a2 % 2 ^ 16))
+        (a2 / 2 ^ 16)
+      ≡ eval3 a0 a1 a2
+poly1305_eval5_of_eval3 a0 a1 a2 ha0 ha1 = omega
+
+-- Exact radix-2^26 -> radix-2^44 conversion in ℕ.
+pub poly1305_eval3_of_eval5 : (u0 u1 u2 u3 u4 : ℕ)
+    → eval3 (u0 + 2 ^ 26 * (u1 % 2 ^ 18))
+        (u1 / 2 ^ 18 + 2 ^ 8 * u2 + 2 ^ 34 * (u3 % 2 ^ 10))
+        (u3 / 2 ^ 10 + 2 ^ 16 * u4)
+      ≡ eval5 u0 u1 u2 u3 u4
+poly1305_eval3_of_eval5 u0 u1 u2 u3 u4 = omega
+
+-- Modular arithmetic congruence helpers for 4-lane Horner composition.
+mod_add_compat : (a1 a2 b1 b2 m : ℕ)
+    → a1 % m ≡ a2 % m → b1 % m ≡ b2 % m → (a1 + b1) % m ≡ (a2 + b2) % m
+mod_add_compat a1 a2 b1 b2 m ha hb =
+    add-mod a1 b1 m
+    ∙ (λ t. (ha t + hb t) % m)
+    ∙ sym (add-mod a2 b2 m)
+
+mod_mul_left : (a1 a2 b m : ℕ) → a1 % m ≡ a2 % m → (a1 * b) % m ≡ (a2 * b) % m
+mod_mul_left a1 a2 b m ha =
+    sym (mod-mul-mod a1 b m) ∙ ap (λ x. (x * b) % m) ha ∙ mod-mul-mod a2 b m
+
+mod_mul_right : (a b1 b2 m : ℕ) → b1 % m ≡ b2 % m → (a * b1) % m ≡ (a * b2) % m
+mod_mul_right a b1 b2 m hb =
+    ap (λ x. x % m) (mul_comm a b1)
+    ∙ mod_mul_left b1 b2 a m hb
+    ∙ ap (λ x. x % m) (mul_comm b2 a)
+
+pub poly1305_lanes4_cong : (a0 a1 a2 a3 b0 b1 b2 b3 r1 r2 r3 r4 : ℕ)
+    → a0 % POLY1305_P ≡ b0 % POLY1305_P
+    → a1 % POLY1305_P ≡ b1 % POLY1305_P
+    → a2 % POLY1305_P ≡ b2 % POLY1305_P
+    → a3 % POLY1305_P ≡ b3 % POLY1305_P
+    → (a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1) % POLY1305_P
+      ≡ (b0 * r4 + b1 * r3 + b2 * r2 + b3 * r1) % POLY1305_P
+poly1305_lanes4_cong a0 a1 a2 a3 b0 b1 b2 b3 r1 r2 r3 r4 h0 h1 h2 h3 =
+    mod_add_compat (a0 * r4 + a1 * r3 + a2 * r2) (b0 * r4 + b1 * r3 + b2 * r2) (a3 * r1) (b3 * r1) POLY1305_P
+      (mod_add_compat (a0 * r4 + a1 * r3) (b0 * r4 + b1 * r3) (a2 * r2) (b2 * r2) POLY1305_P
+         (mod_add_compat (a0 * r4) (b0 * r4) (a1 * r3) (b1 * r3) POLY1305_P
+            (mod_mul_left a0 b0 r4 POLY1305_P h0)
+            (mod_mul_left a1 b1 r3 POLY1305_P h1))
+         (mod_mul_left a2 b2 r2 POLY1305_P h2))
+      (mod_mul_left a3 b3 r1 POLY1305_P h3)
+
+-- Four consecutive Poly1305 steps equal the 4-term Horner polynomial modulo 2^130 - 5.
+pub poly1305_step4_horner : (r r2 r3 r4 acc v0 v1 v2 v3 : ℕ)
+    → r2 % POLY1305_P ≡ (r * r) % POLY1305_P
+    → r3 % POLY1305_P ≡ (r2 * r) % POLY1305_P
+    → r4 % POLY1305_P ≡ (r3 * r) % POLY1305_P
+    → (((((((((acc + v0) * r) % POLY1305_P + v1) * r) % POLY1305_P + v2) * r) % POLY1305_P + v3) * r) % POLY1305_P)
+      ≡ ((acc + v0) * r4 + v1 * r3 + v2 * r2 + v3 * r) % POLY1305_P
+poly1305_step4_horner r r2 r3 r4 acc v0 v1 v2 v3 hr2 hr3 hr4 =
+    let s1 = ((acc + v0) * r) % POLY1305_P in
+    let s2 = ((s1 + v1) * r) % POLY1305_P in
+    let s3 = ((s2 + v2) * r) % POLY1305_P in
+    let e2 : s2 ≡ ((acc + v0) * r2 + v1 * r) % POLY1305_P =
+      mod_mul_left (s1 + v1) ((acc + v0) * r + v1) r POLY1305_P
+        (mod_add_compat s1 ((acc + v0) * r) v1 v1 POLY1305_P (mod-mod _ POLY1305_P) refl)
+      ∙ ap (λ x. x % POLY1305_P)
+          (add-mul ((acc + v0) * r) v1 r
+           ∙ ap (λ x. x + v1 * r) (mul_assoc (acc + v0) r r))
+      ∙ mod_add_compat ((acc + v0) * (r * r)) ((acc + v0) * r2) (v1 * r) (v1 * r) POLY1305_P
+          (mod_mul_right (acc + v0) (r * r) r2 POLY1305_P (sym hr2)) refl in
+    let e3 : s3 ≡ ((acc + v0) * r3 + v1 * r2 + v2 * r) % POLY1305_P =
+      mod_mul_left (s2 + v2) (((acc + v0) * r2 + v1 * r) + v2) r POLY1305_P
+        (mod_add_compat s2 ((acc + v0) * r2 + v1 * r) v2 v2 POLY1305_P
+           (ap (λ x. x % POLY1305_P) e2 ∙ mod-mod _ POLY1305_P) refl)
+      ∙ ap (λ x. x % POLY1305_P)
+          (add-mul ((acc + v0) * r2 + v1 * r) v2 r
+           ∙ ap (λ x. x + v2 * r)
+               (add-mul ((acc + v0) * r2) (v1 * r) r
+                ∙ (λ t. mul_assoc (acc + v0) r2 r t + mul_assoc v1 r r t)))
+      ∙ mod_add_compat ((acc + v0) * (r2 * r) + v1 * (r * r)) ((acc + v0) * r3 + v1 * r2) (v2 * r) (v2 * r) POLY1305_P
+          (mod_add_compat ((acc + v0) * (r2 * r)) ((acc + v0) * r3) (v1 * (r * r)) (v1 * r2) POLY1305_P
+             (mod_mul_right (acc + v0) (r2 * r) r3 POLY1305_P (sym hr3))
+             (mod_mul_right v1 (r * r) r2 POLY1305_P (sym hr2)))
+          refl in
+    mod_mul_left (s3 + v3) (((acc + v0) * r3 + v1 * r2 + v2 * r) + v3) r POLY1305_P
+      (mod_add_compat s3 ((acc + v0) * r3 + v1 * r2 + v2 * r) v3 v3 POLY1305_P
+         (ap (λ x. x % POLY1305_P) e3 ∙ mod-mod _ POLY1305_P) refl)
+    ∙ ap (λ x. x % POLY1305_P)
+        (add-mul ((acc + v0) * r3 + v1 * r2 + v2 * r) v3 r
+         ∙ ap (λ x. x + v3 * r)
+             (add-mul ((acc + v0) * r3 + v1 * r2) (v2 * r) r
+              ∙ ap (λ x. x + (v2 * r) * r)
+                  (add-mul ((acc + v0) * r3) (v1 * r2) r
+                   ∙ (λ t. mul_assoc (acc + v0) r3 r t + mul_assoc v1 r2 r t))
+              ∙ ap (λ x. ((acc + v0) * (r3 * r) + v1 * (r2 * r)) + x) (mul_assoc v2 r r)))
+    ∙ mod_add_compat ((acc + v0) * (r3 * r) + v1 * (r2 * r) + v2 * (r * r))
+        ((acc + v0) * r4 + v1 * r3 + v2 * r2) (v3 * r) (v3 * r) POLY1305_P
+        (mod_add_compat ((acc + v0) * (r3 * r) + v1 * (r2 * r)) ((acc + v0) * r4 + v1 * r3)
+           (v2 * (r * r)) (v2 * r2) POLY1305_P
+           (mod_add_compat ((acc + v0) * (r3 * r)) ((acc + v0) * r4) (v1 * (r2 * r)) (v1 * r3) POLY1305_P
+              (mod_mul_right (acc + v0) (r3 * r) r4 POLY1305_P (sym hr4))
+              (mod_mul_right v1 (r2 * r) r3 POLY1305_P (sym hr3)))
+           (mod_mul_right v2 (r * r) r2 POLY1305_P (sym hr2)))
+        refl
+
+-- Advancing 4 parallel lanes by `A_j' = A_j * r4 + v_j` multiplies the combined Horner sum by r^4 and adds the 4 new blocks.
+pub poly1305_lane4_advance : (r r2 r3 r4 acc a0 a1 a2 a3 v0 v1 v2 v3 : ℕ)
+    → (a0 * r4 + a1 * r3 + a2 * r2 + a3 * r) % POLY1305_P ≡ acc % POLY1305_P
+    → ((a0 * r4 + v0) * r4 + (a1 * r4 + v1) * r3 + (a2 * r4 + v2) * r2 + (a3 * r4 + v3) * r) % POLY1305_P
+      ≡ ((acc + v0) * r4 + v1 * r3 + v2 * r2 + v3 * r) % POLY1305_P
+poly1305_lane4_advance r r2 r3 r4 acc a0 a1 a2 a3 v0 v1 v2 v3 hacc =
+    let s = a0 * r4 + a1 * r3 + a2 * r2 + a3 * r in
+    let factor :
+          (a0 * r4 + v0) * r4 + (a1 * r4 + v1) * r3 + (a2 * r4 + v2) * r2 + (a3 * r4 + v3) * r
+          ≡ (s + v0) * r4 + v1 * r3 + v2 * r2 + v3 * r =
+      let f0 : (a0 * r4 + v0) * r4 ≡ (a0 * r4) * r4 + v0 * r4 = add-mul (a0 * r4) v0 r4 in
+      let f1 : (a1 * r4 + v1) * r3 ≡ (a1 * r3) * r4 + v1 * r3 =
+        add-mul (a1 * r4) v1 r3
+        ∙ ap (λ x. x + v1 * r3)
+            (mul_assoc a1 r4 r3 ∙ ap (λ x. a1 * x) (mul_comm r4 r3) ∙ sym (mul_assoc a1 r3 r4)) in
+      let f2 : (a2 * r4 + v2) * r2 ≡ (a2 * r2) * r4 + v2 * r2 =
+        add-mul (a2 * r4) v2 r2
+        ∙ ap (λ x. x + v2 * r2)
+            (mul_assoc a2 r4 r2 ∙ ap (λ x. a2 * x) (mul_comm r4 r2) ∙ sym (mul_assoc a2 r2 r4)) in
+      let f3 : (a3 * r4 + v3) * r ≡ (a3 * r) * r4 + v3 * r =
+        add-mul (a3 * r4) v3 r
+        ∙ ap (λ x. x + v3 * r)
+            (mul_assoc a3 r4 r ∙ ap (λ x. a3 * x) (mul_comm r4 r) ∙ sym (mul_assoc a3 r r4)) in
+      let g : (s + v0) * r4
+              ≡ (a0 * r4) * r4 + (a1 * r3) * r4 + (a2 * r2) * r4 + (a3 * r) * r4 + v0 * r4 =
+        add-mul s v0 r4
+        ∙ ap (λ x. x + v0 * r4)
+            (add-mul (a0 * r4 + a1 * r3 + a2 * r2) (a3 * r) r4
+             ∙ ap (λ x. x + (a3 * r) * r4)
+                 (add-mul (a0 * r4 + a1 * r3) (a2 * r2) r4
+                  ∙ ap (λ x. x + (a2 * r2) * r4) (add-mul (a0 * r4) (a1 * r3) r4))) in
+      (λ t. f0 t + f1 t + f2 t + f3 t) ∙ omega only g in
+    ap (λ x. x % POLY1305_P) factor
+    ∙ mod_add_compat ((s + v0) * r4 + v1 * r3 + v2 * r2) ((acc + v0) * r4 + v1 * r3 + v2 * r2)
+        (v3 * r) (v3 * r) POLY1305_P
+        (mod_add_compat ((s + v0) * r4 + v1 * r3) ((acc + v0) * r4 + v1 * r3)
+           (v2 * r2) (v2 * r2) POLY1305_P
+           (mod_add_compat ((s + v0) * r4) ((acc + v0) * r4) (v1 * r3) (v1 * r3) POLY1305_P
+              (mod_mul_left (s + v0) (acc + v0) r4 POLY1305_P
+                 (mod_add_compat s acc v0 v0 POLY1305_P hacc refl))
+              refl)
+           refl)
+        refl
+
+-- Unrolling 4 consecutive 16-byte blocks in `poly1305_acc`.
+pub poly1305_acc_4blocks : (r acc : ℕ) (b0 b1 b2 b3 : List ℕ)
+    → length b0 ≡ 16 → length b1 ≡ 16 → length b2 ≡ 16 → length b3 ≡ 16
+    → poly1305_acc r acc (b0 ++ (b1 ++ (b2 ++ b3)))
+      ≡ poly1305_step r (poly1305_step r (poly1305_step r (poly1305_step r acc b0) b1) b2) b3
+poly1305_acc_4blocks r acc b0 b1 b2 b3 h0 h1 h2 h3 =
+    poly1305_acc_append r acc b0 (b1 ++ (b2 ++ b3)) omega
+    ∙ ap (λ a. poly1305_acc r a (b1 ++ (b2 ++ b3))) (poly1305_acc_single r acc b0 omega omega)
+    ∙ poly1305_acc_append r (poly1305_step r acc b0) b1 (b2 ++ b3) omega
+    ∙ ap (λ a. poly1305_acc r a (b2 ++ b3)) (poly1305_acc_single r (poly1305_step r acc b0) b1 omega omega)
+    ∙ poly1305_acc_append r (poly1305_step r (poly1305_step r acc b0) b1) b2 b3 omega
+    ∙ ap (λ a. poly1305_acc r a b3)
+        (poly1305_acc_single r (poly1305_step r (poly1305_step r acc b0) b1) b2 omega omega)
+    ∙ poly1305_acc_single r (poly1305_step r (poly1305_step r (poly1305_step r acc b0) b1) b2) b3 omega omega

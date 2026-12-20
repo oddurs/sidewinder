@@ -9,7 +9,7 @@ Every implementation proves functional equivalence against the shared RFC 8439 s
 
 ## Crates
 
-- `spec/` (`chacha20_spec`): Pure AnTT specifications of RFC 8439 ChaCha20 (`ChaCha20.antt`), Poly1305 (`Poly1305.antt`), and `AEAD_CHACHA20_POLY1305` (`Aead.antt`), bit-rotation and `vpshufb` equivalence lemmas, radix-$2^{44}$ modular reduction lemmas, universal AEAD round-trip and forgery-rejection theorems (`aead_open_of_seal`, `aead_open_rejects_forged`), and machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2, §2.8.2).
+- `spec/` (`chacha20_spec`): Pure AnTT specifications of RFC 8439 ChaCha20 (`ChaCha20.antt`), Poly1305 (`Poly1305.antt`), and `AEAD_CHACHA20_POLY1305` (`Aead.antt`), bit-rotation and `vpshufb` equivalence lemmas, radix-$2^{44}$ and 4-lane radix-$2^{26}$ Horner modular reduction lemmas, universal AEAD round-trip and forgery-rejection theorems (`aead_open_of_seal`, `aead_open_rejects_forged`), and machine-checked RFC 8439 test vectors (§2.1.1, §2.2.1, §2.3.2, §2.4.2, §2.5.2, §2.6.2, §2.8.2).
 - `scalar/` (`chacha20_scalar`): Tier 1 safe `#![total]` Rattle scalar ChaCha20 implementation.
 - `simd8/` (`chacha20_simd8`): Tier 2 safe `#![total]` 8-block parallel ChaCha20 implementation using `core::simd::u32x8`.
 - `avx2/` (`chacha20_avx2`): Tier 3 verified AVX2 (`x86-64-v3`) `asm fn` ChaCha20 implementation:
@@ -17,7 +17,7 @@ Every implementation proves functional equivalence against the shared RFC 8439 s
   - `Kernel6x.antt` (1663 bytes): 6-block (3-pair, 384-byte) interleaved horizontal AVX2 kernel with zero spills for mid-size remainders (`Kernel6xProof.antt` proves `RattleAssembly.Body.Implements`).
   - `Kernel.antt` (639 bytes): 2-block (128-byte) horizontal AVX2 kernel with zero spills for small remainders (`KernelProof.antt` proves `RattleAssembly.Body.Implements`).
   - `< 128`-byte tails dispatch to `chacha20_scalar::chacha20_xor`.
-- `poly1305/` (`poly1305`): Safe `#![total]` 3-limb radix-$2^{44}$ streaming Poly1305 authenticator (`poly1305_init`, `poly1305_update_block`, `poly1305_update_blocks`, `poly1305_update_padded`, `poly1305_update_partial`, `poly1305_finalize`, `poly1305_mac`) and branch-free 16-byte tag comparison (`ct_eq_16`), verified against RFC 8439 §2.5.
+- `poly1305/` (`poly1305`): Safe `#![total]` streaming Poly1305 authenticator combining a 4-lane `core::simd::u64x4` radix-$2^{26}$ bulk engine (lowering to AVX2 `vpmuludq` with 2-chain parallel carries) with a 3-limb radix-$2^{44}$ streaming state (`poly1305_init`, `poly1305_prepare_4x`, `poly1305_update_blocks_4x`, `poly1305_update_block`, `poly1305_update_blocks`, `poly1305_update_padded`, `poly1305_update_partial`, `poly1305_finalize`, `poly1305_mac`) and branch-free 16-byte tag comparison (`ct_eq_16`), verified against RFC 8439 §2.5.
 - `aead/` (`chacha20_poly1305_aead`): Safe `#![total]`, zero-allocation RFC 8439 §2.8 `AEAD_CHACHA20_POLY1305` (`poly1305_key_gen`, `compute_aead_tag`, `seal_in_place`, verify-then-decrypt `open_in_place`), combining `chacha20_avx2::chacha20_xor` with streaming `poly1305`.
 - `bench/`: Rattle cross-tier benchmark binary (`bench/src/main.rt`), C/OpenSSL reference baseline (`bench/ref_bench.c`), and silicon verification harness for assembled AVX2 kernels (`bench/verify_kernels.c`).
 
@@ -30,7 +30,7 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 ./scripts/task check
 ```
 
-`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 19 standalone proof modules (405 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests across all verified crates (`scalar`, `simd8`, `avx2`, `poly1305`, `aead`, `bench`) when a bootstrapped `rattle` compiler is present.
+`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 19 standalone proof modules (421 declarations), silicon verification of all three assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests across all verified crates (`scalar`, `simd8`, `avx2`, `poly1305`, `aead`, `bench`) when a bootstrapped `rattle` compiler is present.
 
 ## Benchmarks (AMD Ryzen 5 5600X, 200 MiB, idle median of 3 runs)
 
@@ -52,10 +52,10 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 
 | Implementation | Throughput | Verification status |
 | --- | ---: | --- |
-| Rattle Poly1305 (`poly1305`, radix-$2^{44}$, O3) | 2.35 GiB/s | Verified Rattle `#![total]` (`poly1305_mac`) |
-| Rattle AEAD seal (`seal_in_place`, O3) | 1.42 GiB/s | Verified Rattle `#![total]` (`IsAeadSeal`) |
-| Rattle AEAD open (`open_in_place`, O3) | 1.42 GiB/s | Verified Rattle `#![total]` (`IsAeadOpen`) |
-| OpenSSL `EVP_chacha20_poly1305` seal (stitched AVX2) | 2.94 GiB/s | Reference baseline |
+| Rattle Poly1305 (`poly1305`, `Simd<u64, 4>` radix-$2^{26}$, O3) | 7.42 GiB/s | Verified Rattle `#![total]` (`poly1305_mac`) |
+| Rattle AEAD seal (`seal_in_place`, O3) | 2.45 GiB/s | Verified Rattle `#![total]` (`IsAeadSeal`) |
+| Rattle AEAD open (`open_in_place`, O3) | 2.45 GiB/s | Verified Rattle `#![total]` (`IsAeadOpen`) |
+| OpenSSL `EVP_chacha20_poly1305` seal (stitched AVX2) | 2.82 GiB/s | Reference baseline |
 | OpenSSL `EVP_chacha20_poly1305` open (stitched AVX2) | 2.94 GiB/s | Reference baseline |
 
 Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`). The compiled whole-program O3 Rattle benchmark (`//bench:chacha20_bench`) cross-checks all three ChaCha20 tiers and AEAD seal/open/forgery rejection across a 1599-byte buffer spanning `u32` counter wraparound (`0xffff_fff9`) before timing 200 MiB per implementation.

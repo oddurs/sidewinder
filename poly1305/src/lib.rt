@@ -1,9 +1,12 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Formally verified RFC 8439 §2.5 Poly1305 MAC using 3-limb radix-2^44 arithmetic in `u64`/`u128`.
+//! Formally verified RFC 8439 §2.5 Poly1305 MAC:
+//! - 3-limb radix-2^44 streaming state (`u64`/`u128`) for arbitrary blocks, tails, and finalization
+//! - 4-lane radix-2^26 SIMD engine (`core::simd::u64x4`, lowering to AVX2 `vpmuludq`) for 64-byte bulk chunks
 
 use core::marker::Model;
+use core::simd::u64x4;
 
 ghost { from native.List use drop, get_or, length, take };
 ghost { from std.List use ◌++◌ };
@@ -30,6 +33,61 @@ impl Model for Poly1305 {
               h0 = h0; h1 = h1; h2 = h2;
               r0 = r0; r1 = r1; r2 = r2;
               s1 = s1; s2 = s2; pad = pad;
+            }
+    };
+}
+
+/// 4-lane radix-2^26 vector state (`u64x4` per limb).
+#[derive(Clone, Copy)]
+struct Vec5 {
+    v0: u64x4,
+    v1: u64x4,
+    v2: u64x4,
+    v3: u64x4,
+    v4: u64x4,
+}
+
+impl Model for Vec5 {
+    ghost Value = { specs.Vec5Val };
+    ghost Vec5 = {
+        λ v0 v1 v2 v3 v4.
+            record { v0 = v0; v1 = v1; v2 = v2; v3 = v3; v4 = v4; }
+    };
+}
+
+/// Precomputed 4-lane radix-2^26 key powers (`[r^4; 4]` and `[r^4, r^3, r^2, r^1]`).
+#[derive(Clone, Copy)]
+pub struct PolyKey4x {
+    r4_0: u64x4,
+    r4_1: u64x4,
+    r4_2: u64x4,
+    r4_3: u64x4,
+    r4_4: u64x4,
+    s4_1: u64x4,
+    s4_2: u64x4,
+    s4_3: u64x4,
+    s4_4: u64x4,
+    rp_0: u64x4,
+    rp_1: u64x4,
+    rp_2: u64x4,
+    rp_3: u64x4,
+    rp_4: u64x4,
+    sp_1: u64x4,
+    sp_2: u64x4,
+    sp_3: u64x4,
+    sp_4: u64x4,
+}
+
+impl Model for PolyKey4x {
+    ghost Value = { specs.PolyKey4xVal };
+    ghost PolyKey4x = {
+        λ r4_0 r4_1 r4_2 r4_3 r4_4 s4_1 s4_2 s4_3 s4_4
+          rp_0 rp_1 rp_2 rp_3 rp_4 sp_1 sp_2 sp_3 sp_4.
+            record {
+              r4_0 = r4_0; r4_1 = r4_1; r4_2 = r4_2; r4_3 = r4_3; r4_4 = r4_4;
+              s4_1 = s4_1; s4_2 = s4_2; s4_3 = s4_3; s4_4 = s4_4;
+              rp_0 = rp_0; rp_1 = rp_1; rp_2 = rp_2; rp_3 = rp_3; rp_4 = rp_4;
+              sp_1 = sp_1; sp_2 = sp_2; sp_3 = sp_3; sp_4 = sp_4;
             }
     };
 }
@@ -126,6 +184,307 @@ fn poly1305_mul_step(st: &mut Poly1305, m0: u64, m1: u64, m2: u64)
     st.h2 = nh2;
 }
 
+/// Pure 3-limb radix-2^44 multiplication mod `2^130 - 5` for precomputing key powers `r^2, r^3, r^4`.
+#[inline(always)]
+fn poly44_mul_key(a0: u64, a1: u64, a2: u64, st: &Poly1305) -> (u64, u64, u64)
+    requires {
+        specs.LimbsValid st.now
+        × (a0 < 2 ^ 44) × (a1 < 2 ^ 44) × (a2 ≤ 2 ^ 42)
+    }
+    ensures {
+        (result.0 < 2 ^ 44) × (result.1 < 2 ^ 44) × (result.2 ≤ 2 ^ 42)
+        × (specs.eval3 result.0 result.1 result.2 % specs.POLY1305_P
+           ≡ (specs.eval3 a0 a1 a2 * specs.eval3 st.now.r0 st.now.r1 st.now.r2) % specs.POLY1305_P)
+    }
+{
+    let mut tmp = Poly1305 {
+        h0: a0,
+        h1: a1,
+        h2: a2,
+        r0: st.r0,
+        r1: st.r1,
+        r2: st.r2,
+        s1: st.s1,
+        s2: st.s2,
+        pad: st.pad,
+    };
+    poly1305_mul_step(&mut tmp, 0, 0, 0);
+    (tmp.h0, tmp.h1, tmp.h2)
+}
+
+/// Convert a 3-limb radix-2^44 value into 5 radix-2^26 limbs (`eval5 == eval3` exactly in ℕ).
+#[inline(always)]
+fn poly44_to_26(a0: u64, a1: u64, a2: u64) -> (u64, u64, u64, u64, u64)
+    requires { (a0 < 2 ^ 44) × (a1 < 2 ^ 44) × (a2 ≤ 2 ^ 42) }
+    ensures {
+        (result.0 < 2 ^ 26) × (result.1 < 2 ^ 26) × (result.2 < 2 ^ 26)
+        × (result.3 < 2 ^ 26) × (result.4 ≤ 2 ^ 26)
+        × (specs.eval5 result.0 result.1 result.2 result.3 result.4 ≡ specs.eval3 a0 a1 a2)
+    }
+{
+    let q0 = a0 & 0x03ff_ffffu64;
+    let q1 = (a0 >> 26) + ((a1 & 0xffu64) << 18);
+    let q2 = (a1 >> 8) & 0x03ff_ffffu64;
+    let q3 = (a1 >> 34) + ((a2 & 0xffffu64) << 10);
+    let q4 = a2 >> 16;
+    (q0, q1, q2, q3, q4)
+}
+
+/// Precompute 4-lane radix-2^26 key powers `[r^4; 4]` and `[r^4, r^3, r^2, r^1]` from `st`.
+pub fn poly1305_prepare_4x(st: &Poly1305) -> PolyKey4x
+    requires { specs.LimbsValid st.now }
+    ensures { specs.PolyKey4xValid result (specs.eval3 st.now.r0 st.now.r1 st.now.r2) }
+{
+    let (r2_0, r2_1, r2_2) = poly44_mul_key(st.r0, st.r1, st.r2, st);
+    let (r3_0, r3_1, r3_2) = poly44_mul_key(r2_0, r2_1, r2_2, st);
+    let (r4_0, r4_1, r4_2) = poly44_mul_key(r3_0, r3_1, r3_2, st);
+
+    let (p1_0, p1_1, p1_2, p1_3, p1_4) = poly44_to_26(st.r0, st.r1, st.r2);
+    let (p2_0, p2_1, p2_2, p2_3, p2_4) = poly44_to_26(r2_0, r2_1, r2_2);
+    let (p3_0, p3_1, p3_2, p3_3, p3_4) = poly44_to_26(r3_0, r3_1, r3_2);
+    let (p4_0, p4_1, p4_2, p4_3, p4_4) = poly44_to_26(r4_0, r4_1, r4_2);
+
+    PolyKey4x {
+        r4_0: u64x4::splat(p4_0),
+        r4_1: u64x4::splat(p4_1),
+        r4_2: u64x4::splat(p4_2),
+        r4_3: u64x4::splat(p4_3),
+        r4_4: u64x4::splat(p4_4),
+        s4_1: u64x4::splat(p4_1 * 5),
+        s4_2: u64x4::splat(p4_2 * 5),
+        s4_3: u64x4::splat(p4_3 * 5),
+        s4_4: u64x4::splat(p4_4 * 5),
+        rp_0: u64x4::from_array([p4_0, p3_0, p2_0, p1_0]),
+        rp_1: u64x4::from_array([p4_1, p3_1, p2_1, p1_1]),
+        rp_2: u64x4::from_array([p4_2, p3_2, p2_2, p1_2]),
+        rp_3: u64x4::from_array([p4_3, p3_3, p2_3, p1_3]),
+        rp_4: u64x4::from_array([p4_4, p3_4, p2_4, p1_4]),
+        sp_1: u64x4::from_array([p4_1 * 5, p3_1 * 5, p2_1 * 5, p1_1 * 5]),
+        sp_2: u64x4::from_array([p4_2 * 5, p3_2 * 5, p2_2 * 5, p1_2 * 5]),
+        sp_3: u64x4::from_array([p4_3 * 5, p3_3 * 5, p2_3 * 5, p1_3 * 5]),
+        sp_4: u64x4::from_array([p4_4 * 5, p3_4 * 5, p2_4 * 5, p1_4 * 5]),
+    }
+}
+
+/// Decode 4 consecutive 16-byte blocks (`64` bytes at `off`) into 4 SIMD radix-2^26 lanes with `2^128` bit set.
+#[inline(always)]
+fn load_blocks4(data: &[u8], off: usize) -> Vec5
+    requires { off + 64 ≤ length data.now }
+    ensures {
+        (length result.v0 ≡ 4) × (length result.v1 ≡ 4) × (length result.v2 ≡ 4)
+        × (length result.v3 ≡ 4) × (length result.v4 ≡ 4)
+        × ((k : ℕ) → k < 4 →
+            (get_or result.v0 k 0 < 2 ^ 26)
+            × (get_or result.v1 k 0 < 2 ^ 26)
+            × (get_or result.v2 k 0 < 2 ^ 26)
+            × (get_or result.v3 k 0 < 2 ^ 26)
+            × (get_or result.v4 k 0 < 2 ^ 25)
+            × (specs.lane_eval5 result k
+               ≡ specs.poly1305_block_val (take 16 (drop (off + 16 * k) data.now))))
+    }
+{
+    let lo = u64x4::from_array([
+        read_u64_le(data, off),
+        read_u64_le(data, off + 16),
+        read_u64_le(data, off + 32),
+        read_u64_le(data, off + 48),
+    ]);
+    let hi = u64x4::from_array([
+        read_u64_le(data, off + 8),
+        read_u64_le(data, off + 24),
+        read_u64_le(data, off + 40),
+        read_u64_le(data, off + 56),
+    ]);
+    let m26 = u64x4::splat(0x03ff_ffff);
+    let hibit = u64x4::splat(0x0100_0000);
+    let v0 = lo & m26;
+    let v1 = (lo >> u64x4::splat(26)) & m26;
+    let v2 = ((lo >> u64x4::splat(52)) + (hi << u64x4::splat(12))) & m26;
+    let v3 = (hi >> u64x4::splat(14)) & m26;
+    let v4 = (hi >> u64x4::splat(40)) + hibit;
+    Vec5 { v0, v1, v2, v3, v4 }
+}
+
+/// 4-lane radix-2^26 SIMD multiply-and-reduce mod `2^130 - 5` with 2-chain parallel carry.
+/// Masking both operands by `0xffff_ffff` lets the O3 backend lower every product to `vpmuludq`
+/// and elide the masks via `past_masks`.
+#[inline(always)]
+fn mul5_x4(
+    h: Vec5,
+    q0: u64x4,
+    q1: u64x4,
+    q2: u64x4,
+    q3: u64x4,
+    q4: u64x4,
+    t1: u64x4,
+    t2: u64x4,
+    t3: u64x4,
+    t4: u64x4,
+) -> Vec5
+    requires {
+        specs.Vec5Loose h
+        × specs.Key5VecValid q0 q1 q2 q3 q4 t1 t2 t3 t4
+    }
+    ensures {
+        specs.Vec5Tight result
+        × ((k : ℕ) → k < 4 →
+            specs.lane_eval5 result k % specs.POLY1305_P
+            ≡ (specs.lane_eval5 h k
+               * specs.eval5 (get_or q0 k 0) (get_or q1 k 0) (get_or q2 k 0)
+                   (get_or q3 k 0) (get_or q4 k 0)) % specs.POLY1305_P)
+    }
+{
+    let m32 = u64x4::splat(0xffff_ffff);
+    let a0 = h.v0 & m32;
+    let a1 = h.v1 & m32;
+    let a2 = h.v2 & m32;
+    let a3 = h.v3 & m32;
+    let a4 = h.v4 & m32;
+    let uq0 = q0 & m32;
+    let uq1 = q1 & m32;
+    let uq2 = q2 & m32;
+    let uq3 = q3 & m32;
+    let uq4 = q4 & m32;
+    let ut1 = t1 & m32;
+    let ut2 = t2 & m32;
+    let ut3 = t3 & m32;
+    let ut4 = t4 & m32;
+
+    let d0 = a0 * uq0 + a1 * ut4 + a2 * ut3 + a3 * ut2 + a4 * ut1;
+    let d1 = a0 * uq1 + a1 * uq0 + a2 * ut4 + a3 * ut3 + a4 * ut2;
+    let d2 = a0 * uq2 + a1 * uq1 + a2 * uq0 + a3 * ut4 + a4 * ut3;
+    let d3 = a0 * uq3 + a1 * uq2 + a2 * uq1 + a3 * uq0 + a4 * ut4;
+    let d4 = a0 * uq4 + a1 * uq3 + a2 * uq2 + a3 * uq1 + a4 * uq0;
+
+    let m26 = u64x4::splat(0x03ff_ffff);
+    let sh26 = u64x4::splat(26);
+    let sh2 = u64x4::splat(2);
+
+    let c0 = d0 >> sh26;
+    let h0_0 = d0 & m26;
+    let c3 = d3 >> sh26;
+    let h3_0 = d3 & m26;
+    let e1 = d1 + c0;
+    let e4 = d4 + c3;
+    let c1 = e1 >> sh26;
+    let h1_0 = e1 & m26;
+    let c4 = e4 >> sh26;
+    let h4_0 = e4 & m26;
+    let e2 = d2 + c1;
+    let f0 = h0_0 + c4 + (c4 << sh2);
+    let c2 = e2 >> sh26;
+    let h2 = e2 & m26;
+    let cf = f0 >> sh26;
+    let h0 = f0 & m26;
+    let f3 = h3_0 + c2;
+    let h1 = h1_0 + cf;
+    let c3b = f3 >> sh26;
+    let h3 = f3 & m26;
+    let h4 = h4_0 + c3b;
+
+    Vec5 { v0: h0, v1: h1, v2: h2, v3: h3, v4: h4 }
+}
+
+/// Sum all 4 radix-2^26 lanes of `v` and reduce back to 3 radix-2^44 limbs satisfying `LimbsValid`.
+#[inline(always)]
+fn reduce_vec5_to_44(v: Vec5) -> (u64, u64, u64)
+    requires { specs.Vec5Tight v }
+    ensures {
+        (result.0 < 2 ^ 44) × (result.1 < 2 ^ 44) × (result.2 ≤ 2 ^ 42)
+        × (specs.eval3 result.0 result.1 result.2 % specs.POLY1305_P
+           ≡ (specs.lane_eval5 v 0 + specs.lane_eval5 v 1
+              + specs.lane_eval5 v 2 + specs.lane_eval5 v 3) % specs.POLY1305_P)
+    }
+{
+    let a0 = v.v0.to_array();
+    let a1 = v.v1.to_array();
+    let a2 = v.v2.to_array();
+    let a3 = v.v3.to_array();
+    let a4 = v.v4.to_array();
+    let s0 = a0[0] + a0[1] + a0[2] + a0[3];
+    let s1 = a1[0] + a1[1] + a1[2] + a1[3];
+    let s2 = a2[0] + a2[1] + a2[2] + a2[3];
+    let s3 = a3[0] + a3[1] + a3[2] + a3[3];
+    let s4 = a4[0] + a4[1] + a4[2] + a4[3];
+
+    let d0 = (s0 as u128) + (((s1 & 0x3_ffffu64) as u128) << 26);
+    let d1 = ((s1 >> 18) as u128) + ((s2 as u128) << 8) + (((s3 & 0x3ffu64) as u128) << 34);
+    let d2 = ((s3 >> 10) as u128) + ((s4 as u128) << 16);
+
+    let c0 = d0 >> 44;
+    let h0 = (d0 & 0x0000_0fff_ffff_ffffu128) as u64;
+    let e1 = d1 + c0;
+    let c1 = e1 >> 44;
+    let h1 = (e1 & 0x0000_0fff_ffff_ffffu128) as u64;
+    let e2 = d2 + c1;
+    let c2 = (e2 >> 42) as u64;
+    let h2 = (e2 & 0x0000_03ff_ffff_ffffu128) as u64;
+
+    let f0 = h0 + c2 * 5;
+    let nh0 = f0 & 0x0000_0fff_ffff_ffffu64;
+    let f1 = h1 + (f0 >> 44);
+    let nh1 = f1 & 0x0000_0fff_ffff_ffffu64;
+    let nh2 = h2 + (f1 >> 44);
+    (nh0, nh1, nh2)
+}
+
+/// Absorb a 64-byte-aligned slice using 4-lane AVX2 `u64x4` radix-2^26 arithmetic and precomputed `k4`.
+pub fn poly1305_update_blocks_4x(st: &mut Poly1305, k4: &PolyKey4x, data: &[u8])
+    requires {
+        specs.LimbsValid st.old
+        × specs.PolyKey4xValid k4.now (specs.eval3 st.old.r0 st.old.r1 st.old.r2)
+        × (length data.now % 64 ≡ 0)
+    }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2 % specs.POLY1305_P
+           ≡ specs.poly1305_acc (specs.eval3 st.old.r0 st.old.r1 st.old.r2)
+               (specs.eval3 st.old.h0 st.old.h1 st.old.h2 % specs.POLY1305_P) data.now)
+    }
+{
+    let len = data.len();
+    if len == 0 {
+        return;
+    }
+    let (s0, s1, s2, s3, s4) = poly44_to_26(st.h0, st.h1, st.h2);
+    let first = load_blocks4(data, 0);
+    let mut h = Vec5 {
+        v0: first.v0 + u64x4::from_array([s0, 0, 0, 0]),
+        v1: first.v1 + u64x4::from_array([s1, 0, 0, 0]),
+        v2: first.v2 + u64x4::from_array([s2, 0, 0, 0]),
+        v3: first.v3 + u64x4::from_array([s3, 0, 0, 0]),
+        v4: first.v4 + u64x4::from_array([s4, 0, 0, 0]),
+    };
+    let mut off: usize = 64;
+    'blocks4: while off < len {
+        let prod = mul5_x4(
+            h,
+            k4.r4_0, k4.r4_1, k4.r4_2, k4.r4_3, k4.r4_4,
+            k4.s4_1, k4.s4_2, k4.s4_3, k4.s4_4,
+        );
+        let blk = load_blocks4(data, off);
+        h = Vec5 {
+            v0: prod.v0 + blk.v0,
+            v1: prod.v1 + blk.v1,
+            v2: prod.v2 + blk.v2,
+            v3: prod.v3 + blk.v3,
+            v4: prod.v4 + blk.v4,
+        };
+        off += 64;
+    }
+    let folded = mul5_x4(
+        h,
+        k4.rp_0, k4.rp_1, k4.rp_2, k4.rp_3, k4.rp_4,
+        k4.sp_1, k4.sp_2, k4.sp_3, k4.sp_4,
+    );
+    let (nh0, nh1, nh2) = reduce_vec5_to_44(folded);
+    st.h0 = nh0;
+    st.h1 = nh1;
+    st.h2 = nh2;
+}
+
 /// Absorb a single full 16-byte block (appending the high bit `2^128`).
 #[inline(always)]
 pub fn poly1305_update_block(st: &mut Poly1305, blk: &[u8; 16])
@@ -148,6 +507,7 @@ pub fn poly1305_update_block(st: &mut Poly1305, blk: &[u8; 16])
 }
 
 /// Absorb a slice whose length is a multiple of 16 bytes directly without copying.
+/// Uses the 4-lane AVX2 SIMD engine for 64-byte bulk chunks when `data.len() >= 128`.
 pub fn poly1305_update_blocks(st: &mut Poly1305, data: &[u8])
     requires { specs.LimbsValid st.old × (length data.now % 16 ≡ 0) }
     ensures {
@@ -161,6 +521,12 @@ pub fn poly1305_update_blocks(st: &mut Poly1305, data: &[u8])
 {
     let len = data.len();
     let mut off: usize = 0;
+    if len >= 128 {
+        let bulk64 = len - (len % 64);
+        let k4 = poly1305_prepare_4x(st);
+        poly1305_update_blocks_4x(st, &k4, &data[0..bulk64]);
+        off = bulk64;
+    }
     'blocks: while off < len {
         let lo = read_u64_le(data, off);
         let hi = read_u64_le(data, off + 8);
@@ -286,7 +652,7 @@ pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool
 #[test]
 #[partial]
 fn test_poly1305_rfc8439() {
-    // RFC 8439 §2.5.2 test vector ("Cryptographic Forum Research Group")
+    // RFC 8439 §2.5.2 test vector.
     let key: [u8; 32] = [
         0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
         0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
@@ -294,9 +660,11 @@ fn test_poly1305_rfc8439() {
         0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
     ];
     let msg: [u8; 34] = [
-        67, 114, 121, 112, 116, 111, 103, 114, 97, 112, 104, 105, 99, 32, 70, 111,
-        114, 117, 109, 32, 82, 101, 115, 101, 97, 114, 99, 104, 32, 71, 114, 111,
-        117, 112,
+        0x43, 0x72, 0x79, 0x70, 0x74, 0x6f, 0x67, 0x72,
+        0x61, 0x70, 0x68, 0x69, 0x63, 0x20, 0x46, 0x6f,
+        0x72, 0x75, 0x6d, 0x20, 0x52, 0x65, 0x73, 0x65,
+        0x61, 0x72, 0x63, 0x68, 0x20, 0x47, 0x72, 0x6f,
+        0x75, 0x70,
     ];
     let expected: [u8; 16] = [
         0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6,
@@ -305,29 +673,64 @@ fn test_poly1305_rfc8439() {
     let tag = poly1305_mac(&key, &msg);
     assert!(ct_eq_16(&tag, &expected));
 
-    // Flipping any single bit must fail constant-time comparison.
     let mut bad = expected;
-    bad[15] ^= 0x01;
+    bad[7] ^= 1;
     assert!(!ct_eq_16(&tag, &bad));
 
-    // Empty message yields key[16..32].
-    let empty_tag = poly1305_mac(&key, &msg[0..0]);
-    let pad_bytes: [u8; 16] = [
-        0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
-        0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
-    ];
-    assert!(ct_eq_16(&empty_tag, &pad_bytes));
-
-    // Streaming update_padded matches one-shot MAC over zero-padded message.
-    let mut padded = [0u8; 48];
-    let mut i: usize = 0;
-    while i < 34 {
-        padded[i] = msg[i];
-        i += 1;
+    // Empty message MAC equals `s mod 2^128` (bytes 16..32 of key).
+    let empty_tag = poly1305_mac(&key, &[]);
+    let mut s_bytes: [u8; 16] = [0; 16];
+    let mut j: usize = 0;
+    while j < 16 {
+        s_bytes[j] = key[16 + j];
+        j += 1;
     }
-    let oneshot_padded = poly1305_mac(&key, &padded);
-    let mut st = poly1305_init(&key);
-    poly1305_update_padded(&mut st, &msg);
-    let stream_padded = poly1305_finalize(st);
-    assert!(ct_eq_16(&oneshot_padded, &stream_padded));
+    assert!(ct_eq_16(&empty_tag, &s_bytes));
+
+    // Cross-check 4-lane SIMD path (>= 128 B) vs 1-block scalar chunks (< 128 B each) on 337 bytes.
+    let mut big = [0u8; 337];
+    j = 0;
+    while j < 337 {
+        big[j] = ((j * 73 + 19) & 0xff) as u8;
+        j += 1;
+    }
+    let simd_tag = poly1305_mac(&key, &big);
+
+    let mut st_ref = poly1305_init(&key);
+    poly1305_update_blocks(&mut st_ref, &big[0..64]);
+    poly1305_update_blocks(&mut st_ref, &big[64..128]);
+    poly1305_update_blocks(&mut st_ref, &big[128..192]);
+    poly1305_update_blocks(&mut st_ref, &big[192..256]);
+    poly1305_update_blocks(&mut st_ref, &big[256..320]);
+    poly1305_update_blocks(&mut st_ref, &big[320..336]);
+    poly1305_update_partial(&mut st_ref, &big[336..337]);
+    let ref_tag = poly1305_finalize(st_ref);
+    assert!(ct_eq_16(&simd_tag, &ref_tag));
+
+    // Direct test of reusable `PolyKey4x` + `poly1305_update_blocks_4x` across two 64B-aligned calls.
+    let mut st_k4 = poly1305_init(&key);
+    let k4 = poly1305_prepare_4x(&st_k4);
+    poly1305_update_blocks_4x(&mut st_k4, &k4, &big[0..128]);
+    poly1305_update_blocks_4x(&mut st_k4, &k4, &big[128..320]);
+    poly1305_update_blocks(&mut st_k4, &big[320..336]);
+    poly1305_update_partial(&mut st_k4, &big[336..337]);
+    let k4_tag = poly1305_finalize(st_k4);
+    assert!(ct_eq_16(&k4_tag, &ref_tag));
+
+    // Streaming `update_padded` starting from a non-zero state (exercises 4x SIMD with non-zero h).
+    let mut st_pad = poly1305_init(&key);
+    poly1305_update_padded(&mut st_pad, &msg);
+    poly1305_update_padded(&mut st_pad, &big);
+    let tag_stream = poly1305_finalize(st_pad);
+
+    let mut st_pad_ref = poly1305_init(&key);
+    poly1305_update_padded(&mut st_pad_ref, &msg);
+    poly1305_update_blocks(&mut st_pad_ref, &big[0..64]);
+    poly1305_update_blocks(&mut st_pad_ref, &big[64..128]);
+    poly1305_update_blocks(&mut st_pad_ref, &big[128..192]);
+    poly1305_update_blocks(&mut st_pad_ref, &big[192..256]);
+    poly1305_update_blocks(&mut st_pad_ref, &big[256..320]);
+    poly1305_update_padded(&mut st_pad_ref, &big[320..337]);
+    let tag_stream_ref = poly1305_finalize(st_pad_ref);
+    assert!(ct_eq_16(&tag_stream, &tag_stream_ref));
 }
