@@ -13,6 +13,7 @@
 --   rcx = data ptr (&mut [u8]), r8 = data len (multiple of 384).
 
 from Prim.Native.Nat use ℕ
+from Rattle.chacha20_avx2.specs.Kernel use wipe_ymm16_code
 from RattleAssembly.Body use Body
 from RattleAssembly.Encoding use assemble, can_encode_all
 from RattleAssembly.Machine use Instruction
@@ -310,7 +311,9 @@ kernel6x_code =
        , add r9 (imm 384)
        , jmp lbl6_outer
        , label lbl6_done
-       , vzeroupper
+       ]
+    ++ wipe_ymm16_code
+    ++ [ vzeroupper
        , ret
        ]
 

@@ -6,9 +6,10 @@
 -- slots 0 and 20 for parallel shift rotations.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel use wipe_ymm16_code
 from Rattle.chacha20_avx2.specs.Kernel8x use
     col_round_8x_code, diag_round_8x_code, double_round_8x_code, half_step_8x_code, hr_c1, hr_c2,
-    hr_c3
+    hr_c3, wipe_frame_8x_code
 from Rattle.chacha20_avx2.specs.RoundLemmas use
     qr_vec_lanes, step_pure, v_add, v_rotl, v_shufb, v_xor
 from Rattle.chacha20_avx2.specs.VectorLemmas use rot16_val, rot8_val
@@ -108,6 +109,64 @@ block_store_slot_at fa it rsp0 base_idx slot r rest s c hf hrsi hslot next =
     within fa (base_idx + 4 * slot)
       (rw hf.0 (rw hrsi omega, omega, refl))
       (rw hf.0 next)
+
+pub with_area_other : (fa ar : ℕ) (f : ℕ → ℕ) (c : Contents) → (ar ≡ fa → ⊥)
+    → with_area fa f c ar ≡ c ar
+with_area_other fa ar f c hne = grind_qf only hne
+
+-- Step through `wipe_frame_8x_code` before `ret`, preserving all general registers and all
+-- non-frame memory areas (`ar ≠ fa`).
+pub block_wipe_frame_8x_at : (fa : ℕ) (it : Job) (rsp0 base_idx : ℕ) (rest : List Instruction)
+    (s : Registers) (c : Contents)
+    → FrameAreaAt fa it rsp0 base_idx
+    → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+    → ((s' : Registers) (c' : Contents)
+        → s'.general ≡ s.general
+        → ((ar : ℕ) → (ar ≡ fa → ⊥) → c' ar ≡ c ar)
+        → Block it rest s' c')
+    → Block it (wipe_frame_8x_code ++ rest) s c
+block_wipe_frame_8x_at fa it rsp0 base_idx rest s c hf hrsi cont =
+    let s0 = step_pure wipe_ymm16_code s in
+    let w9 = [ vmovdqu (at m_rsi 640) ymm0 ] ++ rest in
+    let w8 = vmovdqu (at m_rsi 480) ymm0 ∷ w9 in
+    let w7 = vmovdqu (at m_rsi 448) ymm0 ∷ w8 in
+    let w6 = vmovdqu (at m_rsi 416) ymm0 ∷ w7 in
+    let w5 = vmovdqu (at m_rsi 384) ymm0 ∷ w6 in
+    let w4 = vmovdqu (at m_rsi 352) ymm0 ∷ w5 in
+    let w3 = vmovdqu (at m_rsi 320) ymm0 ∷ w4 in
+    let w2 = vmovdqu (at m_rsi 288) ymm0 ∷ w3 in
+    let w1 = vmovdqu (at m_rsi 256) ymm0 ∷ w2 in
+    let c1  = with_area fa (stored size64 (base_idx + 4 * 0)  4 (s0.vector 0) (c fa)) c in
+    let c2  = with_area fa (stored size64 (base_idx + 4 * 8)  4 (s0.vector 0) (c1 fa)) c1 in
+    let c3  = with_area fa (stored size64 (base_idx + 4 * 9)  4 (s0.vector 0) (c2 fa)) c2 in
+    let c4  = with_area fa (stored size64 (base_idx + 4 * 10) 4 (s0.vector 0) (c3 fa)) c3 in
+    let c5  = with_area fa (stored size64 (base_idx + 4 * 11) 4 (s0.vector 0) (c4 fa)) c4 in
+    let c6  = with_area fa (stored size64 (base_idx + 4 * 12) 4 (s0.vector 0) (c5 fa)) c5 in
+    let c7  = with_area fa (stored size64 (base_idx + 4 * 13) 4 (s0.vector 0) (c6 fa)) c6 in
+    let c8  = with_area fa (stored size64 (base_idx + 4 * 14) 4 (s0.vector 0) (c7 fa)) c7 in
+    let c9  = with_area fa (stored size64 (base_idx + 4 * 15) 4 (s0.vector 0) (c8 fa)) c8 in
+    let c10 = with_area fa (stored size64 (base_idx + 4 * 20) 4 (s0.vector 0) (c9 fa)) c9 in
+    block_store_slot_at fa it rsp0 base_idx 0  0 w1   s0 c  hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 8  0 w2   s0 c1 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 9  0 w3   s0 c2 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 10 0 w4   s0 c3 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 11 0 w5   s0 c4 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 12 0 w6   s0 c5 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 13 0 w7   s0 c6 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 14 0 w8   s0 c7 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 15 0 w9   s0 c8 hf hrsi omega (
+    block_store_slot_at fa it rsp0 base_idx 20 0 rest s0 c9 hf hrsi omega (
+      cont s0 c10 refl (λ ar hne.
+        with_area_other fa ar _ c9 hne
+        ∙ with_area_other fa ar _ c8 hne
+        ∙ with_area_other fa ar _ c7 hne
+        ∙ with_area_other fa ar _ c6 hne
+        ∙ with_area_other fa ar _ c5 hne
+        ∙ with_area_other fa ar _ c4 hne
+        ∙ with_area_other fa ar _ c3 hne
+        ∙ with_area_other fa ar _ c2 hne
+        ∙ with_area_other fa ar _ c1 hne
+        ∙ with_area_other fa ar _ c hne)))))))))))
 
 pub block_load_slot_at : (fa : ℕ) (it : Job) (rsp0 base_idx slot r val : ℕ) (rest : List Instruction)
     (s : Registers) (c : Contents)

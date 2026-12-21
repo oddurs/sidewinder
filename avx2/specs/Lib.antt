@@ -15,13 +15,31 @@ pub mod Poly16Lemmas
 pub mod Stitched8xProof
 pub mod StitchedOpen8x
 pub mod StitchedOpen8xProof
+pub mod StitchedSealDetached8x
+pub mod StitchedSealDetached8xProof
 
 pub from Kernel use kernel_body, kernel_code
 pub from Kernel6x use kernel6x_body, kernel6x_code
 pub from Kernel8x use kernel8x_body, kernel8x_code
 pub from Stitched8x use stitched8x_body, stitched8x_code
-pub from Stitched8xProof use IsStitchedSeal8x, implements_stitched8x
+pub from Stitched8xProof use IsPoly64Absorb, IsStitchedSeal8x, implements_stitched8x
 pub from StitchedOpen8x use stitched_open8x_body, stitched_open8x_code
 pub from StitchedOpen8xProof use IsStitchedOpen8x, implements_stitched_open8x
-pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, keystream_byte
-pub from Rattle.chacha20_spec.specs.XChaCha20 use IsXChaCha20Xor
+pub from StitchedSealDetached8x use stitched_seal_detached8x_body, stitched_seal_detached8x_code
+pub from StitchedSealDetached8xProof use implements_stitched_seal_detached8x
+from Prim.Native.Nat use ℕ
+from std.List use List
+
+pub from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, IsStreamXor, StreamModel, chacha20_block, is_chacha20_xor_of_stream,
+    is_stream_xor_append, keystream_byte, keystream_byte_shift, stream_byte
+pub from Rattle.chacha20_spec.specs.XChaCha20 use
+    IsXChaCha20Xor, hchacha20, xchacha20_subnonce
+
+abbrev pub stream_of_state : List ℕ → ℕ → List ℕ → ℕ → StreamModel
+stream_of_state key counter nonce ks_pos = record {
+  key = key;
+  counter = counter;
+  nonce = nonce;
+  ks_pos = ks_pos;
+}

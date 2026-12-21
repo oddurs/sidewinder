@@ -5,7 +5,78 @@
 
 use core::marker::Model;
 
-ghost { from native.List use get_or, take };
+ghost { from native.List use get_or, length, replicate, take };
+ghost { from std.List use List };
+ghost { from Prim.Native.Nat use ℕ };
+
+/// Zeroize a 32-byte secret buffer in place.
+#[inline(always)]
+pub fn zeroize_key32(buf: &mut [u8; 32])
+    ensures { buf.new ≡ replicate 32 0 }
+{
+    *buf = [0u8; 32];
+}
+
+/// Zeroize a 64-byte keystream block buffer in place.
+#[inline(always)]
+pub fn zeroize_block64(buf: &mut [u8; 64])
+    ensures { buf.new ≡ replicate 64 0 }
+{
+    *buf = [0u8; 64];
+}
+
+/// Linear (`!Copy`, `!Drop`) 256-bit secret key.
+///
+/// Without `Copy`, a `SecretKey` cannot be implicitly duplicated across stack frames; without
+/// `Drop`, it cannot go out of scope without calling [`SecretKey::zeroize`].
+pub struct SecretKey {
+    bytes: [u8; 32],
+    ghost valid: { length bytes ≡ 32 },
+}
+
+impl Model for SecretKey {
+    ghost Value = { List ℕ };
+    ghost SecretKey = { λ bytes. bytes };
+}
+
+impl SecretKey {
+    /// Move a 32-byte key into a linear `SecretKey` and provably wipe the caller's buffer.
+    #[inline(always)]
+    pub fn take(raw: &mut [u8; 32]) -> SecretKey
+        ensures moved { result ≡ raw.old }
+        ensures wiped { raw.new ≡ replicate 32 0 }
+    {
+        let bytes = *raw;
+        *raw = [0u8; 32];
+        SecretKey { bytes }
+    }
+
+    /// Construct a linear `SecretKey` from a 32-byte key reference.
+    #[inline(always)]
+    pub fn from_ref(raw: &[u8; 32]) -> SecretKey
+        ensures { result ≡ raw.now }
+    {
+        SecretKey { bytes: *raw }
+    }
+
+    /// Borrow the underlying 32-byte key slice.
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8; 32]
+        ensures { result.now ≡ self.now }
+    {
+        &self.bytes
+    }
+
+    /// Consume this linear `SecretKey` and return the zeroized 32-byte array.
+    #[inline(always)]
+    pub fn zeroize(mut self) -> [u8; 32]
+        ensures { result ≡ replicate 32 0 }
+    {
+        self.bytes = [0u8; 32];
+        let SecretKey { bytes } = self;
+        bytes
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct State {
@@ -321,9 +392,10 @@ pub fn xchacha20_subnonce(nonce: &[u8; 24]) -> [u8; 12]
 pub fn xchacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 24], data: &mut [u8])
     ensures { specs.IsXChaCha20Xor key.now counter nonce.now data.old data.new }
 {
-    let subkey = xchacha20_subkey(key, nonce);
+    let mut subkey = xchacha20_subkey(key, nonce);
     let subnonce = xchacha20_subnonce(nonce);
     chacha20_xor(&subkey, counter, &subnonce, data);
+    zeroize_key32(&mut subkey);
 }
 
 #[test]
@@ -370,6 +442,23 @@ fn test_rfc8439_vectors() {
     i = 0;
     while i < 200 {
         assert!(msg[i] == 0xa5);
+        i += 1;
+    }
+
+    // Linear SecretKey::take wipes caller buffer, borrows cleanly, and zeroize() wipes key bytes.
+    let mut raw_key = key;
+    let sk = SecretKey::take(&mut raw_key);
+    i = 0;
+    while i < 32 {
+        assert!(raw_key[i] == 0);
+        i += 1;
+    }
+    let blk_sk = chacha20_block(sk.as_bytes(), 1, &nonce);
+    assert!(blk_sk[0] == 0x10 && blk_sk[1] == 0xf1 && blk_sk[63] == 0x4e);
+    let wiped = sk.zeroize();
+    i = 0;
+    while i < 32 {
+        assert!(wiped[i] == 0);
         i += 1;
     }
 }

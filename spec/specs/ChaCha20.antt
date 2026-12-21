@@ -1,9 +1,15 @@
 -- RFC 8439 ChaCha20 specification.
 
-from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
-from native.List use drop, get_or, length, take
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_xor_cancel_right
+from native.Decide use dec_lt
+from native.List use
+    drop, drop-drop, drop-eq-get_or-cons, ext_get_or, get_elem?, get_elem?-eq-get_or,
+    get_elem?-eq-none, get_or, get_or-append, get_or-append_right, length, length-append, take,
+    take-add
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Path use ◌≡◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 -- ## 32-bit word arithmetic and little-endian encoding
 
@@ -213,3 +219,160 @@ IsChaCha20Xor key counter nonce input output =
     (length output ≡ length input)
     × ((i : ℕ) → i < length input
         → get_or output i 0 ≡ bit_xor (get_or input i 0) (keystream_byte key counter nonce i))
+
+-- Applying ChaCha20 XOR twice with the same `(key, counter, nonce)` recovers the original bytes.
+pub is_chacha20_xor_involutive : (key : List ℕ) (counter : ℕ) (nonce pt ct out : List ℕ)
+    → IsChaCha20Xor key counter nonce pt ct
+    → IsChaCha20Xor key counter nonce ct out
+    → out ≡ pt
+is_chacha20_xor_involutive key counter nonce pt ct out (len_ct, get_ct) (len_out, get_out) =
+    let len_eq : length out ≡ length pt = len_out ∙ len_ct in
+    ext_get_or 0 out pt len_eq (λ i hi.
+      let hi_pt : i < length pt = omega only (hi, len_eq) in
+      let hi_ct : i < length ct = omega only (hi, len_out) in
+      get_out i hi_ct
+      ∙ ap (λ b. bit_xor b (keystream_byte key counter nonce i)) (get_ct i hi_pt)
+      ∙ bit_xor_cancel_right (get_or pt i 0) (keystream_byte key counter nonce i))
+
+-- ## Arbitrary-chunk streaming ChaCha20 model and composition theorems
+
+pub record StreamModel : Type 0 where
+  pub key : List ℕ
+  pub counter : ℕ
+  pub nonce : List ℕ
+  pub ks_pos : ℕ
+
+abbrev pub stream_byte : StreamModel → ℕ → ℕ
+stream_byte st i = keystream_byte st.key st.counter st.nonce (st.ks_pos + i)
+
+abbrev pub IsStreamXor : StreamModel → List ℕ → List ℕ → StreamModel → Type 0
+IsStreamXor st_old input output st_new =
+    (length output ≡ length input)
+    × ((i : ℕ) → i < length input
+        → get_or output i 0 ≡ bit_xor (get_or input i 0) (stream_byte st_old i))
+    × ((j : ℕ) → stream_byte st_new j ≡ stream_byte st_old (length input + j))
+
+pub keystream_byte_shift : (key : List ℕ) (counter blocks rem : ℕ) (nonce : List ℕ)
+    → keystream_byte key ((counter + blocks) % 2 ^ 32) nonce rem
+      ≡ keystream_byte key counter nonce (64 * blocks + rem)
+keystream_byte_shift key counter blocks rem nonce =
+    let c_eq : ((counter + blocks) % 2 ^ 32 + rem / 64) % 2 ^ 32
+               ≡ (counter + (64 * blocks + rem) / 64) % 2 ^ 32 = omega in
+    let m_eq : rem % 64 ≡ (64 * blocks + rem) % 64 = omega in
+    λ t. get_or (chacha20_block key (c_eq t) nonce) (m_eq t) 0
+
+pub is_stream_xor_append : (s0 s1 s2 : StreamModel) (a a' b b' : List ℕ)
+    → IsStreamXor s0 a a' s1
+    → IsStreamXor s1 b b' s2
+    → IsStreamXor s0 (a ++ b) (a' ++ b') s2
+is_stream_xor_append s0 s1 s2 a a' b b' (la, ga, na) (lb, gb, nb) =
+    let hab = length-append a b in
+    ( length-append a' b' ∙ (λ t. la t + lb t) ∙ sym hab
+    , λ i hi.
+        elim (dec_lt i (length a)) [
+          | yes lt ↦
+              get_or-append a' b' 0 i (omega only (lt, la))
+              ∙ ga i lt
+              ∙ ap (λ x. bit_xor x (stream_byte s0 i)) (sym (get_or-append a b 0 i lt))
+          | no ge ↦
+              let hi_b : i - length a < length b = omega only (hi, hab, ge) in
+              let idx_eq : i - length a' ≡ i - length a = omega only la in
+              let pos_eq : length a + (i - length a) ≡ i = omega only ge in
+              let eq_b : get_or b (i - length a) 0 ≡ get_or (a ++ b) i 0 =
+                sym (get_or-append_right a b 0 i (omega only ge)) in
+              get_or-append_right a' b' 0 i (omega only (ge, la))
+              ∙ ap (λ k. get_or b' k 0) idx_eq
+              ∙ gb (i - length a) hi_b
+              ∙ (λ t. bit_xor (eq_b t) ((na (i - length a) ∙ ap (stream_byte s0) pos_eq) t))
+        ]
+    , λ j.
+        let assoc_len : length a + (length b + j) ≡ length (a ++ b) + j = omega only hab in
+        nb j ∙ na (length b + j) ∙ ap (stream_byte s0) assoc_len )
+
+pub is_chacha20_xor_of_stream :
+    (key : List ℕ) (counter : ℕ) (nonce pt ct : List ℕ) (s_end : StreamModel)
+    → IsStreamXor (record { key = key; counter = counter; nonce = nonce; ks_pos = 0 }) pt ct s_end
+    → IsChaCha20Xor key counter nonce pt ct
+is_chacha20_xor_of_stream key counter nonce pt ct _ (hlen, hbytes, _) =
+    ( hlen
+    , λ i hi.
+        let z : 0 + i ≡ i = omega in
+        hbytes i hi ∙ ap (λ p. bit_xor (get_or pt i 0) (keystream_byte key counter nonce p)) z )
+
+-- ## Byte-slice indexing and window lemmas
+
+pub elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
+elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
+
+take_cons_drop : (k : ℕ) (xs : List ℕ) (off : ℕ) → off < length xs
+    → take (suc k) (drop off xs) ≡ get_or xs off 0 ∷ take k (drop (off + 1) xs)
+take_cons_drop k xs off hlt =
+    let e : suc off ≡ off + 1 = omega in
+    ap (take (suc k)) (drop-eq-get_or-cons xs off 0 hlt)
+    ∙ ap (λ idx. get_or xs off 0 ∷ take k (drop idx xs)) e
+
+pub take4_drop : (xs : List ℕ) (off : ℕ) → off + 4 ≤ length xs
+    → take 4 (drop off xs)
+      ≡ [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0 ]
+take4_drop xs off hfit =
+    let e2 : (off + 1) + 1 ≡ off + 2 = omega in
+    let e3 : ((off + 1) + 1) + 1 ≡ off + 3 = omega in
+    take_cons_drop 3 xs off omega
+    ∙ ap (λ r. get_or xs off 0 ∷ r)
+        (take_cons_drop 2 xs (off + 1) omega
+         ∙ ap (λ r. get_or xs (off + 1) 0 ∷ r)
+             (take_cons_drop 1 xs ((off + 1) + 1) omega
+              ∙ ap (λ r. get_or xs ((off + 1) + 1) 0 ∷ r)
+                  (take_cons_drop 0 xs (((off + 1) + 1) + 1) omega)))
+    ∙ (λ t. [ get_or xs off 0, get_or xs (off + 1) 0,
+              get_or xs (e2 t) 0, get_or xs (e3 t) 0 ])
+
+pub take8_drop : (xs : List ℕ) (off : ℕ) → off + 8 ≤ length xs
+    → take 8 (drop off xs)
+      ≡ [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0,
+          get_or xs (off + 4) 0, get_or xs (off + 5) 0, get_or xs (off + 6) 0, get_or xs (off + 7) 0 ]
+take8_drop xs off hfit =
+    let e5 : (off + 4) + 1 ≡ off + 5 = omega in
+    let e6 : (off + 4) + 2 ≡ off + 6 = omega in
+    let e7 : (off + 4) + 3 ≡ off + 7 = omega in
+    take-add 4 4 (drop off xs)
+    ∙ ap (λ d. take 4 (drop off xs) ++ take 4 d) (drop-drop 4 off xs)
+    ∙ (λ t. take4_drop xs off omega t ++ take4_drop xs (off + 4) omega t)
+    ∙ (λ t. [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0,
+              get_or xs (off + 4) 0, get_or xs (e5 t) 0, get_or xs (e6 t) 0, get_or xs (e7 t) 0 ])
+
+pub take16_split : (xs : List ℕ) (off : ℕ)
+    → take 16 (drop off xs) ≡ take 8 (drop off xs) ++ take 8 (drop (off + 8) xs)
+take16_split xs off =
+    take-add 8 8 (drop off xs)
+    ∙ ap (λ d. take 8 (drop off xs) ++ take 8 d) (drop-drop 8 off xs)
+
+pub take16_prefix : (xs : List ℕ) → 16 ≤ length xs
+    → take 16 xs
+      ≡ [ get_or xs 0 0, get_or xs 1 0, get_or xs 2 0, get_or xs 3 0,
+          get_or xs 4 0, get_or xs 5 0, get_or xs 6 0, get_or xs 7 0,
+          get_or xs 8 0, get_or xs 9 0, get_or xs 10 0, get_or xs 11 0,
+          get_or xs 12 0, get_or xs 13 0, get_or xs 14 0, get_or xs 15 0 ]
+take16_prefix xs hfit =
+    take16_split xs 0
+    ∙ (λ t. take8_drop xs 0 omega t ++ take8_drop xs 8 omega t)
+
+pub take64_split : (xs : List ℕ) (off : ℕ)
+    → take 64 (drop off xs)
+      ≡ take 16 (drop off xs)
+        ++ (take 16 (drop (off + 16) xs)
+            ++ (take 16 (drop (off + 32) xs) ++ take 16 (drop (off + 48) xs)))
+take64_split xs off =
+    let d1 : drop 16 (drop off xs) ≡ drop (off + 16) xs = drop-drop 16 off xs in
+    let d2 : drop 16 (drop (off + 16) xs) ≡ drop (off + 32) xs =
+      drop-drop 16 (off + 16) xs ∙ ap (λ n. drop n xs) omega in
+    let d3 : drop 16 (drop (off + 32) xs) ≡ drop (off + 48) xs =
+      drop-drop 16 (off + 32) xs ∙ ap (λ n. drop n xs) omega in
+    take-add 16 48 (drop off xs)
+    ∙ ap (λ t. take 16 (drop off xs) ++ t)
+        (ap (take 48) d1
+         ∙ take-add 16 32 (drop (off + 16) xs)
+         ∙ ap (λ t. take 16 (drop (off + 16) xs) ++ t)
+             (ap (take 32) d2
+              ∙ take-add 16 16 (drop (off + 32) xs)
+              ∙ ap (λ t. take 16 (drop (off + 32) xs) ++ take 16 t) d3))

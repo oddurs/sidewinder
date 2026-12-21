@@ -8,6 +8,12 @@ from std.Path use ◌≡◌
 
 abbrev pub copy_slice {𝓁} : copy_slice-given {𝓁, _}
 copy_slice = record {
+  copy32 = λ now.
+      (length now.dst.old ≡ length now.args.src.now)
+      × (now.len ≡ length now.args.src.now)
+      × (now.i ≤ now.len)
+      × ((j : ℕ) → j < now.i → get_or now.dst.old j 0 ≡ get_or now.args.src.now j 0);
+  copy32-measure = λ now. now.len - now.i;
   copy = λ now.
       (length now.dst.old ≡ length now.args.src.now)
       × (now.len ≡ length now.args.src.now)
@@ -18,6 +24,12 @@ copy_slice = record {
 
 abbrev pub zeroize_slice {𝓁} : zeroize_slice-given {𝓁, _}
 zeroize_slice = record {
+  zero32 = λ now.
+      (length now.buf.old ≡ length now.args.buf.old)
+      × (now.len ≡ length now.args.buf.old)
+      × (now.i ≤ now.len)
+      × ((j : ℕ) → j < now.i → get_or now.buf.old j 0 ≡ 0);
+  zero32-measure = λ now. now.len - now.i;
   zero = λ now.
       (length now.buf.old ≡ length now.args.buf.old)
       × (now.len ≡ length now.args.buf.old)

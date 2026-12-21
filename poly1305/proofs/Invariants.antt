@@ -4,8 +4,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.chacha20_spec.specs.Poly1305 use POLY1305_P, eval3, poly1305_acc
 from Rattle.poly1305.crate.given use
-    ct_eq_16-given, poly1305_update_blocks-given, poly1305_update_blocks_4x-given,
-    poly1305_update_padded-given, poly1305_update_partial-given
+    buf_append-given, ct_eq_16-given, poly1305_update_blocks-given,
+    poly1305_update_blocks_4x-given, poly1305_update_padded-given, poly1305_update_partial-given
 from Rattle.poly1305.specs use LimbsValid, Vec5Loose, key4x_rp_eval, lane_eval5
 from native.List use get_or, length, take
 from std.Path use ◌≡◌
@@ -73,4 +73,15 @@ ct_eq_16 = record {
       × (now.diff ≡ 0 → (k : ℕ) → k < now.i → get_or now.args.a.now k 0 ≡ get_or now.args.b.now k 0)
       × (((k : ℕ) → k < now.i → get_or now.args.a.now k 0 ≡ get_or now.args.b.now k 0) → now.diff ≡ 0);
   eq-measure = λ now. 16 - now.i;
+}
+
+abbrev pub buf_append {𝓁} : buf_append-given {𝓁, _}
+buf_append = record {
+  append = λ now.
+      (length now.buf.old ≡ 16)
+      × (now.n ≡ length now.args.src.now)
+      × (now.j ≤ now.n)
+      × ((k : ℕ) → k < now.args.start → get_or now.buf.old k 0 ≡ get_or now.args.buf.old k 0)
+      × ((k : ℕ) → k < now.j → get_or now.buf.old (now.args.start + k) 0 ≡ get_or now.args.src.now k 0);
+  append-measure = λ now. now.n - now.j;
 }

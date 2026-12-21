@@ -1,10 +1,13 @@
 #![targets("x86_64-linux")]
 
 //! RFC 8439 & IETF XChaCha20 verification and throughput benchmark across ChaCha20 / XChaCha20
-//! (Scalar, Simd<u32, 8>, AVX2), radix-2^26 4-lane SIMD Poly1305, and AEAD_CHACHA20_POLY1305 /
-//! AEAD_XCHACHA20_POLY1305 (in-place and detached seal/open).
+//! (Scalar, Simd<u32, 8>, AVX2), radix-2^26 4-lane SIMD Poly1305, linear `!Copy` / `!Drop`
+//! `SecretKey`, `OneTimeMac`, and `ChaCha20Stream`, and AEAD_CHACHA20_POLY1305 /
+//! AEAD_XCHACHA20_POLY1305 (single-pass in-place and detached seal/open + 64B small packets).
 
-use chacha20_avx2::{chacha20_xor as avx2_xor, xchacha20_xor as avx2_xchacha_xor};
+use chacha20_avx2::{
+    ChaCha20Stream, SecretKey, chacha20_xor as avx2_xor, xchacha20_xor as avx2_xchacha_xor,
+};
 use chacha20_poly1305_aead::{
     compute_aead_tag, open_detached, open_in_place, poly1305_key_gen, seal_detached, seal_in_place,
     xchacha20_open_detached, xchacha20_open_in_place, xchacha20_seal_detached,
@@ -12,7 +15,7 @@ use chacha20_poly1305_aead::{
 };
 use chacha20_scalar::{chacha20_xor as scalar_xor, xchacha20_xor as scalar_xchacha_xor};
 use chacha20_simd8::{chacha20_xor as simd8_xor, xchacha20_xor as simd8_xchacha_xor};
-use poly1305::{ct_eq_16, poly1305_mac};
+use poly1305::{OneTimeMac, ct_eq_16, poly1305_mac};
 use std::time::Instant;
 
 #[unconfined]
@@ -200,6 +203,16 @@ fn bench_xchacha_aead(
     let seal_us = start_seal.elapsed().as_micros();
     print_rate("Rattle XChaCha20-Poly1305 seal", total_bytes, seal_us);
 
+    let start_seal_det = Instant::now();
+    i = 0;
+    while i < iters {
+        let tag = xchacha20_seal_detached(key, xnonce, aad, buf, out_buf);
+        sink ^= tag[0];
+        i += 1;
+    }
+    let seal_det_us = start_seal_det.elapsed().as_micros();
+    print_rate("Rattle XChaCha20-Poly1305 seal (detached)", total_bytes, seal_det_us);
+
     let det_tag = xchacha20_seal_detached(key, xnonce, aad, buf, ct_buf);
     let start_open_det = Instant::now();
     i = 0;
@@ -217,6 +230,42 @@ fn bench_xchacha_aead(
     let open_det_us = start_open_det.elapsed().as_micros();
     print_rate("Rattle XChaCha20-Poly1305 open (detached)", total_bytes, open_det_us);
 
+    sink
+}
+
+#[unconfined]
+fn bench_small_packets(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8]) -> u8 {
+    let mut pkt = [0x61u8; 64];
+    let mut ct = [0u8; 64];
+    let mut out = [0u8; 64];
+    let iters: usize = 262_144; // 16 MiB across 262,144 x 64-byte packets
+    let total_bytes = 64u128 * (iters as u128);
+    let mut sink: u8 = 0;
+
+    let start_seal = Instant::now();
+    let mut i: usize = 0;
+    while i < iters {
+        let tag = seal_in_place(key, nonce, aad, &mut pkt);
+        sink ^= tag[0];
+        i += 1;
+    }
+    let seal_us = start_seal.elapsed().as_micros();
+    print_rate("Rattle AEAD 64B packet seal", total_bytes, seal_us);
+
+    let tag_det = seal_detached(key, nonce, aad, &pkt, &mut ct);
+    let start_open = Instant::now();
+    i = 0;
+    while i < iters {
+        let ok = open_detached(key, nonce, aad, &ct, &tag_det, &mut out);
+        if !ok {
+            println!("64B open_detached failed");
+            return sink;
+        }
+        sink ^= out[0];
+        i += 1;
+    }
+    let open_us = start_open.elapsed().as_micros();
+    print_rate("Rattle AEAD 64B packet open", total_bytes, open_us);
     sink
 }
 
@@ -369,9 +418,69 @@ fn main() {
         }
         check += 1;
     }
-    println!("All ChaCha20/XChaCha20 tiers and AEAD round-trip checks passed.");
 
-    // Benchmark 200 MiB (200 x 1 MiB) per tier.
+    // Cross-check linear `!Copy` / `!Drop` SecretKey, OneTimeMac, and ChaCha20Stream across prime splits.
+    let mut raw_sk = key;
+    let sk = SecretKey::take(&mut raw_sk);
+    if raw_sk[0] != 0 || raw_sk[31] != 0 {
+        let _ = sk.zeroize();
+        println!("SECRETKEY TAKE FAILED TO ZEROIZE");
+        return;
+    }
+    let mut stream_buf = [0u8; 1599];
+    idx = 0;
+    while idx < 1599 {
+        stream_buf[idx] = ((idx * 73 + 19) & 0xff) as u8;
+        idx += 1;
+    }
+    let mut stream = ChaCha20Stream::new(&sk, 0xffff_fff9, &nonce);
+    stream.xor(&mut stream_buf[0..1]);
+    stream.xor(&mut stream_buf[1..63]);
+    stream.xor(&mut stream_buf[63..64]);
+    stream.xor(&mut stream_buf[64..65]);
+    stream.xor(&mut []);
+    stream.xor(&mut stream_buf[65..580]);
+    stream.xor(&mut stream_buf[580..1200]);
+    stream.xor(&mut stream_buf[1200..1599]);
+    let (wk, wks) = stream.zeroize();
+    let sk_wiped = sk.zeroize();
+    if wk[0] != 0 || wks[0] != 0 || sk_wiped[0] != 0 {
+        println!("STREAM ZEROIZE FAILED");
+        return;
+    }
+    check = 0;
+    while check < 1599 {
+        if stream_buf[check] != a[check] {
+            println!("CHACHA20STREAM MISMATCH at byte {}", check);
+            return;
+        }
+        check += 1;
+    }
+
+    let mut otk_raw = poly1305_key_gen(&key, &nonce);
+    let one_shot_mac = poly1305_mac(&otk_raw, &a);
+    let mut mac = OneTimeMac::take_key(&mut otk_raw);
+    if otk_raw[0] != 0 || otk_raw[31] != 0 {
+        let _ = mac.finalize();
+        println!("ONETIMEMAC TAKE_KEY FAILED TO ZEROIZE");
+        return;
+    }
+    mac.update(&a[0..1]);
+    mac.update(&a[1..4]);
+    mac.update(&a[4..19]);
+    mac.update(&[]);
+    mac.update(&a[19..35]);
+    mac.update(&a[35..52]);
+    mac.update(&a[52..181]);
+    mac.update(&a[181..1599]);
+    let streamed_mac = mac.finalize();
+    if !ct_eq_16(&one_shot_mac, &streamed_mac) {
+        println!("ONETIMEMAC STREAM MISMATCH");
+        return;
+    }
+    println!("All ChaCha20/XChaCha20 tiers, linear streaming primitives, and AEAD checks passed.");
+
+    // Benchmark 200 MiB (200 x 1 MiB) per tier + 64B small-packet AEAD.
     let mut buf = Vec::new();
     let mut ct_buf = Vec::new();
     let mut out_buf = Vec::new();
@@ -388,5 +497,6 @@ fn main() {
     let s1 = bench_poly1305(&key, &buf, 200);
     let s2 = bench_aead(&key, &nonce, &aad, &mut buf, &mut ct_buf, &mut out_buf, 200);
     let s3 = bench_xchacha_aead(&key, &xnonce, &aad, &mut buf, &mut ct_buf, &mut out_buf, 200);
-    println!("Benchmark sink: {}", s1 ^ s2 ^ s3);
+    let s4 = bench_small_packets(&key, &nonce, &aad);
+    println!("Benchmark sink: {}", s1 ^ s2 ^ s3 ^ s4);
 }

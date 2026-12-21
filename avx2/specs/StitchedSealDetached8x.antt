@@ -1,0 +1,120 @@
+-- Hand-tuned AVX2 ("x86-64-v3") stitched 8-block vertical ChaCha20 encrypt + radix-2^64 mulx/adc
+-- Poly1305 authenticate kernel (`chacha20_poly1305_seal_detached_avx2_8x`) for single-pass
+-- out-of-place detached AEAD encryption.
+--
+-- Processes `len` bytes (any multiple of 512, including 0) from immutable `pt` into mutable `out`:
+--   1. If `len == 0`, jumps straight to `canon_r64_code`, writes the canonical residue of
+--      `poly[0..3]` back, wipes all stack secrets and `ymm0..ymm15`, and returns without touching
+--      `pt` or `out`.
+--   2. Encrypts chunk 0 (`pt[0..512]` -> `out[0..512]`) by jumping into the shared
+--      `lbld_pure_round` loop with `r10 = 10` followed by `store_512_open_code`.
+--   3. For each subsequent 512-byte chunk (`pt[off..off+512]` -> `out[off..off+512]`), runs
+--      ChaCha20 double-rounds 1..8 on the 256-bit SIMD pipes while simultaneously authenticating
+--      the L1-resident ciphertext of the previous chunk `out[off-512..off]` (32 x 16-byte Poly1305
+--      blocks, 4 per double-round) on the integer ALU/MUL pipes, followed by ChaCha20
+--      double-rounds 9..10 (`lbld_pure_round` with `r10 = 2`) and `store_512_open_code`.
+--   4. Authenticates the final 512-byte ciphertext chunk `out[len-512..len]`, writes canonical
+--      radix-2^64 limbs `(h0, h1, h2)` back to `poly[0..3]`, and wipes stack secrets + `ymm0..ymm15`.
+--
+-- Shares 100% of its 848-byte stack layout, prologue (`prologue_open_code`), out-of-place 512-byte
+-- transpose-XOR-store (`store_512_open_code`), and zeroizing epilogue (`restore_open_code`) with
+-- `StitchedOpen8x`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.chacha20_avx2.specs.Kernel8x use double_round_8x_code, load_state_8x_code
+from Rattle.chacha20_avx2.specs.Stitched8x use
+    canon_r64_code, poly16_code, stitched_double_round_8x_code
+from Rattle.chacha20_avx2.specs.StitchedOpen8x use
+    prologue_open_code, restore_open_code, store_512_open_code
+from RattleAssembly.Body use Body
+from RattleAssembly.Encoding use assemble, can_encode_all
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    add, at, cmp, dec, imm, jae, jmp, jnz, label, machine_code, mov, r10, r11, r9, rax, rsi, sub
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use refl, ◌≡◌
+
+abbrev pub lbld_outer : ℕ
+lbld_outer = 0
+
+abbrev pub lbld_stitch_round : ℕ
+lbld_stitch_round = 1
+
+abbrev pub lbld_pure_round : ℕ
+lbld_pure_round = 2
+
+abbrev pub lbld_tail_poly : ℕ
+lbld_tail_poly = 3
+
+abbrev pub lbld_tail_loop : ℕ
+lbld_tail_loop = 4
+
+abbrev pub lbld_canon : ℕ
+lbld_canon = 5
+
+abbrev pub epilogue_seal_detached_code : List Instruction
+epilogue_seal_detached_code =
+    [ label lbld_tail_poly
+    , mov r11 (at rsi 768)
+    , add r11 r9
+    , sub r11 (imm 512)
+    , mov r10 (imm 32)
+    , label lbld_tail_loop
+    ]
+    ++ poly16_code 0
+    ++ [ add r11 (imm 16)
+       , dec r10
+       , jnz lbld_tail_loop
+       , label lbld_canon
+       ]
+    ++ canon_r64_code
+    ++ restore_open_code
+
+abbrev pub stitched_seal_detached8x_code : List Instruction
+stitched_seal_detached8x_code =
+    prologue_open_code
+    ++ [ mov rax (at rsi 728)
+       , cmp r9 rax
+       , jae lbld_canon
+       ]
+    ++ load_state_8x_code
+    ++ [ mov r10 (imm 10)
+       , jmp lbld_pure_round
+       , label lbld_outer
+       , mov rax (at rsi 728)
+       , cmp r9 rax
+       , jae lbld_tail_poly
+       ]
+    ++ load_state_8x_code
+    ++ [ mov r11 (at rsi 768)
+       , add r11 r9
+       , sub r11 (imm 512)
+       , mov r10 (imm 8)
+       , label lbld_stitch_round
+       ]
+    ++ stitched_double_round_8x_code
+    ++ [ add r11 (imm 64)
+       , dec r10
+       , jnz lbld_stitch_round
+       , mov r10 (imm 2)
+       , label lbld_pure_round
+       ]
+    ++ double_round_8x_code
+    ++ [ dec r10
+       , jnz lbld_pure_round
+       ]
+    ++ store_512_open_code
+    ++ [ jmp lbld_outer ]
+    ++ epilogue_seal_detached_code
+
+abbrev pub stitched_seal_detached8x_body : Body
+stitched_seal_detached8x_body = machine_code stitched_seal_detached8x_code
+
+pub stitched_seal_detached8x_encodes :
+    can_encode_all false stitched_seal_detached8x_code stitched_seal_detached8x_code ≡ true
+stitched_seal_detached8x_encodes = refl
+
+abbrev pub stitched_seal_detached8x_bytes : Option (List ℕ)
+stitched_seal_detached8x_bytes = assemble false stitched_seal_detached8x_code

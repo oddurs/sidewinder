@@ -3,6 +3,7 @@
 -- whose length is a multiple of 384, with zero out-of-bounds accesses and preserved callee-saved registers.
 
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel use wipe_ymm16_code
 from Rattle.chacha20_avx2.specs.Kernel6x use
     double_round_6x_code, kernel6x_body, kernel6x_code, lbl6_done, lbl6_outer, lbl6_round,
     load_row0_14_code, load_row3_and_step2_code
@@ -81,9 +82,11 @@ fin_tail_code =
     , add r9 (imm 384)
     , jmp lbl6_outer
     , label lbl6_done
-    , vzeroupper
-    , ret
     ]
+    ++ wipe_ymm16_code
+    ++ [ vzeroupper
+       , ret
+       ]
 
 abbrev fin_xorC_code : List Instruction
 fin_xorC_code = pair_store_code 256 8 9 10 11 ++ fin_tail_code

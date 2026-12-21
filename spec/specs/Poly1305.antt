@@ -1,16 +1,16 @@
 -- RFC 8439 §2.5 - §2.6 Poly1305 specification and radix-2^44 modular reduction lemmas.
 
-from Prim.Native.Nat use bit_and, bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, bit_or, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_spec.specs.ChaCha20 use
-    chacha20_block, little_endian, of_little_endian
+    chacha20_block, little_endian, of_little_endian, take16_split
 from native.Bits use
     bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero,
     zero-bit_or
-from native.List use drop, length, replicate, take
+from native.List use drop, length, length-drop, length-take, replicate, take
 from native.Nat use
     add-mod, add-mul, add_assoc, mod-eq_of_lt, mod-mod, mod-mul-mod, mul-add, mul-add-mod_self_left,
     mul_assoc, mul_comm, mul_left_comm, pow-add
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -104,6 +104,32 @@ pub poly1305_block_val_eq : (blk : List ℕ)
 poly1305_block_val_eq blk =
     of_little_endian_append blk [ 1 ]
     ∙ omega
+
+pub of_le_take16_halves : (xs : List ℕ) (off : ℕ) → off + 16 ≤ length xs
+    → of_little_endian (take 8 (drop off xs))
+      + 2 ^ 64 * of_little_endian (take 8 (drop (off + 8) xs))
+      ≡ of_little_endian (take 16 (drop off xs))
+of_le_take16_halves xs off hfit =
+    let a = take 8 (drop off xs) in
+    let b = take 8 (drop (off + 8) xs) in
+    let ha : length a ≡ 8 =
+      length-take 8 (drop off xs) ∙ ap (λ d. min 8 d) (length-drop off xs) ∙ omega only hfit in
+    ap (λ c. of_little_endian a + c * of_little_endian b) (sym (ap (λ n. 2 ^ (8 * n)) ha))
+    ∙ sym (of_little_endian_append a b)
+    ∙ ap of_little_endian (sym (take16_split xs off))
+
+pub pad16_empty_of_mod16 : (xs : List ℕ) → length xs % 16 ≡ 0 → pad16 xs ≡ []
+unfolding replicate
+pad16_empty_of_mod16 xs hm =
+    let e : pad16_len (length xs) ≡ 0 = omega only hm in
+    ap (λ n. replicate n 0) e
+
+pub pad16_of_drop : (xs : List ℕ) (k : ℕ) → k ≤ length xs → k % 16 ≡ 0
+    → pad16 xs ≡ pad16 (drop k xs)
+pad16_of_drop xs k hle hm =
+    let hd : length (drop k xs) ≡ length xs - k = length-drop k xs in
+    let e : pad16_len (length xs) ≡ pad16_len (length (drop k xs)) = omega only (hd, hle, hm) in
+    ap (λ n. replicate n 0) e
 
 pub poly1305_step_mod : (r a1 a2 : ℕ) (blk : List ℕ)
     → a1 % POLY1305_P ≡ a2 % POLY1305_P
@@ -730,3 +756,41 @@ poly1305_r64_fold_mod d0 d1 d2 =
     let f = d0 + 5 * q + 2 ^ 64 * d1 + 2 ^ 128 * r2 in
     let exact : eval_r64 d0 d1 d2 ≡ POLY1305_P * q + f = omega only in
     sym (ap (λ x. x % POLY1305_P) exact ∙ mul-add-mod_self_left POLY1305_P q f)
+
+-- ## 7. Arbitrary-chunk linear streaming Poly1305 model and composition theorems
+
+pub record MacModel : Type 0 where
+  pub r : ℕ
+  pub s : ℕ
+  pub acc : ℕ
+  pub pending : List ℕ
+
+abbrev pub mac_eval : MacModel → List ℕ → ℕ
+mac_eval m rest = poly1305_acc m.r m.acc (m.pending ++ rest)
+
+abbrev pub IsMacUpdate : MacModel → List ℕ → MacModel → Type 0
+IsMacUpdate m_old chunk m_new =
+    (m_new.r ≡ m_old.r)
+    × (m_new.s ≡ m_old.s)
+    × ((rest : List ℕ) → mac_eval m_new rest ≡ mac_eval m_old (chunk ++ rest))
+
+pub is_mac_update_append : (m0 m1 m2 : MacModel) (a b : List ℕ)
+    → IsMacUpdate m0 a m1
+    → IsMacUpdate m1 b m2
+    → IsMacUpdate m0 (a ++ b) m2
+is_mac_update_append m0 m1 m2 a b (r1, s1, e1) (r2, s2, e2) =
+    ( r2 ∙ r1
+    , s2 ∙ s1
+    , λ rest.
+        e2 rest
+        ∙ e1 (b ++ rest)
+        ∙ ap (poly1305_acc m0.r m0.acc)
+            (ap (λ t. m0.pending ++ t) (sym (append_assoc a b rest))) )
+
+pub mac_finalize_eq_poly1305_mac : (key msg : List ℕ) (m_end : MacModel)
+    → IsMacUpdate (record { r = clamp_r key; s = read_s key; acc = 0; pending = [] }) msg m_end
+    → poly1305_finish (mac_eval m_end []) m_end.s ≡ poly1305_mac key msg
+mac_finalize_eq_poly1305_mac key msg m_end (_, s_eq, ev_eq) =
+    let acc_eq : mac_eval m_end [] ≡ poly1305_acc (clamp_r key) 0 msg =
+      ev_eq [] ∙ ap (poly1305_acc (clamp_r key) 0) (append-nil msg) in
+    λ t. poly1305_finish (acc_eq t) (s_eq t)
