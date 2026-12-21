@@ -1,13 +1,14 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Formally verified RFC 8439 §2.8 AEAD_CHACHA20_POLY1305.
+//! Formally verified RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 (in-place and detached out-of-place).
 //!
 //! Combines:
-//! - verified stitched 8-block AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305 (`seal_in_place` bulk path),
+//! - verified stitched 8-block AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305 seal and open kernels,
 //! - verified AVX2 ChaCha20 encryption (`chacha20_avx2::chacha20_xor`),
 //! - verified 4-lane SIMD / streaming radix-2^44 Poly1305 (`poly1305`), and
-//! - branch-free 16-byte tag verification (`poly1305::ct_eq_16`) with zero heap allocations.
+//! - branch-free 16-byte tag verification (`poly1305::ct_eq_16`) with explicit output zeroization on
+//!   detached tag mismatch and zero heap allocations.
 
 use chacha20_avx2::{chacha20_xor, chacha20_xor_avx2_8x};
 use chacha20_scalar::chacha20_block_words;
@@ -16,11 +17,51 @@ use poly1305::{
     poly1305_update_blocks, poly1305_update_padded,
 };
 
-ghost { from native.List use get_or, length };
+ghost { from native.List use get_or, length, replicate };
 ghost { from std.List use ◌++◌ };
 
+#[inline(always)]
+fn copy_slice(src: &[u8], dst: &mut [u8])
+    requires { length dst.old ≡ length src.now }
+    ensures { dst.new ≡ src.now }
+{
+    let len = src.len();
+    let mut i: usize = 0;
+    'copy: while i < len {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn zeroize_slice(buf: &mut [u8])
+    ensures { buf.new ≡ replicate (length buf.old) 0 }
+{
+    let len = buf.len();
+    let mut i: usize = 0;
+    'zero: while i < len {
+        buf[i] = 0;
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn xor_copy_slice(
+    key: &[u8; 32],
+    counter: u32,
+    nonce: &[u8; 12],
+    src: &[u8],
+    dst: &mut [u8],
+)
+    requires { length dst.old ≡ length src.now }
+    ensures { specs.IsChaCha20Xor key.now counter nonce.now src.now dst.new }
+{
+    copy_slice(src, dst);
+    chacha20_xor(key, counter, nonce, dst);
+}
+
 /// Verified stitched 8-block (512-byte) vertical AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305
-/// kernel. Encrypts `data` in place with ChaCha20 starting at `counter`, absorbs all ciphertext
+/// seal kernel. Encrypts `data` in place with ChaCha20 starting at `counter`, absorbs all ciphertext
 /// blocks into the Poly1305 accumulator in `poly[0..3]`, and writes the unique canonical residue
 /// mod `2^130 - 5` back to `poly[0..3]` while preserving `poly[3..6]`.
 pub asm fn chacha20_poly1305_seal_avx2_8x(
@@ -79,6 +120,86 @@ pub asm fn chacha20_poly1305_seal_avx2_8x(
         pad: 0,
     };
     poly1305_update_blocks(&mut st, data);
+
+    let g0_raw = st.h0 + 5;
+    let g0 = g0_raw & 0x0000_0fff_ffff_ffffu64;
+    let g1_raw = st.h1 + (g0_raw >> 44);
+    let g1 = g1_raw & 0x0000_0fff_ffff_ffffu64;
+    let g2 = st.h2 + (g1_raw >> 44);
+    let carry = g2 >> 42;
+    let mask = 0u64.wrapping_sub(carry);
+    let nmask = !mask;
+    let f0 = (st.h0 & nmask) | (g0 & mask);
+    let f1 = (st.h1 & nmask) | (g1 & mask);
+    let f2 = (st.h2 & nmask) | ((g2 & 0x0000_03ff_ffff_ffffu64) & mask);
+
+    poly[0] = f0 + ((f1 & 0x000f_ffffu64) << 44);
+    poly[1] = (f1 >> 20) + ((f2 & 0x00ff_ffff_ffffu64) << 24);
+    poly[2] = f2 >> 40;
+}
+
+/// Verified stitched 8-block (512-byte) vertical AVX2 ChaCha20 decrypt + radix-2^64 `mulx`/`adc`
+/// Poly1305 authenticate kernel. Reads immutable ciphertext `ct` (any multiple of 512 bytes,
+/// including 0), writes decrypted candidate bytes to `out`, absorbs all ciphertext blocks into
+/// `poly[0..3]`, and writes the unique canonical residue mod `2^130 - 5` back to `poly[0..3]`.
+pub asm fn chacha20_poly1305_open_avx2_8x(
+    key: &[u8; 32],
+    counter: u32,
+    nonce: &[u8; 12],
+    ct: &[u8],
+    out: &mut [u8],
+    poly: &mut [u64; 6],
+)
+    requires {
+        (length ct.now % 512 ≡ 0)
+        × (length out.old ≡ length ct.now)
+        × (get_or poly.old 2 0 ≤ 4)
+        × (get_or poly.old 3 0 < 2 ^ 60)
+        × (get_or poly.old 4 0 < 2 ^ 60)
+        × (get_or poly.old 4 0 % 4 ≡ 0)
+        × (get_or poly.old 5 0 ≡ get_or poly.old 4 0 + get_or poly.old 4 0 / 4)
+    }
+    ensures {
+        specs.IsStitchedOpen8x key.now counter nonce.now ct.now out.old poly.old out.new poly.new
+    }
+    for "x86-64-v3" { specs.stitched_open8x_body }
+{
+    copy_slice(ct, out);
+    chacha20_xor_avx2_8x(key, counter, nonce, out);
+
+    let r0_64 = poly[3];
+    let r1_64 = poly[4];
+    let r = (r0_64 as u128) + ((r1_64 as u128) << 64);
+    let r0 = (r & 0x0000_0fff_ffff_ffffu128) as u64;
+    let r1 = ((r >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
+    let r2 = (r >> 88) as u64;
+
+    let h0_64 = poly[0];
+    let h1_64 = poly[1];
+    let h2_64 = poly[2];
+    let h_lo = (h0_64 as u128) + ((h1_64 as u128) << 64);
+    let a0 = (h_lo & 0x0000_0fff_ffff_ffffu128) as u64;
+    let a1 = ((h_lo >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
+    let a2 = ((h_lo >> 88) as u64) + (h2_64 << 40);
+    let c2 = a2 >> 42;
+    let b0 = a0 + c2 * 5;
+    let h0 = b0 & 0x0000_0fff_ffff_ffffu64;
+    let b1 = a1 + (b0 >> 44);
+    let h1 = b1 & 0x0000_0fff_ffff_ffffu64;
+    let h2 = (a2 & 0x0000_03ff_ffff_ffffu64) + (b1 >> 44);
+
+    let mut st = Poly1305 {
+        h0,
+        h1,
+        h2,
+        r0,
+        r1,
+        r2,
+        s1: r1 * 20,
+        s2: r2 * 20,
+        pad: 0,
+    };
+    poly1305_update_blocks(&mut st, ct);
 
     let g0_raw = st.h0 + 5;
     let g0 = g0_raw & 0x0000_0fff_ffff_ffffu64;
@@ -230,6 +351,85 @@ pub fn open_in_place(
     }
 }
 
+/// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 detached out-of-place authenticated encryption.
+/// Reads immutable `pt`, writes ciphertext to `out`, and returns the 16-byte authentication tag.
+pub fn seal_detached(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    pt: &[u8],
+    out: &mut [u8],
+) -> [u8; 16]
+    requires { length out.old ≡ length pt.now }
+    ensures { specs.IsAeadSeal key.now nonce.now aad.now pt.now out.new result }
+{
+    copy_slice(pt, out);
+    seal_in_place(key, nonce, aad, out)
+}
+
+/// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 detached out-of-place verify-and-decrypt.
+/// Authenticates immutable `ct` and decrypts into `out` in a single stitched AVX2 pass on
+/// 512-byte bulk chunks. Verifies `tag` in constant time; on mismatch explicitly zeroes every
+/// byte of `out` (`out.new ≡ replicate (length ct.now) 0`) and returns `false`.
+pub fn open_detached(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    out: &mut [u8],
+) -> bool
+    requires { length out.old ≡ length ct.now }
+    ensures { specs.IsAeadOpenDetached key.now nonce.now aad.now ct.now tag.now out.new result }
+{
+    let otk = poly1305_key_gen(key, nonce);
+    let len = ct.len();
+    let bulk = len - (len % 512);
+    let mut st = poly1305_init(&otk);
+    poly1305_update_padded(&mut st, aad);
+
+    let r0_64 = u64::from_le_bytes([
+        otk[0], otk[1], otk[2], otk[3], otk[4], otk[5], otk[6], otk[7],
+    ]) & 0x0fff_fffc_0fff_ffffu64;
+    let r1_64 = u64::from_le_bytes([
+        otk[8], otk[9], otk[10], otk[11], otk[12], otk[13], otk[14], otk[15],
+    ]) & 0x0fff_fffc_0fff_fffcu64;
+    let s1_64 = r1_64 + (r1_64 >> 2);
+
+    let h0_64 = st.h0 + ((st.h1 & 0x000f_ffffu64) << 44);
+    let h1_64 = (st.h1 >> 20) + ((st.h2 & 0x00ff_ffff_ffffu64) << 24);
+    let h2_64 = st.h2 >> 40;
+
+    let mut poly: [u64; 6] = [h0_64, h1_64, h2_64, r0_64, r1_64, s1_64];
+    chacha20_poly1305_open_avx2_8x(key, 1, nonce, &ct[0..bulk], &mut out[0..bulk], &mut poly);
+
+    let p0 = poly[0];
+    let p1 = poly[1];
+    let p2 = poly[2];
+    st.h0 = p0 & 0x0000_0fff_ffff_ffffu64;
+    st.h1 = (p0 >> 44) + ((p1 & 0x00ff_ffffu64) << 20);
+    st.h2 = (p1 >> 24) + (p2 << 40);
+
+    if bulk < len {
+        let blocks_done = ((bulk / 64) & 0xffff_ffff) as u32;
+        xor_copy_slice(
+            key,
+            1u32.wrapping_add(blocks_done),
+            nonce,
+            &ct[bulk..len],
+            &mut out[bulk..len],
+        );
+        poly1305_update_padded(&mut st, &ct[bulk..len]);
+    }
+    let expected = finalize_aead_tag(st, aad.len(), len);
+    if ct_eq_16(tag, &expected) {
+        true
+    } else {
+        zeroize_slice(out);
+        false
+    }
+}
+
 #[test]
 #[partial]
 fn test_aead_rfc8439_sunscreen_and_forgery() {
@@ -286,110 +486,170 @@ fn test_aead_rfc8439_sunscreen_and_forgery() {
         0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
     ];
 
-    // 1. RFC 8439 §2.8.2 seal check.
+    // 1. RFC 8439 §2.8.2 seal check (in-place and detached).
     let mut buf = pt;
     let tag = seal_in_place(&key, &nonce, &aad, &mut buf);
+    let mut det_ct = [0xffu8; 114];
+    let det_tag = seal_detached(&key, &nonce, &aad, &pt, &mut det_ct);
     let mut i: usize = 0;
     while i < 114 {
         assert!(buf[i] == expected_ct[i]);
+        assert!(det_ct[i] == expected_ct[i]);
         i += 1;
     }
     assert!(ct_eq_16(&tag, &expected_tag));
+    assert!(ct_eq_16(&det_tag, &expected_tag));
 
-    // 2. Tag tamper must reject and leave ciphertext untouched.
+    // 2. Tag tamper must reject: in-place preserves ciphertext; detached zeroes `out` and preserves `ct`.
     let mut bad_tag = tag;
     bad_tag[15] ^= 1;
     assert!(!open_in_place(&key, &nonce, &aad, &mut buf, &bad_tag));
+    let mut det_out = [0xa5u8; 114];
+    assert!(!open_detached(&key, &nonce, &aad, &det_ct, &bad_tag, &mut det_out));
     i = 0;
     while i < 114 {
         assert!(buf[i] == expected_ct[i]);
+        assert!(det_ct[i] == expected_ct[i]);
+        assert!(det_out[i] == 0);
         i += 1;
     }
 
-    // 3. AAD tamper must reject and leave ciphertext untouched.
+    // 3. AAD tamper must reject; detached zeroes `out`.
     let mut bad_aad = aad;
     bad_aad[0] ^= 1;
     assert!(!open_in_place(&key, &nonce, &bad_aad, &mut buf, &tag));
+    det_out = [0x5au8; 114];
+    assert!(!open_detached(&key, &nonce, &bad_aad, &det_ct, &tag, &mut det_out));
     i = 0;
     while i < 114 {
         assert!(buf[i] == expected_ct[i]);
+        assert!(det_out[i] == 0);
         i += 1;
     }
 
-    // 4. Ciphertext tamper must reject and leave buffer untouched.
+    // 4. Ciphertext tamper must reject; detached zeroes `out`.
     buf[57] ^= 0x80;
     let tampered = buf;
     assert!(!open_in_place(&key, &nonce, &aad, &mut buf, &tag));
+    det_out = [0x77u8; 114];
+    assert!(!open_detached(&key, &nonce, &aad, &tampered, &tag, &mut det_out));
     i = 0;
     while i < 114 {
         assert!(buf[i] == tampered[i]);
+        assert!(det_out[i] == 0);
         i += 1;
     }
     buf[57] ^= 0x80;
 
-    // 5. Valid open recovers original plaintext.
+    // 5. Valid open (in-place and detached) recovers original plaintext.
     assert!(open_in_place(&key, &nonce, &aad, &mut buf, &tag));
+    assert!(open_detached(&key, &nonce, &aad, &det_ct, &tag, &mut det_out));
     i = 0;
     while i < 114 {
         assert!(buf[i] == pt[i]);
+        assert!(det_out[i] == pt[i]);
         i += 1;
     }
 
-    // 6. Empty plaintext + empty AAD round-trip.
+    // 6. Empty plaintext + empty AAD round-trip (in-place and detached).
     let mut empty: [u8; 0] = [];
     let empty_tag = seal_in_place(&key, &nonce, &[], &mut empty);
     assert!(open_in_place(&key, &nonce, &[], &mut empty, &empty_tag));
+    let mut empty_out: [u8; 0] = [];
+    let empty_det_tag = seal_detached(&key, &nonce, &[], &[], &mut empty_out);
+    assert!(ct_eq_16(&empty_tag, &empty_det_tag));
+    assert!(open_detached(&key, &nonce, &[], &[], &empty_det_tag, &mut empty_out));
 
-    // 7. Exact single stitched chunk (512 B, 0 outer stitched iterations).
+    // 7. Exact single stitched chunk (512 B) + forgery zeroization on stitched bulk path.
     let mut b512 = [0x55u8; 512];
     let tag512 = seal_in_place(&key, &nonce, &aad, &mut b512);
+    let mut out512 = [0xccu8; 512];
+    let mut bad512 = tag512;
+    bad512[0] ^= 1;
+    assert!(!open_detached(&key, &nonce, &aad, &b512, &bad512, &mut out512));
+    i = 0;
+    while i < 512 {
+        assert!(out512[i] == 0);
+        i += 1;
+    }
+    assert!(open_detached(&key, &nonce, &aad, &b512, &tag512, &mut out512));
     assert!(open_in_place(&key, &nonce, &aad, &mut b512, &tag512));
     i = 0;
     while i < 512 {
         assert!(b512[i] == 0x55);
+        assert!(out512[i] == 0x55);
         i += 1;
     }
 
-    // 8. Exact two stitched chunks (1024 B, 1 outer stitched iteration).
+    // 8. Exact two stitched chunks (1024 B).
     let mut b1024 = [0xa5u8; 1024];
     let tag1024 = seal_in_place(&key, &nonce, &aad, &mut b1024);
+    let mut out1024 = [0u8; 1024];
+    assert!(open_detached(&key, &nonce, &aad, &b1024, &tag1024, &mut out1024));
     assert!(open_in_place(&key, &nonce, &aad, &mut b1024, &tag1024));
     i = 0;
     while i < 1024 {
         assert!(b1024[i] == 0xa5);
+        assert!(out1024[i] == 0xa5);
         i += 1;
     }
 
-    // 9. Multi-tier stitched bulk + remainder (1599 B = 3x512 stitched + 63 B tail) with 16B-aligned AAD.
+    // 9. Multi-tier stitched bulk + remainder (1599 B = 3x512 stitched + 63 B tail) + forgery zeroization.
     let aligned_aad = [0xaau8; 32];
     let mut big = [0x3cu8; 1599];
-    let big_tag = seal_in_place(&key, &nonce, &aligned_aad, &mut big);
-    assert!(open_in_place(&key, &nonce, &aligned_aad, &mut big, &big_tag));
+    let mut big_ct = [0u8; 1599];
+    let big_tag = seal_detached(&key, &nonce, &aligned_aad, &big, &mut big_ct);
+    let mut big_bad = big_tag;
+    big_bad[7] ^= 0x40;
+    let mut big_out = [0xeeu8; 1599];
+    assert!(!open_detached(&key, &nonce, &aligned_aad, &big_ct, &big_bad, &mut big_out));
+    i = 0;
+    while i < 1599 {
+        assert!(big_out[i] == 0);
+        i += 1;
+    }
+    assert!(open_detached(&key, &nonce, &aligned_aad, &big_ct, &big_tag, &mut big_out));
+    let big_tag2 = seal_in_place(&key, &nonce, &aligned_aad, &mut big);
+    assert!(ct_eq_16(&big_tag, &big_tag2));
+    assert!(open_in_place(&key, &nonce, &aligned_aad, &mut big, &big_tag2));
     i = 0;
     while i < 1599 {
         assert!(big[i] == 0x3c);
+        assert!(big_out[i] == 0x3c);
         i += 1;
     }
 
-    // 10. Large exact multiple of 512 (16384 B) and large unaligned tail (20000 B) + forgery check.
+    // 10. Large exact multiple of 512 (16384 B) and large unaligned tail (20000 B) + forgery zeroization.
     let mut b16k = [0x7eu8; 16384];
     let tag16k = seal_in_place(&key, &nonce, &aligned_aad, &mut b16k);
+    let mut out16k = [0x11u8; 16384];
     b16k[8191] ^= 1;
+    assert!(!open_detached(&key, &nonce, &aligned_aad, &b16k, &tag16k, &mut out16k));
+    i = 0;
+    while i < 16384 {
+        assert!(out16k[i] == 0);
+        i += 1;
+    }
     assert!(!open_in_place(&key, &nonce, &aligned_aad, &mut b16k, &tag16k));
     b16k[8191] ^= 1;
+    assert!(open_detached(&key, &nonce, &aligned_aad, &b16k, &tag16k, &mut out16k));
     assert!(open_in_place(&key, &nonce, &aligned_aad, &mut b16k, &tag16k));
     i = 0;
     while i < 16384 {
         assert!(b16k[i] == 0x7e);
+        assert!(out16k[i] == 0x7e);
         i += 1;
     }
 
     let mut b20k = [0x19u8; 20000];
     let tag20k = seal_in_place(&key, &nonce, &aad, &mut b20k);
+    let mut out20k = [0u8; 20000];
+    assert!(open_detached(&key, &nonce, &aad, &b20k, &tag20k, &mut out20k));
     assert!(open_in_place(&key, &nonce, &aad, &mut b20k, &tag20k));
     i = 0;
     while i < 20000 {
         assert!(b20k[i] == 0x19);
+        assert!(out20k[i] == 0x19);
         i += 1;
     }
 }
