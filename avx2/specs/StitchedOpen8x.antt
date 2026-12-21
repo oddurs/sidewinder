@@ -24,18 +24,19 @@
 --   [rsp + 8] = out_len (== ct_len), [rsp + 16] = poly (&mut [u64; 6]).
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
-from Rattle.chacha20_avx2.specs.Kernel8x use double_round_8x_code, load_state_8x_code
+from Rattle.chacha20_avx2.specs.Kernel8x use
+    add_transpose_half_8x_code, double_round_8x_code, init_frame_8x_code, load_state_8x_code,
+    pair_join_code
 from Rattle.chacha20_avx2.specs.Stitched8x use canon_r64_code, stitched_double_round_8x_code
 from RattleAssembly.Body use Body
 from RattleAssembly.Encoding use assemble, can_encode_all
 from RattleAssembly.Machine use Instruction
 from RattleAssembly.Mnemonics use
-    add, at, cmp, dec, eax, esi, imm, jae, jmp, jnz, label, machine_code, mov, r10, r11, r12, r13,
-    r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, ret, rsi, rsp, shl, shr, sub, vextracti128,
-    vinserti128, vmovd, vmovdqu, vmovq, vpaddd, vpbroadcastd, vpunpckhdq, vpunpckhqdq, vpunpckldq,
-    vpunpcklqdq, vpxord, vzeroupper, xmm0, xmm1, xmm2, xmm3, ymm0, ymm1, ymm4, ymm8, ymm9
+    add, at, cmp, dec, imm, jae, jmp, jnz, label, machine_code, mov, r10, r11, r12, r13, r14, r15,
+    r8, r9, rax, rbp, rbx, rcx, ret, rsi, rsp, sub, vmovdqu, vpaddd, vpxord, vzeroupper, ymm0,
+    ymm8, ymm9
 from RattleAssembly.Mnemonics.Places use vector
-from RattleAssembly.Vector use bits128, bits256
+from RattleAssembly.Vector use bits256
 from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option
@@ -59,63 +60,20 @@ abbrev pub pair_join_xor32_open_code : ℕ → ℕ → ℕ → ℕ → ℕ → �
 pair_join_xor32_open_code a b t0 t1 off_lo off_hi =
     let ya = vector bits256 a in
     let yb = vector bits256 b in
-    let xb = vector bits128 b in
-    let yt0 = vector bits256 t0 in
-    let xt0 = vector bits128 t0 in
-    let xt1 = vector bits128 t1 in
-    [ vextracti128 xt0 ya 1
-    , vextracti128 xt1 yb 1
-    , vinserti128 ya ya xb 1
-    , vinserti128 yb yt0 xt1 1
-    , vpxord ya ya (at r11 off_lo)
-    , vmovdqu (at r12 off_lo) ya
-    , vpxord yb yb (at r11 off_hi)
-    , vmovdqu (at r12 off_hi) yb
-    ]
+    pair_join_code a b t0 t1
+    ++ [ vpxord ya ya (at r11 off_lo)
+       , vmovdqu (at r12 off_lo) ya
+       , vpxord yb yb (at r11 off_hi)
+       , vmovdqu (at r12 off_hi) yb
+       ]
 
--- Out-of-place counterpart of `half_store_8x_code`: reads ciphertext from `[r11 + ...]` and writes
--- decrypted bytes to `[r12 + ...]`.
+-- Out-of-place counterpart of `half_store_8x_code`: shares `add_transpose_half_8x_code`, reads
+-- ciphertext from `[r11 + ...]`, and writes decrypted bytes to `[r12 + ...]`.
 abbrev pub half_store_open_8x_code :
     ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
 half_store_open_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
     let off = 32 * h in
-    let base_a = 128 + 256 * h in
-    let base_b = 256 + 256 * h in
-    let ya0 = vector bits256 a0 in
-    let ya1 = vector bits256 a1 in
-    let ya2 = vector bits256 a2 in
-    let ya3 = vector bits256 a3 in
-    let yb0 = vector bits256 b0 in
-    let yb1 = vector bits256 b1 in
-    let yb2 = vector bits256 b2 in
-    let yb3 = vector bits256 b3 in
-    let ys0 = vector bits256 s0 in
-    let ys1 = vector bits256 s1 in
-    [ vpaddd ya0 ya0 (at rsi (base_a + 0))
-    , vpaddd ya1 ya1 (at rsi (base_a + 32))
-    , vpaddd ya2 ya2 (at rsi (base_a + 64))
-    , vpaddd ya3 ya3 (at rsi (base_a + 96))
-    , vpunpckldq ys0 ya0 ya1
-    , vpunpckhdq ya0 ya0 ya1
-    , vpunpckldq ys1 ya2 ya3
-    , vpunpckhdq ya2 ya2 ya3
-    , vpunpcklqdq ya1 ys0 ys1
-    , vpunpckhqdq ya3 ys0 ys1
-    , vpunpcklqdq ys0 ya0 ya2
-    , vpunpckhqdq ys1 ya0 ya2
-    , vpaddd yb0 yb0 (at rsi (base_b + 0))
-    , vpaddd yb1 yb1 (at rsi (base_b + 32))
-    , vpaddd yb2 yb2 (at rsi (base_b + 64))
-    , vpaddd yb3 yb3 (at rsi (base_b + 96))
-    , vpunpckldq ya0 yb0 yb1
-    , vpunpckhdq yb0 yb0 yb1
-    , vpunpckldq ya2 yb2 yb3
-    , vpunpckhdq yb2 yb2 yb3
-    , vpunpcklqdq yb1 ya0 ya2
-    , vpunpckhqdq yb3 ya0 ya2
-    , vpunpcklqdq ya0 yb0 yb2
-    , vpunpckhqdq ya2 yb0 yb2
-    ]
+    add_transpose_half_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1
     ++ pair_join_xor32_open_code a1 b1 b0 b2 (0 + off) (256 + off)
     ++ pair_join_xor32_open_code a3 b3 b0 b2 (64 + off) (320 + off)
     ++ pair_join_xor32_open_code s0 a0 b0 b2 (128 + off) (384 + off)
@@ -151,105 +109,29 @@ abbrev pub prologue_open_code : List Instruction
 prologue_open_code =
     [ mov r10 (at rsp 16)
     , sub rsp (imm 848)
-    , vmovd xmm0 esi
-    , vpbroadcastd ymm0 xmm0
-    , mov rax (imm 0x0000000100000000)
-    , vmovq xmm1 rax
-    , mov rax (imm 0x0000000300000002)
-    , vmovq xmm2 rax
-    , vpunpcklqdq xmm1 xmm1 xmm2
-    , mov rax (imm 0x0000000500000004)
-    , vmovq xmm2 rax
-    , mov rax (imm 0x0000000700000006)
-    , vmovq xmm3 rax
-    , vpunpcklqdq xmm2 xmm2 xmm3
-    , vinserti128 ymm1 ymm1 xmm2 1
-    , vpaddd ymm4 ymm0 ymm1
-    , mov rsi rsp
-    , add rsi (imm 31)
-    , shr rsi 5
-    , shl rsi 5
-    , vmovdqu (at rsi 512) ymm4
-    , mov rax (imm 0x0504070601000302)
-    , vmovq xmm0 rax
-    , mov rax (imm 0x0d0c0f0e09080b0a)
-    , vmovq xmm1 rax
-    , vpunpcklqdq xmm0 xmm0 xmm1
-    , vinserti128 ymm0 ymm0 xmm0 1
-    , vmovdqu (at rsi 32) ymm0
-    , mov rax (imm 0x0605040702010003)
-    , vmovq xmm0 rax
-    , mov rax (imm 0x0e0d0c0f0a09080b)
-    , vmovq xmm1 rax
-    , vpunpcklqdq xmm0 xmm0 xmm1
-    , vinserti128 ymm0 ymm0 xmm0 1
-    , vmovdqu (at rsi 64) ymm0
-    , mov eax (imm 8)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsi 96) ymm0
-    , mov eax (imm 0x61707865)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsi 128) ymm0
-    , mov eax (imm 0x3320646e)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsi 160) ymm0
-    , mov eax (imm 0x79622d32)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsi 192) ymm0
-    , mov eax (imm 0x6b206574)
-    , vmovd xmm0 eax
-    , vpbroadcastd ymm0 xmm0
-    , vmovdqu (at rsi 224) ymm0
-    , vpbroadcastd ymm0 (at rdi 0)
-    , vmovdqu (at rsi 256) ymm0
-    , vpbroadcastd ymm0 (at rdi 4)
-    , vmovdqu (at rsi 288) ymm0
-    , vpbroadcastd ymm0 (at rdi 8)
-    , vmovdqu (at rsi 320) ymm0
-    , vpbroadcastd ymm0 (at rdi 12)
-    , vmovdqu (at rsi 352) ymm0
-    , vpbroadcastd ymm0 (at rdi 16)
-    , vmovdqu (at rsi 384) ymm0
-    , vpbroadcastd ymm0 (at rdi 20)
-    , vmovdqu (at rsi 416) ymm0
-    , vpbroadcastd ymm0 (at rdi 24)
-    , vmovdqu (at rsi 448) ymm0
-    , vpbroadcastd ymm0 (at rdi 28)
-    , vmovdqu (at rsi 480) ymm0
-    , vpbroadcastd ymm0 (at rdx 0)
-    , vmovdqu (at rsi 544) ymm0
-    , vpbroadcastd ymm0 (at rdx 4)
-    , vmovdqu (at rsi 576) ymm0
-    , vpbroadcastd ymm0 (at rdx 8)
-    , vmovdqu (at rsi 608) ymm0
-    -- Save callee-saved registers and arguments in [rsi + 672..768] (u64 slots 84..96).
-    , mov (at rsi 672) rbx
-    , mov (at rsi 680) rbp
-    , mov (at rsi 688) r12
-    , mov (at rsi 696) r13
-    , mov (at rsi 704) r14
-    , mov (at rsi 712) r15
-    , mov (at rsi 720) rcx
-    , mov (at rsi 728) r8
-    , mov (at rsi 736) r10
-    , mov (at rsi 768) r9
-    -- Copy Poly1305 key parameters (r0, r1, s1) from poly[3..6] to [rsi + 744..760].
-    , mov rax (at r10 24)
-    , mov (at rsi 744) rax
-    , mov rax (at r10 32)
-    , mov (at rsi 752) rax
-    , mov rax (at r10 40)
-    , mov (at rsi 760) rax
-    -- Load initial Poly1305 accumulator (h0, h1, h2) from poly[0..3] into (r8, rbx, rbp).
-    , mov r8 (at r10 0)
-    , mov rbx (at r10 8)
-    , mov rbp (at r10 16)
-    , mov r9 (imm 0)
     ]
+    ++ init_frame_8x_code
+    ++ [ mov (at rsi 672) rbx
+       , mov (at rsi 680) rbp
+       , mov (at rsi 688) r12
+       , mov (at rsi 696) r13
+       , mov (at rsi 704) r14
+       , mov (at rsi 712) r15
+       , mov (at rsi 720) rcx
+       , mov (at rsi 728) r8
+       , mov (at rsi 736) r10
+       , mov (at rsi 768) r9
+       , mov rax (at r10 24)
+       , mov (at rsi 744) rax
+       , mov rax (at r10 32)
+       , mov (at rsi 752) rax
+       , mov rax (at r10 40)
+       , mov (at rsi 760) rax
+       , mov r8 (at r10 0)
+       , mov rbx (at r10 8)
+       , mov rbp (at r10 16)
+       , mov r9 (imm 0)
+       ]
 
 abbrev pub epilogue_open_code : List Instruction
 epilogue_open_code =

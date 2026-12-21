@@ -1,60 +1,25 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, suc, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_scalar.crate.needs use
     chacha20_block_words-returns-goal, chacha20_block_words-rounds-preserved-goal,
     chacha20_xor-blocks-preserved-goal, chacha20_xor-bytes-preserved-goal,
     hchacha20_words-returns-goal, hchacha20_words-rounds-preserved-goal, read_le-returns-goal,
     xchacha20_subkey-returns-goal
 from Rattle.chacha20_spec.specs.ChaCha20 use
-    add_words, chacha20_block, keystream_byte, of_little_endian, rounds
+    add_words, chacha20_block, elem_eq_get_or, keystream_byte, of_little_endian, rounds,
+    take16_prefix, take4_drop
 from Rattle.chacha20_spec.specs.XChaCha20 use hchacha20
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
 from native.Decide use dec_lt
 from native.List use
-    drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-set-ne,
-    get_or-set_same, get_or-take, length, length-set, length-take_of_le, lengths, set, take
-from std.List use List, [], ◌∷◌
+    drop, elements, get_or, get_or-set-ne, get_or-set_same, length, length-set, lengths, set, take
+from std.List use [], ◌∷◌
 from std.Logic use inl, inr
-from std.Option use some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic = (auto, with_elements, elements, lengths)
-
-take4_drop : (xs : List ℕ) (off : ℕ)
-    → off + 4 ≤ length xs
-    → take 4 (drop off xs)
-      ≡ [ get_or xs off 0, get_or xs (off + 1) 0, get_or xs (off + 2) 0, get_or xs (off + 3) 0 ]
-take4_drop [] off h = absurd omega
-take4_drop (x ∷ rest) zero h =
-    elim rest as (λ r. 4 ≤ suc (length r) →
-        x ∷ take 3 r ≡ [ x, get_or r 0 0, get_or r 1 0, get_or r 2 0 ]) [
-      | [] ↦ λ h'. absurd omega
-      | y ∷ rest2 ↦ λ h'.
-        elim rest2 as (λ r2. 4 ≤ suc (suc (length r2)) →
-            x ∷ y ∷ take 2 r2 ≡ [ x, y, get_or r2 0 0, get_or r2 1 0 ]) [
-          | [] ↦ λ h''. absurd omega
-          | z ∷ rest3 ↦ λ h''.
-            elim rest3 as (λ r3. 4 ≤ suc (suc (suc (length r3))) →
-                x ∷ y ∷ z ∷ take 1 r3 ≡ [ x, y, z, get_or r3 0 0 ]) [
-              | [] ↦ λ h'''. absurd omega
-              | w ∷ _ ↦ λ _. refl
-            ] h''
-        ] h'
-    ] h
-take4_drop (x ∷ rest) (suc off) h =
-    let e1 : suc off + 1 ≡ suc (off + 1) = omega in
-    let e2 : suc off + 2 ≡ suc (off + 2) = omega in
-    let e3 : suc off + 3 ≡ suc (off + 3) = omega in
-    take4_drop rest off omega
-    ∙ sym (λ i. [ get_or rest off 0,
-                  get_or (x ∷ rest) (e1 i) 0,
-                  get_or (x ∷ rest) (e2 i) 0,
-                  get_or (x ∷ rest) (e3 i) 0 ])
-
-elem_eq_get_or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → v ≡ get_or xs i 0
-elem_eq_get_or xs i v h = grind only (h, get_elem?-eq-get_or, get_elem?-eq-none)
 
 pub read_le-returns {𝓁} : read_le-returns-goal {𝓁}
 read_le-returns known =
@@ -199,19 +164,6 @@ hchacha20_words-returns known =
     ∙ known.rounds.invariant.1
     ∙ ap (rounds 10) known.init_hchacha20-init-1.ensures.value
 
-list_eq_of_get_or : (xs ys : List ℕ)
-    → length xs ≡ length ys
-    → ((i : ℕ) → i < length xs → get_or xs i 0 ≡ get_or ys i 0)
-    → xs ≡ ys
-list_eq_of_get_or [] [] _ _ = refl
-list_eq_of_get_or [] (_ ∷ _) hl _ = absurd (omega only hl)
-list_eq_of_get_or (_ ∷ _) [] hl _ = absurd (omega only hl)
-list_eq_of_get_or (x ∷ xs) (y ∷ ys) hl heq =
-    let h0 : x ≡ y = heq 0 (omega only) in
-    let hrest : xs ≡ ys =
-      list_eq_of_get_or xs ys (omega only hl) (λ i hi. heq (suc i) (omega only hi)) in
-    λ t. h0 t ∷ hrest t
-
 pub xchacha20_subkey-returns {𝓁} : xchacha20_subkey-returns-goal {𝓁}
 xchacha20_subkey-returns known =
     let ns = known.args.nonce.now in
@@ -231,50 +183,8 @@ xchacha20_subkey-returns known =
     let b13 = elem_eq_get_or ns 13 _ known.element-nonce-14.is in
     let b14 = elem_eq_get_or ns 14 _ known.element-nonce-15.is in
     let b15 = elem_eq_get_or ns 15 _ known.element-nonce-16.is in
-    let lhs =
-          [ known.element-nonce.value, known.element-nonce-2.value,
-            known.element-nonce-3.value, known.element-nonce-4.value,
-            known.element-nonce-5.value, known.element-nonce-6.value,
-            known.element-nonce-7.value, known.element-nonce-8.value,
-            known.element-nonce-9.value, known.element-nonce-10.value,
-            known.element-nonce-11.value, known.element-nonce-12.value,
-            known.element-nonce-13.value, known.element-nonce-14.value,
-            known.element-nonce-15.value, known.element-nonce-16.value ] in
-    let mid =
-          [ get_or ns 0 0, get_or ns 1 0, get_or ns 2 0, get_or ns 3 0,
-            get_or ns 4 0, get_or ns 5 0, get_or ns 6 0, get_or ns 7 0,
-            get_or ns 8 0, get_or ns 9 0, get_or ns 10 0, get_or ns 11 0,
-            get_or ns 12 0, get_or ns 13 0, get_or ns 14 0, get_or ns 15 0 ] in
-    let lhs_eq_mid : lhs ≡ mid =
-      λ t. [ b0 t, b1 t, b2 t, b3 t, b4 t, b5 t, b6 t, b7 t,
-             b8 t, b9 t, b10 t, b11 t, b12 t, b13 t, b14 t, b15 t ] in
-    let rhs = take 16 ns in
-    let hr_len : length rhs ≡ 16 =
-      length-take_of_le 16 ns (omega only known.ranges.nonce-length) in
-    let mid_eq_rhs : mid ≡ rhs =
-      list_eq_of_get_or mid rhs (sym hr_len) (λ i hi.
-        let g_rhs : get_or rhs i 0 ≡ get_or ns i 0 = get_or-take 16 ns i 0 hi in
-        let g_mid : get_or mid i 0 ≡ get_or ns i 0 =
-          elim i as (λ k. k < 16 → get_or mid k 0 ≡ get_or ns k 0) [
-            | zero ↦ λ _. refl
-            | suc zero ↦ λ _. refl
-            | suc (suc zero) ↦ λ _. refl
-            | suc (suc (suc zero)) ↦ λ _. refl
-            | suc (suc (suc (suc zero))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc zero)))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc zero))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc zero)))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc zero))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) ↦ λ _. refl
-            | suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))))))) ↦
-                λ h. absurd (omega only h)
-          ] hi in
-        g_mid ∙ sym g_rhs) in
     known.hchacha20.ensures.value
-    ∙ ap (hchacha20 known.args.key.now) (lhs_eq_mid ∙ mid_eq_rhs)
+    ∙ ap (hchacha20 known.args.key.now)
+        ((λ t. [ b0 t, b1 t, b2 t, b3 t, b4 t, b5 t, b6 t, b7 t,
+                 b8 t, b9 t, b10 t, b11 t, b12 t, b13 t, b14 t, b15 t ])
+         ∙ sym (take16_prefix ns (omega only known.ranges.nonce-length)))

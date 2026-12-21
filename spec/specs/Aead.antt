@@ -1,15 +1,14 @@
 -- RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 specification, streaming Poly1305 composition,
 -- and universal round-trip / forgery-rejection theorems.
 
-from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
 from Rattle.chacha20_spec.specs.ChaCha20 use
-    IsChaCha20Xor, chacha20_xor, keystream_byte, little_endian
+    IsChaCha20Xor, chacha20_xor, is_chacha20_xor_involutive, little_endian
 from Rattle.chacha20_spec.specs.Poly1305 use
     pad16, pad16_len, poly1305_acc, poly1305_acc_append, poly1305_acc_single, poly1305_key_gen,
     poly1305_mac, poly1305_step
-from native.Bits use bit_xor_cancel_right
 from native.List use
-    ext_get_or, get_or, get_or-replicate, length, length-append, length-replicate, replicate
+    get_or, get_or-replicate, length, length-append, length-replicate, replicate
 from std.Bool use Bool, false, true
 from std.List use List, ◌++◌
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
@@ -89,19 +88,9 @@ pub aead_open_of_seal : (key nonce aad pt ct tag out : List ℕ) (ok : Bool)
     → IsAeadSeal key nonce aad pt ct tag
     → IsAeadOpen key nonce aad ct tag out ok
     → (ok ≡ true) × (out ≡ pt)
-aead_open_of_seal key nonce aad pt ct tag out ok (h_enc, h_tag) (h_valid, _, _) =
+aead_open_of_seal key nonce _ pt ct _ out _ (h_enc, h_tag) (h_valid, _, _) =
     let (h_ok, h_dec) = h_valid h_tag in
-    let (len_ct, get_ct) = h_enc in
-    let (len_out, get_out) = h_dec in
-    let len_eq : length out ≡ length pt = len_out ∙ len_ct in
-    let out_eq_pt : out ≡ pt =
-      ext_get_or 0 out pt len_eq (λ i hi.
-        let hi_pt : i < length pt = omega only (hi, len_eq) in
-        let hi_ct : i < length ct = omega only (hi, len_out) in
-        get_out i hi_ct
-        ∙ ap (λ b. bit_xor b (keystream_byte key 1 nonce i)) (get_ct i hi_pt)
-        ∙ bit_xor_cancel_right (get_or pt i 0) (keystream_byte key 1 nonce i)) in
-    (h_ok, out_eq_pt)
+    (h_ok, is_chacha20_xor_involutive key 1 nonce pt ct out h_enc h_dec)
 
 -- Opening with any tag that differs from the RFC 8439 §2.8 tag rejects and preserves the buffer.
 pub aead_open_rejects_forged : (key nonce aad ct tag out : List ℕ) (ok : Bool)
@@ -115,19 +104,9 @@ pub aead_open_detached_of_seal : (key nonce aad pt ct tag out : List ℕ) (ok : 
     → IsAeadSeal key nonce aad pt ct tag
     → IsAeadOpenDetached key nonce aad ct tag out ok
     → (ok ≡ true) × (out ≡ pt)
-aead_open_detached_of_seal key nonce aad pt ct tag out ok (h_enc, h_tag) (h_valid, _, _) =
+aead_open_detached_of_seal key nonce _ pt ct _ out _ (h_enc, h_tag) (h_valid, _, _) =
     let (h_ok, h_dec) = h_valid h_tag in
-    let (len_ct, get_ct) = h_enc in
-    let (len_out, get_out) = h_dec in
-    let len_eq : length out ≡ length pt = len_out ∙ len_ct in
-    let out_eq_pt : out ≡ pt =
-      ext_get_or 0 out pt len_eq (λ i hi.
-        let hi_pt : i < length pt = omega only (hi, len_eq) in
-        let hi_ct : i < length ct = omega only (hi, len_out) in
-        get_out i hi_ct
-        ∙ ap (λ b. bit_xor b (keystream_byte key 1 nonce i)) (get_ct i hi_pt)
-        ∙ bit_xor_cancel_right (get_or pt i 0) (keystream_byte key 1 nonce i)) in
-    (h_ok, out_eq_pt)
+    (h_ok, is_chacha20_xor_involutive key 1 nonce pt ct out h_enc h_dec)
 
 -- Detached out-of-place open with any forged tag returns false and zeroes every byte of `out`.
 pub aead_open_detached_zeroes_on_forged : (key nonce aad ct tag out : List ℕ) (ok : Bool)

@@ -1,12 +1,12 @@
 -- RFC 8439 §2.5 - §2.6 Poly1305 specification and radix-2^44 modular reduction lemmas.
 
-from Prim.Native.Nat use bit_and, bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, bit_or, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_spec.specs.ChaCha20 use
-    chacha20_block, little_endian, of_little_endian
+    chacha20_block, little_endian, of_little_endian, take16_split
 from native.Bits use
     bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero,
     zero-bit_or
-from native.List use drop, length, replicate, take
+from native.List use drop, length, length-drop, length-take, replicate, take
 from native.Nat use
     add-mod, add-mul, add_assoc, mod-eq_of_lt, mod-mod, mod-mul-mod, mul-add, mul-add-mod_self_left,
     mul_assoc, mul_comm, mul_left_comm, pow-add
@@ -104,6 +104,32 @@ pub poly1305_block_val_eq : (blk : List ℕ)
 poly1305_block_val_eq blk =
     of_little_endian_append blk [ 1 ]
     ∙ omega
+
+pub of_le_take16_halves : (xs : List ℕ) (off : ℕ) → off + 16 ≤ length xs
+    → of_little_endian (take 8 (drop off xs))
+      + 2 ^ 64 * of_little_endian (take 8 (drop (off + 8) xs))
+      ≡ of_little_endian (take 16 (drop off xs))
+of_le_take16_halves xs off hfit =
+    let a = take 8 (drop off xs) in
+    let b = take 8 (drop (off + 8) xs) in
+    let ha : length a ≡ 8 =
+      length-take 8 (drop off xs) ∙ ap (λ d. min 8 d) (length-drop off xs) ∙ omega only hfit in
+    ap (λ c. of_little_endian a + c * of_little_endian b) (sym (ap (λ n. 2 ^ (8 * n)) ha))
+    ∙ sym (of_little_endian_append a b)
+    ∙ ap of_little_endian (sym (take16_split xs off))
+
+pub pad16_empty_of_mod16 : (xs : List ℕ) → length xs % 16 ≡ 0 → pad16 xs ≡ []
+unfolding replicate
+pad16_empty_of_mod16 xs hm =
+    let e : pad16_len (length xs) ≡ 0 = omega only hm in
+    ap (λ n. replicate n 0) e
+
+pub pad16_of_drop : (xs : List ℕ) (k : ℕ) → k ≤ length xs → k % 16 ≡ 0
+    → pad16 xs ≡ pad16 (drop k xs)
+pad16_of_drop xs k hle hm =
+    let hd : length (drop k xs) ≡ length xs - k = length-drop k xs in
+    let e : pad16_len (length xs) ≡ pad16_len (length (drop k xs)) = omega only (hd, hle, hm) in
+    ap (λ n. replicate n 0) e
 
 pub poly1305_step_mod : (r a1 a2 : ℕ) (blk : List ℕ)
     → a1 % POLY1305_P ≡ a2 % POLY1305_P

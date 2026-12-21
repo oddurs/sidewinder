@@ -122,14 +122,14 @@ diag_round_8x_code = half_round_8x_code 5 10 15 6 11 12 7 8 13 4 9 14
 abbrev pub double_round_8x_code : List Instruction
 double_round_8x_code = col_round_8x_code ++ diag_round_8x_code
 
--- Prologue: allocate 712-byte stack frame, build counter vector from esi before aligning rsi to
--- 32 bytes inside the frame, and populate masks, inc8, and broadcast init[0..15].
-abbrev pub prologue_8x_code : List Instruction
-prologue_8x_code =
-    -- Allocate 712 bytes inside RattleAssembly.Calls.frame (keeps rsp 16-byte aligned).
-    [ sub rsp (imm 712)
-    -- Build counter vector [esi, esi+1, ..., esi+7] mod 2^32 in ymm4 before overwriting rsi.
-    , vmovd xmm0 esi
+-- Shared 8x vertical ChaCha20 frame initialization (assumes stack frame is already allocated on
+-- `rsp`, `rdi` = 32-byte key, `esi` = u32 counter, `rdx` = 12-byte nonce):
+--   1. Builds counter ramp `[esi, esi+1, ..., esi+7] mod 2^32` in `ymm4` before overwriting `rsi`.
+--   2. Aligns `rsi = ((rsp + 31) >> 5) << 5` to 32 bytes inside the caller-allocated stack frame.
+--   3. Populates `[rsi + 32..608]` (`rot16`, `rot8`, `inc8`, `const0..3`, `key[0..7]`, `ctr`, `nonce[0..2]`).
+abbrev pub init_frame_8x_code : List Instruction
+init_frame_8x_code =
+    [ vmovd xmm0 esi
     , vpbroadcastd ymm0 xmm0
     , mov rax (imm 0x0000000100000000)
     , vmovq xmm1 rax
@@ -143,7 +143,7 @@ prologue_8x_code =
     , vpunpcklqdq xmm2 xmm2 xmm3
     , vinserti128 ymm1 ymm1 xmm2 1
     , vpaddd ymm4 ymm0 ymm1
-    -- Compute 32-byte-aligned frame base rsi = ((rsp + 31) >> 5) << 5 inside [rsp .. rsp + 712).
+    -- Compute 32-byte-aligned frame base rsi = ((rsp + 31) >> 5) << 5.
     , mov rsi rsp
     , add rsi (imm 31)
     , shr rsi 5
@@ -212,9 +212,14 @@ prologue_8x_code =
     , vmovdqu (at rsi 576) ymm0
     , vpbroadcastd ymm0 (at rdx 8)
     , vmovdqu (at rsi 608) ymm0
-    -- Byte offset r9 = 0
-    , mov r9 (imm 0)
     ]
+
+-- Prologue: allocate 712-byte stack frame, initialize 8x ChaCha20 slots, and zero byte offset r9.
+abbrev pub prologue_8x_code : List Instruction
+prologue_8x_code =
+    sub rsp (imm 712)
+    ∷ init_frame_8x_code
+    ++ [ mov r9 (imm 0) ]
 
 -- Load initial 16 vertical state vectors from [rsi + 128..608] into ymm0..ymm15.
 abbrev pub load_state_8x_code : List Instruction
@@ -238,10 +243,9 @@ load_state_8x_code =
     ]
 
 -- Join two 128-bit quarter pairs `(a = [B_lo_Q0 | B_hi_Q0], b = [B_lo_Q1 | B_hi_Q1])` into two
--- full 256-bit block halves `[B_lo_Q0 | B_lo_Q1]` and `[B_hi_Q0 | B_hi_Q1]` using scratch (t0, t1),
--- then XOR-store 32 bytes each at `[r11 + off_lo]` and `[r11 + off_hi]`.
-abbrev pub pair_join_xor32_code : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-pair_join_xor32_code a b t0 t1 off_lo off_hi =
+-- full 256-bit block halves `[B_lo_Q0 | B_lo_Q1]` and `[B_hi_Q0 | B_hi_Q1]` using scratch (t0, t1).
+abbrev pub pair_join_code : ℕ → ℕ → ℕ → ℕ → List Instruction
+pair_join_code a b t0 t1 =
     let ya = vector bits256 a in
     let yb = vector bits256 b in
     let xb = vector bits128 b in
@@ -252,19 +256,26 @@ pair_join_xor32_code a b t0 t1 off_lo off_hi =
     , vextracti128 xt1 yb 1
     , vinserti128 ya ya xb 1
     , vinserti128 yb yt0 xt1 1
-    , vpxord ya ya (at r11 off_lo)
-    , vmovdqu (at r11 off_lo) ya
-    , vpxord yb yb (at r11 off_hi)
-    , vmovdqu (at r11 off_hi) yb
     ]
 
--- Add init[8*h..8*h+7] to (a0..a3, b0..b3), transpose both 4x4 quarters in-lane using scratch
--- (s0, s1), join each pair into 256-bit block halves, and XOR-store 8 x 32 bytes.
--- Clobbers a0..a3, b0..b3, s0, s1 only.
-abbrev pub half_store_8x_code :
+-- Join two 128-bit quarter pairs into full 256-bit block halves and XOR-store 32 bytes each at
+-- `[r11 + off_lo]` and `[r11 + off_hi]`.
+abbrev pub pair_join_xor32_code : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+pair_join_xor32_code a b t0 t1 off_lo off_hi =
+    let ya = vector bits256 a in
+    let yb = vector bits256 b in
+    pair_join_code a b t0 t1
+    ++ [ vpxord ya ya (at r11 off_lo)
+       , vmovdqu (at r11 off_lo) ya
+       , vpxord yb yb (at r11 off_hi)
+       , vmovdqu (at r11 off_hi) yb
+       ]
+
+-- Add init[8*h..8*h+7] to (a0..a3, b0..b3) and transpose both 4x4 quarters in-lane using scratch
+-- (s0, s1). Shared by in-place (`Kernel8x`, `Stitched8x`) and out-of-place (`StitchedOpen8x`).
+abbrev pub add_transpose_half_8x_code :
     ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
-half_store_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
-    let off = 32 * h in
+add_transpose_half_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
     let base_a = 128 + 256 * h in
     let base_b = 256 + 256 * h in
     let ya0 = vector bits256 a0 in
@@ -306,6 +317,14 @@ half_store_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
     , vpunpcklqdq ya0 yb0 yb2
     , vpunpckhqdq ya2 yb0 yb2
     ]
+
+-- Add init[8*h..8*h+7], transpose both 4x4 quarters in-lane, join each pair into 256-bit block
+-- halves, and XOR-store 8 x 32 bytes in place at `[r11 + ...]`. Clobbers a0..a3, b0..b3, s0, s1 only.
+abbrev pub half_store_8x_code :
+    ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Instruction
+half_store_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
+    let off = 32 * h in
+    add_transpose_half_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1
     ++ pair_join_xor32_code a1 b1 b0 b2 (0 + off) (256 + off)
     ++ pair_join_xor32_code a3 b3 b0 b2 (64 + off) (320 + off)
     ++ pair_join_xor32_code s0 a0 b0 b2 (128 + off) (384 + off)

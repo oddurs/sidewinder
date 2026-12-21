@@ -349,7 +349,7 @@ static int check_stitched(const char *name, stitched8x_fn fn) {
     uint64_t s1 = r1 + (r1 >> 2);
 
     const uint32_t counters[4] = {0u, 1u, 0xfffffffbu, 0xfffffffcu};
-    const size_t sizes[6] = {512, 1024, 1536, 2048, 2560, 65536};
+    const size_t sizes[7] = {0, 512, 1024, 1536, 2048, 2560, 65536};
     const uint64_t init_accs[3][3] = {
         {0ULL, 0ULL, 0ULL},
         {0xfffffffffffffffaULL, 0xffffffffffffffffULL, 4ULL},
@@ -364,7 +364,7 @@ static int check_stitched(const char *name, stitched8x_fn fn) {
     }
 #endif
 
-    for (size_t si = 0; si < 6; si++) {
+    for (size_t si = 0; si < 7; si++) {
         size_t n = sizes[si];
         for (int ci = 0; ci < 4; ci++) {
             uint32_t ctr = counters[ci];
@@ -391,7 +391,7 @@ static int check_stitched(const char *name, stitched8x_fn fn) {
                 fn(key, ctr, nonce, buf, n, poly);
 
                 rfc8439_xor(key, ctr, nonce, ref_buf, n);
-                if (memcmp(buf, ref_buf, n) != 0) {
+                if (n > 0 && memcmp(buf, ref_buf, n) != 0) {
                     fprintf(stderr, "%s: ciphertext mismatch at n=%zu ctr=0x%x\n", name, n, ctr);
                     return 1;
                 }
@@ -417,7 +417,7 @@ static int check_stitched(const char *name, stitched8x_fn fn) {
                     }
                 }
 #ifdef HAVE_OPENSSL
-                if (ctr == 1u && ai == 0 && n <= 65536) {
+                if (ctr == 1u && ai == 0 && n > 0 && n <= 65536) {
                     uint8_t len_blk[16];
                     store_le64(len_blk, 0);
                     store_le64(len_blk + 8, (uint64_t)n);

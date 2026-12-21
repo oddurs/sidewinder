@@ -8,7 +8,8 @@ from Rattle.chacha20_avx2.specs.RoundLemmas use step_pure
 from Rattle.chacha20_avx2.specs.Stitched8x use
     canon_r64_code, poly16_code, stitched_double_round_8x_code
 from Rattle.chacha20_avx2.specs.VectorLemmas use rot16_val, rot8_val
-from Rattle.chacha20_spec.specs.ChaCha20 use Words, column_round, double_round, of_little_endian
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    Words, column_round, double_round, of_little_endian, take16_prefix, take64_split
 from Rattle.chacha20_spec.specs.Poly1305 use
     POLY1305_P, eval_r64, poly1305_acc, poly1305_acc_4blocks, poly1305_block_val,
     poly1305_block_val_eq, poly1305_r64_fold_mod, poly1305_r64_mul_reduce_mod, poly1305_step
@@ -27,10 +28,11 @@ from RattleAssembly.State use
     set_flags, set_general, size32, size64, size8, unknown_flags
 from native.Bits use bit_and-two-pow-sub-one
 from native.Bool use leb, ltb
+from native.List use drop, get_or, get_or-drop, length, length-drop, take
 from native.Nat use
     add-mod, add-mul, le_dest, le_intro, le_trans, mod-eq_of_lt, mod-mod, mod-mul-mod, mul_comm,
     mul-add
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
@@ -882,3 +884,56 @@ canon_r64_ok s hh0 hh1 hh2 =
             , ap (λ b. cond b 0 f2) hb ∙ omega only (hres, hG_eq, hg2_4, hge, hF_lt) )
       ] in
     (parts.0, parts.1, parts.2, refl, refl)
+
+-- ## 8. Shared byte-window and scalar frame-slot lemmas for stitched kernels
+
+pub take16_drop_eq : (xs : List ℕ) (pos : ℕ) (f : ℕ → ℕ)
+    → pos + 16 ≤ length xs
+    → ((k : ℕ) → k < 16 → f k ≡ get_or xs (pos + k) 0)
+    → block16_bytes f ≡ take 16 (drop pos xs)
+unfolding block16_bytes
+take16_drop_eq xs pos f hfit hpt =
+    let cell : (k : ℕ) → k < 16 → f k ≡ get_or (drop pos xs) k 0 =
+      λ k hk. hpt k hk ∙ sym (get_or-drop pos xs k 0) in
+    (λ t. [ cell 0 omega t, cell 1 omega t, cell 2 omega t, cell 3 omega t,
+            cell 4 omega t, cell 5 omega t, cell 6 omega t, cell 7 omega t,
+            cell 8 omega t, cell 9 omega t, cell 10 omega t, cell 11 omega t,
+            cell 12 omega t, cell 13 omega t, cell 14 omega t, cell 15 omega t ])
+    ∙ sym (take16_prefix (drop pos xs) (rw (length-drop pos xs) (omega only hfit)))
+
+pub take64_drop_eq : (xs : List ℕ) (pos : ℕ) (f : ℕ → ℕ)
+    → pos + 64 ≤ length xs
+    → ((k : ℕ) → k < 64 → f k ≡ get_or xs (pos + k) 0)
+    → block64_bytes f ≡ take 64 (drop pos xs)
+unfolding block64_bytes
+take64_drop_eq xs pos f hfit hpt =
+    let e0 = take16_drop_eq xs pos (λ k. f k) omega (λ k hk. hpt k omega) in
+    let e1 = take16_drop_eq xs (pos + 16) (λ k. f (16 + k)) omega
+               (λ k hk. hpt (16 + k) omega ∙ ap (λ idx. get_or xs idx 0) omega) in
+    let e2 = take16_drop_eq xs (pos + 32) (λ k. f (32 + k)) omega
+               (λ k hk. hpt (32 + k) omega ∙ ap (λ idx. get_or xs idx 0) omega) in
+    let e3 = take16_drop_eq xs (pos + 48) (λ k. f (48 + k)) omega
+               (λ k hk. hpt (48 + k) omega ∙ ap (λ idx. get_or xs idx 0) omega) in
+    (λ t. e0 t ++ (e1 t ++ (e2 t ++ e3 t))) ∙ sym (take64_split xs pos)
+
+pub store_u64_same : (idx val : ℕ) (f : ℕ → ℕ) → val < 2 ^ 64
+    → stored size64 idx 1 val f idx ≡ val
+unfolding stored lane
+store_u64_same idx val f hv =
+    let e_in : (leb idx idx && ltb idx (idx + 1)) ≡ true = grind_qf in
+    let e_sub : idx - idx ≡ 0 = omega in
+    let e1 : stored size64 idx 1 val f idx ≡ val % 2 ^ 64 = grind_qf only (e_in, e_sub) in
+    e1 ∙ mod-eq_of_lt hv
+
+pub store_u64_other : (idx other val : ℕ) (f : ℕ → ℕ) → (other ≡ idx → ⊥)
+    → stored size64 idx 1 val f other ≡ f other
+unfolding stored
+store_u64_other idx other val f hne = grind_qf only hne
+
+pub store_u64_keeps_slot : (base_idx slot_u64 slot w val : ℕ) (f : ℕ → ℕ)
+    → 84 ≤ slot_u64
+    → slot ≤ 19
+    → FrameSlot base_idx f slot w
+    → FrameSlot base_idx (stored size64 (base_idx + slot_u64) 1 val f) slot w
+store_u64_keeps_slot base_idx slot_u64 slot w val f h84 h19 hs k hk =
+    store_u64_other (base_idx + slot_u64) (base_idx + 4 * slot + k) val f omega ∙ hs k hk

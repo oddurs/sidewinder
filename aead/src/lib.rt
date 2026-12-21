@@ -62,33 +62,20 @@ fn xor_copy_slice(
     chacha20_xor(key, counter, nonce, dst);
 }
 
-/// Verified stitched 8-block (512-byte) vertical AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305
-/// seal kernel. Encrypts `data` in place with ChaCha20 starting at `counter`, absorbs all ciphertext
-/// blocks into the Poly1305 accumulator in `poly[0..3]`, and writes the unique canonical residue
-/// mod `2^130 - 5` back to `poly[0..3]` while preserving `poly[3..6]`.
-pub asm fn chacha20_poly1305_seal_avx2_8x(
-    key: &[u8; 32],
-    counter: u32,
-    nonce: &[u8; 12],
-    data: &mut [u8],
-    poly: &mut [u64; 6],
-)
+/// Pure-Rattle fallback for the stitched radix-2^64 Poly1305 accumulator: converts `poly[0..5]`
+/// into radix-2^44 `Poly1305`, absorbs 16-byte-aligned `blocks`, and writes the unique canonical
+/// residue mod `2^130 - 5` back to `poly[0..3]` while preserving `poly[3..6]`.
+fn poly64_absorb_blocks(poly: &mut [u64; 6], blocks: &[u8])
     requires {
-        (512 ≤ length data.old)
-        × (length data.old % 512 ≡ 0)
+        (length blocks.now % 16 ≡ 0)
         × (get_or poly.old 2 0 ≤ 4)
         × (get_or poly.old 3 0 < 2 ^ 60)
         × (get_or poly.old 4 0 < 2 ^ 60)
-        × (get_or poly.old 4 0 % 4 ≡ 0)
-        × (get_or poly.old 5 0 ≡ get_or poly.old 4 0 + get_or poly.old 4 0 / 4)
     }
     ensures {
-        specs.IsStitchedSeal8x key.now counter nonce.now data.old poly.old data.new poly.new
+        specs.IsPoly64Absorb poly.old blocks.now poly.new
     }
-    for "x86-64-v3" { specs.stitched8x_body }
 {
-    chacha20_xor_avx2_8x(key, counter, nonce, data);
-
     let r0_64 = poly[3];
     let r1_64 = poly[4];
     let r = (r0_64 as u128) + ((r1_64 as u128) << 64);
@@ -121,7 +108,7 @@ pub asm fn chacha20_poly1305_seal_avx2_8x(
         s2: r2 * 20,
         pad: 0,
     };
-    poly1305_update_blocks(&mut st, data);
+    poly1305_update_blocks(&mut st, blocks);
 
     let g0_raw = st.h0 + 5;
     let g0 = g0_raw & 0x0000_0fff_ffff_ffffu64;
@@ -138,6 +125,89 @@ pub asm fn chacha20_poly1305_seal_avx2_8x(
     poly[0] = f0 + ((f1 & 0x000f_ffffu64) << 44);
     poly[1] = (f1 >> 20) + ((f2 & 0x00ff_ffff_ffffu64) << 24);
     poly[2] = f2 >> 40;
+}
+
+/// Pack a clamped 32-byte Poly1305 one-time key and radix-2^44 accumulator into the 6-word
+/// radix-2^64 `[h0, h1, h2, r0, r1, s1]` array expected by the stitched AVX2 kernels.
+#[inline(always)]
+fn pack_poly64(otk: &[u8; 32], st: &Poly1305) -> [u64; 6]
+    requires { specs.LimbsValid st.now }
+    ensures {
+        (get_or result 2 0 ≤ 4)
+        × (get_or result 3 0 < 2 ^ 60)
+        × (get_or result 4 0 < 2 ^ 60)
+        × (get_or result 4 0 % 4 ≡ 0)
+        × (get_or result 5 0 ≡ get_or result 4 0 + get_or result 4 0 / 4)
+        × (get_or result 3 0 + 2 ^ 64 * get_or result 4 0 ≡ specs.clamp_r otk.now)
+        × (specs.eval_r64 (get_or result 0 0) (get_or result 1 0) (get_or result 2 0)
+           ≡ specs.eval3 st.now.h0 st.now.h1 st.now.h2)
+    }
+{
+    let r0_64 = u64::from_le_bytes([
+        otk[0], otk[1], otk[2], otk[3], otk[4], otk[5], otk[6], otk[7],
+    ]) & 0x0fff_fffc_0fff_ffffu64;
+    let r1_64 = u64::from_le_bytes([
+        otk[8], otk[9], otk[10], otk[11], otk[12], otk[13], otk[14], otk[15],
+    ]) & 0x0fff_fffc_0fff_fffcu64;
+    let s1_64 = r1_64 + (r1_64 >> 2);
+
+    let h0_64 = st.h0 + ((st.h1 & 0x000f_ffffu64) << 44);
+    let h1_64 = (st.h1 >> 20) + ((st.h2 & 0x00ff_ffff_ffffu64) << 24);
+    let h2_64 = st.h2 >> 40;
+
+    [h0_64, h1_64, h2_64, r0_64, r1_64, s1_64]
+}
+
+/// Unpack a canonical radix-2^64 residue `poly[0..3]` (`< 2^130 - 5`) back into radix-2^44 `st`.
+#[inline(always)]
+fn unpack_poly64(st: &mut Poly1305, poly: &[u64; 6])
+    requires {
+        specs.LimbsValid st.old
+        × (specs.eval_r64 (get_or poly.now 0 0) (get_or poly.now 1 0) (get_or poly.now 2 0)
+           < specs.POLY1305_P)
+    }
+    ensures {
+        specs.LimbsValid st.new
+        × (st.new.r0 ≡ st.old.r0) × (st.new.r1 ≡ st.old.r1) × (st.new.r2 ≡ st.old.r2)
+        × (st.new.s1 ≡ st.old.s1) × (st.new.s2 ≡ st.old.s2) × (st.new.pad ≡ st.old.pad)
+        × (specs.eval3 st.new.h0 st.new.h1 st.new.h2
+           ≡ specs.eval_r64 (get_or poly.now 0 0) (get_or poly.now 1 0) (get_or poly.now 2 0))
+    }
+{
+    let p0 = poly[0];
+    let p1 = poly[1];
+    let p2 = poly[2];
+    st.h0 = p0 & 0x0000_0fff_ffff_ffffu64;
+    st.h1 = (p0 >> 44) + ((p1 & 0x00ff_ffffu64) << 20);
+    st.h2 = (p1 >> 24) + (p2 << 40);
+}
+
+/// Verified stitched 8-block (512-byte) vertical AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305
+/// seal kernel. Encrypts `data` (any multiple of 512 bytes, including 0) in place with ChaCha20
+/// starting at `counter`, absorbs all ciphertext blocks into `poly[0..3]`, and writes the unique
+/// canonical residue mod `2^130 - 5` back to `poly[0..3]` while preserving `poly[3..6]`.
+pub asm fn chacha20_poly1305_seal_avx2_8x(
+    key: &[u8; 32],
+    counter: u32,
+    nonce: &[u8; 12],
+    data: &mut [u8],
+    poly: &mut [u64; 6],
+)
+    requires {
+        (length data.old % 512 ≡ 0)
+        × (get_or poly.old 2 0 ≤ 4)
+        × (get_or poly.old 3 0 < 2 ^ 60)
+        × (get_or poly.old 4 0 < 2 ^ 60)
+        × (get_or poly.old 4 0 % 4 ≡ 0)
+        × (get_or poly.old 5 0 ≡ get_or poly.old 4 0 + get_or poly.old 4 0 / 4)
+    }
+    ensures {
+        specs.IsStitchedSeal8x key.now counter nonce.now data.old poly.old data.new poly.new
+    }
+    for "x86-64-v3" { specs.stitched8x_body }
+{
+    chacha20_xor_avx2_8x(key, counter, nonce, data);
+    poly64_absorb_blocks(poly, data);
 }
 
 /// Verified stitched 8-block (512-byte) vertical AVX2 ChaCha20 decrypt + radix-2^64 `mulx`/`adc`
@@ -168,56 +238,7 @@ pub asm fn chacha20_poly1305_open_avx2_8x(
 {
     copy_slice(ct, out);
     chacha20_xor_avx2_8x(key, counter, nonce, out);
-
-    let r0_64 = poly[3];
-    let r1_64 = poly[4];
-    let r = (r0_64 as u128) + ((r1_64 as u128) << 64);
-    let r0 = (r & 0x0000_0fff_ffff_ffffu128) as u64;
-    let r1 = ((r >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
-    let r2 = (r >> 88) as u64;
-
-    let h0_64 = poly[0];
-    let h1_64 = poly[1];
-    let h2_64 = poly[2];
-    let h_lo = (h0_64 as u128) + ((h1_64 as u128) << 64);
-    let a0 = (h_lo & 0x0000_0fff_ffff_ffffu128) as u64;
-    let a1 = ((h_lo >> 44) & 0x0000_0fff_ffff_ffffu128) as u64;
-    let a2 = ((h_lo >> 88) as u64) + (h2_64 << 40);
-    let c2 = a2 >> 42;
-    let b0 = a0 + c2 * 5;
-    let h0 = b0 & 0x0000_0fff_ffff_ffffu64;
-    let b1 = a1 + (b0 >> 44);
-    let h1 = b1 & 0x0000_0fff_ffff_ffffu64;
-    let h2 = (a2 & 0x0000_03ff_ffff_ffffu64) + (b1 >> 44);
-
-    let mut st = Poly1305 {
-        h0,
-        h1,
-        h2,
-        r0,
-        r1,
-        r2,
-        s1: r1 * 20,
-        s2: r2 * 20,
-        pad: 0,
-    };
-    poly1305_update_blocks(&mut st, ct);
-
-    let g0_raw = st.h0 + 5;
-    let g0 = g0_raw & 0x0000_0fff_ffff_ffffu64;
-    let g1_raw = st.h1 + (g0_raw >> 44);
-    let g1 = g1_raw & 0x0000_0fff_ffff_ffffu64;
-    let g2 = st.h2 + (g1_raw >> 44);
-    let carry = g2 >> 42;
-    let mask = 0u64.wrapping_sub(carry);
-    let nmask = !mask;
-    let f0 = (st.h0 & nmask) | (g0 & mask);
-    let f1 = (st.h1 & nmask) | (g1 & mask);
-    let f2 = (st.h2 & nmask) | ((g2 & 0x0000_03ff_ffff_ffffu64) & mask);
-
-    poly[0] = f0 + ((f1 & 0x000f_ffffu64) << 44);
-    poly[1] = (f1 >> 20) + ((f2 & 0x00ff_ffff_ffffu64) << 24);
-    poly[2] = f2 >> 40;
+    poly64_absorb_blocks(poly, ct);
 }
 
 /// RFC 8439 §2.6 Poly1305 one-time key generation: first 32 bytes of ChaCha20 block 0.
@@ -276,7 +297,7 @@ pub fn compute_aead_tag(otk: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16]
 
 /// RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 in-place authenticated encryption.
 /// Uses the verified stitched AVX2 8x ChaCha20+Poly1305 kernel on 512-byte bulk chunks
-/// (`data.len() >= 512`) and verified AVX2 ChaCha20 + Poly1305 on tails.
+/// and verified AVX2 ChaCha20 + Poly1305 on `< 512`-byte tails.
 pub fn seal_in_place(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -287,36 +308,13 @@ pub fn seal_in_place(
 {
     let otk = poly1305_key_gen(key, nonce);
     let len = data.len();
-    if len < 512 {
-        chacha20_xor(key, 1, nonce, data);
-        return compute_aead_tag(&otk, aad, data);
-    }
-
     let bulk = len - (len % 512);
     let mut st = poly1305_init(&otk);
     poly1305_update_padded(&mut st, aad);
 
-    let r0_64 = u64::from_le_bytes([
-        otk[0], otk[1], otk[2], otk[3], otk[4], otk[5], otk[6], otk[7],
-    ]) & 0x0fff_fffc_0fff_ffffu64;
-    let r1_64 = u64::from_le_bytes([
-        otk[8], otk[9], otk[10], otk[11], otk[12], otk[13], otk[14], otk[15],
-    ]) & 0x0fff_fffc_0fff_fffcu64;
-    let s1_64 = r1_64 + (r1_64 >> 2);
-
-    let h0_64 = st.h0 + ((st.h1 & 0x000f_ffffu64) << 44);
-    let h1_64 = (st.h1 >> 20) + ((st.h2 & 0x00ff_ffff_ffffu64) << 24);
-    let h2_64 = st.h2 >> 40;
-
-    let mut poly: [u64; 6] = [h0_64, h1_64, h2_64, r0_64, r1_64, s1_64];
+    let mut poly = pack_poly64(&otk, &st);
     chacha20_poly1305_seal_avx2_8x(key, 1, nonce, &mut data[0..bulk], &mut poly);
-
-    let p0 = poly[0];
-    let p1 = poly[1];
-    let p2 = poly[2];
-    st.h0 = p0 & 0x0000_0fff_ffff_ffffu64;
-    st.h1 = (p0 >> 44) + ((p1 & 0x00ff_ffffu64) << 20);
-    st.h2 = (p1 >> 24) + (p2 << 40);
+    unpack_poly64(&mut st, &poly);
 
     if bulk < len {
         let blocks_done = ((bulk / 64) & 0xffff_ffff) as u32;
@@ -390,27 +388,9 @@ pub fn open_detached(
     let mut st = poly1305_init(&otk);
     poly1305_update_padded(&mut st, aad);
 
-    let r0_64 = u64::from_le_bytes([
-        otk[0], otk[1], otk[2], otk[3], otk[4], otk[5], otk[6], otk[7],
-    ]) & 0x0fff_fffc_0fff_ffffu64;
-    let r1_64 = u64::from_le_bytes([
-        otk[8], otk[9], otk[10], otk[11], otk[12], otk[13], otk[14], otk[15],
-    ]) & 0x0fff_fffc_0fff_fffcu64;
-    let s1_64 = r1_64 + (r1_64 >> 2);
-
-    let h0_64 = st.h0 + ((st.h1 & 0x000f_ffffu64) << 44);
-    let h1_64 = (st.h1 >> 20) + ((st.h2 & 0x00ff_ffff_ffffu64) << 24);
-    let h2_64 = st.h2 >> 40;
-
-    let mut poly: [u64; 6] = [h0_64, h1_64, h2_64, r0_64, r1_64, s1_64];
+    let mut poly = pack_poly64(&otk, &st);
     chacha20_poly1305_open_avx2_8x(key, 1, nonce, &ct[0..bulk], &mut out[0..bulk], &mut poly);
-
-    let p0 = poly[0];
-    let p1 = poly[1];
-    let p2 = poly[2];
-    st.h0 = p0 & 0x0000_0fff_ffff_ffffu64;
-    st.h1 = (p0 >> 44) + ((p1 & 0x00ff_ffffu64) << 20);
-    st.h2 = (p1 >> 24) + (p2 << 40);
+    unpack_poly64(&mut st, &poly);
 
     if bulk < len {
         let blocks_done = ((bulk / 64) & 0xffff_ffff) as u32;

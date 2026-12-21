@@ -20,7 +20,7 @@ pub from Kernel use kernel_body, kernel_code
 pub from Kernel6x use kernel6x_body, kernel6x_code
 pub from Kernel8x use kernel8x_body, kernel8x_code
 pub from Stitched8x use stitched8x_body, stitched8x_code
-pub from Stitched8xProof use IsStitchedSeal8x, implements_stitched8x
+pub from Stitched8xProof use IsPoly64Absorb, IsStitchedSeal8x, implements_stitched8x
 pub from StitchedOpen8x use stitched_open8x_body, stitched_open8x_code
 pub from StitchedOpen8xProof use IsStitchedOpen8x, implements_stitched_open8x
 pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, keystream_byte

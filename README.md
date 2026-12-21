@@ -14,7 +14,7 @@ Every implementation proves functional equivalence against the shared RFC 8439 a
 - `simd8/` (`chacha20_simd8`): Tier 2 safe `#![total]` 8-block parallel ChaCha20 and `xchacha20_xor` implementation using `core::simd::u32x8`.
 - `avx2/` (`chacha20_avx2`): Tier 3 verified AVX2 (`x86-64-v3`) `asm fn` ChaCha20, `xchacha20_xor`, and stitched AEAD kernels:
   - `Kernel8x.antt` (2128 bytes): 8-block (512-byte) vertical AVX2 kernel using `ymm0..ymm15`, a 32-byte-aligned 712-byte stack frame inside `RattleAssembly.Calls.frame`, 2-scratch parallel shifts, and 256-bit `vextracti128`/`vinserti128` XOR-stores (`Kernel8xProof.antt` proves `RattleAssembly.Body.Implements`).
-  - `Stitched8x.antt` (5500 bytes): stitched 8-block (512-byte) vertical AVX2 ChaCha20 + radix-$2^{64}$ `mulx`/`adc` Poly1305 seal kernel with an 840-byte stack frame inside `RattleAssembly.Calls.frame` and constant-time `cmovae` canonical reduction mod `2^130 - 5` (`Poly16Lemmas.antt` and `Stitched8xProof.antt` prove `RattleAssembly.Body.Implements`).
+  - `Stitched8x.antt` (4020 bytes): stitched 8-block (512-byte) vertical AVX2 ChaCha20 + radix-$2^{64}$ `mulx`/`adc` Poly1305 seal kernel with an 840-byte stack frame inside `RattleAssembly.Calls.frame` and constant-time `cmovae` canonical reduction mod `2^130 - 5` (`Poly16Lemmas.antt` and `Stitched8xProof.antt` prove `RattleAssembly.Body.Implements`).
   - `StitchedOpen8x.antt` (3719 bytes): stitched 8-block (512-byte) out-of-place vertical AVX2 ChaCha20 decrypt + radix-$2^{64}$ `mulx`/`adc` Poly1305 authenticate kernel with an 848-byte stack frame inside `RattleAssembly.Calls.frame`, reading immutable `ct` and writing mutable `out` (`StitchedOpen8xProof.antt` proves `RattleAssembly.Body.Implements`).
   - `Kernel6x.antt` (1663 bytes): 6-block (3-pair, 384-byte) interleaved horizontal AVX2 kernel with zero spills for mid-size remainders (`Kernel6xProof.antt` proves `RattleAssembly.Body.Implements`).
   - `Kernel.antt` (639 bytes): 2-block (128-byte) horizontal AVX2 kernel with zero spills for small remainders (`KernelProof.antt` proves `RattleAssembly.Body.Implements`).
@@ -32,7 +32,7 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 ./scripts/task check
 ```
 
-`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 25 standalone proof modules (676 declarations), silicon verification of all five assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests across all verified crates (`scalar`, `simd8`, `avx2`, `poly1305`, `aead`, `bench`) when a bootstrapped `rattle` compiler is present.
+`./scripts/task check` runs formatting checks, linting, cold `--no-cache` AnTT verification of all 25 standalone proof modules (650 declarations), silicon verification of all five assembled AVX2 machine-code kernels, workflow self-tests, and Bazel builds/tests across all verified crates (`scalar`, `simd8`, `avx2`, `poly1305`, `aead`, `bench`) when a bootstrapped `rattle` compiler is present.
 
 ## Benchmarks (AMD Ryzen 5 5600X, 200 MiB, idle median of 3 runs)
 
@@ -61,11 +61,11 @@ Clone the repository alongside a local Rattle checkout (`../rattle`, or set `RAT
 | OpenSSL `EVP_chacha20_poly1305` seal (stitched AVX2) | 2.94 GiB/s | — | Reference baseline |
 | Rattle AEAD seal (`seal_detached`, out-of-place, O3) | 3.05 GiB/s | — | Verified Rattle `#![total]` (`IsAeadSeal`) |
 | RattleAssembly Stitched Open 8x (`StitchedOpen8x.antt`) | 3.39 GiB/s | 3719 B | Machine-checked (`Implements`, 0 holes) |
+| RattleAssembly Stitched Seal 8x (`Stitched8x.antt`) | 3.41 GiB/s | 4020 B | Machine-checked (`Implements`, 0 holes) |
 | Rattle AEAD open (`open_detached`, stitched AVX2 8x + forgery zeroize, O3) | 3.41 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsAeadOpenDetached`) |
 | Rattle AEAD seal (`seal_in_place`, stitched AVX2 8x, O3) | 3.41 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsAeadSeal`) |
 | Rattle XChaCha20-Poly1305 open (`xchacha20_open_detached`, stitched AVX2 8x, O3) | 3.43 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsXChaCha20AeadOpenDetached`) |
 | Rattle XChaCha20-Poly1305 seal (`xchacha20_seal_in_place`, stitched AVX2 8x, O3) | 3.44 GiB/s | — | Verified Rattle `#![total]` + `asm fn` (`IsXChaCha20AeadSeal`) |
-| RattleAssembly Stitched Seal 8x (`Stitched8x.antt`) | 3.44 GiB/s | 5500 B | Machine-checked (`Implements`, 0 holes) |
 
 Reproduce these measurements locally with `./scripts/bench` (optional run count argument, default `3`). The compiled whole-program O3 Rattle benchmark (`//bench:chacha20_bench`) cross-checks all three ChaCha20 tiers and AEAD seal/open/forgery rejection across a 1599-byte buffer spanning `u32` counter wraparound (`0xffff_fff9`) before timing 200 MiB per implementation.
 
