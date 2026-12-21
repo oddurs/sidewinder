@@ -8,7 +8,8 @@ from Rattle.chacha20_spec.specs.Poly1305 use
     pad16, pad16_len, poly1305_acc, poly1305_acc_append, poly1305_acc_single, poly1305_key_gen,
     poly1305_mac, poly1305_step
 from native.Bits use bit_xor_cancel_right
-from native.List use ext_get_or, get_or, length, length-append, length-replicate
+from native.List use
+    ext_get_or, get_or, get_or-replicate, length, length-append, length-replicate, replicate
 from std.Bool use Bool, false, true
 from std.List use List, ◌++◌
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
@@ -47,6 +48,16 @@ IsAeadOpen key nonce aad ct tag out ok =
     (tag ≡ aead_tag key nonce aad ct → (ok ≡ true) × IsChaCha20Xor key 1 nonce ct out)
     × (ok ≡ true → (tag ≡ aead_tag key nonce aad ct) × IsChaCha20Xor key 1 nonce ct out)
     × ((tag ≡ aead_tag key nonce aad ct → ⊥) → (ok ≡ false) × (out ≡ ct))
+
+-- Relational contract for out-of-place detached AEAD open (`ct: &[u8]` immutable, `out: &mut [u8]`):
+--   * valid tag  => returns true and writes decrypted plaintext `IsChaCha20Xor key 1 nonce ct out`
+--   * forged tag => returns false and zeroes every byte of `out` (`out ≡ replicate (length ct) 0`)
+--                   so zero unauthenticated plaintext escapes after single-pass stitched decryption
+abbrev pub IsAeadOpenDetached : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Bool → Type 0
+IsAeadOpenDetached key nonce aad ct tag out ok =
+    (tag ≡ aead_tag key nonce aad ct → (ok ≡ true) × IsChaCha20Xor key 1 nonce ct out)
+    × (ok ≡ true → (tag ≡ aead_tag key nonce aad ct) × IsChaCha20Xor key 1 nonce ct out)
+    × ((tag ≡ aead_tag key nonce aad ct → ⊥) → (ok ≡ false) × (out ≡ replicate (length ct) 0))
 
 -- ## 2. Streaming Poly1305 decomposition for RFC 8439 §2.8
 
@@ -98,3 +109,37 @@ pub aead_open_rejects_forged : (key nonce aad ct tag out : List ℕ) (ok : Bool)
     → IsAeadOpen key nonce aad ct tag out ok
     → (ok ≡ false) × (out ≡ ct)
 aead_open_rejects_forged _ _ _ _ _ _ _ h_forged (_, _, h_rej) = h_rej h_forged
+
+-- Detached out-of-place open of any sealed ciphertext recovers the exact original plaintext.
+pub aead_open_detached_of_seal : (key nonce aad pt ct tag out : List ℕ) (ok : Bool)
+    → IsAeadSeal key nonce aad pt ct tag
+    → IsAeadOpenDetached key nonce aad ct tag out ok
+    → (ok ≡ true) × (out ≡ pt)
+aead_open_detached_of_seal key nonce aad pt ct tag out ok (h_enc, h_tag) (h_valid, _, _) =
+    let (h_ok, h_dec) = h_valid h_tag in
+    let (len_ct, get_ct) = h_enc in
+    let (len_out, get_out) = h_dec in
+    let len_eq : length out ≡ length pt = len_out ∙ len_ct in
+    let out_eq_pt : out ≡ pt =
+      ext_get_or 0 out pt len_eq (λ i hi.
+        let hi_pt : i < length pt = omega only (hi, len_eq) in
+        let hi_ct : i < length ct = omega only (hi, len_out) in
+        get_out i hi_ct
+        ∙ ap (λ b. bit_xor b (keystream_byte key 1 nonce i)) (get_ct i hi_pt)
+        ∙ bit_xor_cancel_right (get_or pt i 0) (keystream_byte key 1 nonce i)) in
+    (h_ok, out_eq_pt)
+
+-- Detached out-of-place open with any forged tag returns false and zeroes every byte of `out`.
+pub aead_open_detached_zeroes_on_forged : (key nonce aad ct tag out : List ℕ) (ok : Bool)
+    → (tag ≡ aead_tag key nonce aad ct → ⊥)
+    → IsAeadOpenDetached key nonce aad ct tag out ok
+    → (ok ≡ false) × (length out ≡ length ct) × ((i : ℕ) → i < length out → get_or out i 0 ≡ 0)
+aead_open_detached_zeroes_on_forged _ _ _ ct _ out _ h_forged (_, _, h_rej) =
+    let (h_ok, h_zero) = h_rej h_forged in
+    let h_len : length out ≡ length ct =
+      ap length h_zero ∙ length-replicate (length ct) 0 in
+    ( h_ok
+    , h_len
+    , λ i hi.
+        ap (λ xs. get_or xs i 0) h_zero
+        ∙ get_or-replicate 0 0 (length ct) (omega only (hi, h_len)) )

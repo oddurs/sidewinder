@@ -1,10 +1,12 @@
 #![targets("x86_64-linux")]
 
 //! RFC 8439 verification & throughput benchmark across ChaCha20 (Scalar, Simd<u32, 8>, AVX2),
-//! radix-2^44 Poly1305, and AEAD_CHACHA20_POLY1305 (seal and verify-then-decrypt open).
+//! radix-2^26 4-lane SIMD Poly1305, and AEAD_CHACHA20_POLY1305 (in-place and detached seal/open).
 
 use chacha20_avx2::chacha20_xor as avx2_xor;
-use chacha20_poly1305_aead::{compute_aead_tag, open_in_place, poly1305_key_gen, seal_in_place};
+use chacha20_poly1305_aead::{
+    compute_aead_tag, open_detached, open_in_place, poly1305_key_gen, seal_detached, seal_in_place,
+};
 use chacha20_scalar::chacha20_xor as scalar_xor;
 use chacha20_simd8::chacha20_xor as simd8_xor;
 use poly1305::{ct_eq_16, poly1305_mac};
@@ -75,10 +77,21 @@ fn bench_poly1305(key: &[u8; 32], buf: &[u8], iters: usize) -> u8 {
 }
 
 #[unconfined]
-fn bench_aead(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], iters: usize) -> u8 {
+fn bench_aead(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+    ct_buf: &mut [u8],
+    out_buf: &mut [u8],
+    iters: usize,
+) -> u8 {
+    if ct_buf.len() != buf.len() || out_buf.len() != buf.len() {
+        return 0;
+    }
     let total_bytes = (buf.len() as u128) * (iters as u128);
 
-    // 1. AEAD seal_in_place (AVX2 ChaCha20 + streaming Poly1305).
+    // 1. AEAD seal_in_place (stitched AVX2 8x ChaCha20 + Poly1305).
     let start_seal = Instant::now();
     let mut sink: u8 = 0;
     let mut i: usize = 0;
@@ -91,7 +104,7 @@ fn bench_aead(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], iter
     print_rate("Rattle AEAD seal", total_bytes, seal_us);
 
     // 2. AEAD open_in_place: precompute alternating tags for B0 and B1 = E(B0)
-    // so every iteration passes constant-time Poly1305 verification and decrypts in-place.
+    // so every iteration passes constant-time Poly1305 verification before decrypting in place.
     let otk = poly1305_key_gen(key, nonce);
     let tag0 = compute_aead_tag(&otk, aad, buf);
     let tag1 = seal_in_place(key, nonce, aad, buf);
@@ -112,6 +125,36 @@ fn bench_aead(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], iter
     }
     let open_us = start_open.elapsed().as_micros();
     print_rate("Rattle AEAD open", total_bytes, open_us);
+
+    // 3. AEAD seal_detached (out-of-place).
+    let start_seal_det = Instant::now();
+    i = 0;
+    while i < iters {
+        let tag = seal_detached(key, nonce, aad, buf, out_buf);
+        sink ^= tag[0];
+        i += 1;
+    }
+    let seal_det_us = start_seal_det.elapsed().as_micros();
+    print_rate("Rattle AEAD seal (detached)", total_bytes, seal_det_us);
+
+    // 4. AEAD open_detached (single-pass stitched AVX2 8x ChaCha20 decrypt + Poly1305 auth).
+    let det_tag = seal_detached(key, nonce, aad, buf, ct_buf);
+    let start_open_det = Instant::now();
+    i = 0;
+    while i < iters {
+        let ok = open_detached(key, nonce, aad, ct_buf, &det_tag, out_buf);
+        if !ok {
+            println!("AEAD open_detached verification failed at iter {}", i);
+            return sink;
+        }
+        if out_buf.len() > 0 {
+            sink ^= out_buf[0];
+        }
+        i += 1;
+    }
+    let open_det_us = start_open_det.elapsed().as_micros();
+    print_rate("Rattle AEAD open (detached)", total_bytes, open_det_us);
+
     if buf.len() > 0 {
         sink ^ buf[0]
     } else {
@@ -158,22 +201,45 @@ fn main() {
         check += 1;
     }
 
-    // Cross-check AEAD seal/open round-trip and tag verification on 1599 bytes.
+    // Cross-check AEAD seal/open (in-place and detached) round-trip and forgery zeroization on 1599 bytes.
     let mut aead_buf = a;
     let tag = seal_in_place(&key, &nonce, &aad, &mut aead_buf);
+    let mut det_ct = [0u8; 1599];
+    let det_tag = seal_detached(&key, &nonce, &aad, &a, &mut det_ct);
+    if !ct_eq_16(&tag, &det_tag) {
+        println!("AEAD DETACHED TAG MISMATCH");
+        return;
+    }
     let mut bad_tag = tag;
     bad_tag[0] ^= 1;
     if open_in_place(&key, &nonce, &aad, &mut aead_buf, &bad_tag) {
         println!("AEAD ACCEPTED FORGED TAG");
         return;
     }
-    if !open_in_place(&key, &nonce, &aad, &mut aead_buf, &tag) {
-        println!("AEAD REJECTED VALID TAG");
+    let mut det_out = [0xffu8; 1599];
+    if open_detached(&key, &nonce, &aad, &det_ct, &bad_tag, &mut det_out) {
+        println!("AEAD DETACHED ACCEPTED FORGED TAG");
         return;
     }
     check = 0;
     while check < 1599 {
-        if aead_buf[check] != a[check] {
+        if det_out[check] != 0 {
+            println!("AEAD DETACHED FAILED TO ZEROIZE ON FORGERY at byte {}", check);
+            return;
+        }
+        check += 1;
+    }
+    if !open_in_place(&key, &nonce, &aad, &mut aead_buf, &tag) {
+        println!("AEAD REJECTED VALID TAG");
+        return;
+    }
+    if !open_detached(&key, &nonce, &aad, &det_ct, &det_tag, &mut det_out) {
+        println!("AEAD DETACHED REJECTED VALID TAG");
+        return;
+    }
+    check = 0;
+    while check < 1599 {
+        if aead_buf[check] != a[check] || det_out[check] != a[check] {
             println!("AEAD ROUND-TRIP MISMATCH at byte {}", check);
             return;
         }
@@ -187,15 +253,19 @@ fn main() {
 
     // Benchmark 200 MiB (200 x 1 MiB) per tier.
     let mut buf = Vec::new();
+    let mut ct_buf = Vec::new();
+    let mut out_buf = Vec::new();
     let mut k: usize = 0;
     while k < 1024 * 1024 {
         buf.push(0x42);
+        ct_buf.push(0);
+        out_buf.push(0);
         k += 1;
     }
     bench_tier("Rattle scalar", &key, &nonce, &mut buf, 200, 0);
     bench_tier("Rattle Simd<u32, 8>", &key, &nonce, &mut buf, 200, 1);
     bench_tier("Rattle AVX2 asm fn", &key, &nonce, &mut buf, 200, 2);
     let s1 = bench_poly1305(&key, &buf, 200);
-    let s2 = bench_aead(&key, &nonce, &aad, &mut buf, 200);
+    let s2 = bench_aead(&key, &nonce, &aad, &mut buf, &mut ct_buf, &mut out_buf, 200);
     println!("Benchmark sink: {}", s1 ^ s2);
 }

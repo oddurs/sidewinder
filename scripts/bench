@@ -58,6 +58,11 @@ if ! ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/Stitched8x.antt stitc
   cat "$tmpdir/ks.err" >&2
   exit 1
 fi
+if ! ANTT_CACHE_DIR="$cache_dir" "$antt_bin" nf avx2/specs/StitchedOpen8x.antt stitched_open8x_bytes \
+  > "$tmpdir/ko.txt" 2>"$tmpdir/ko.err"; then
+  cat "$tmpdir/ko.err" >&2
+  exit 1
+fi
 
 python3 -c '
 import re, sys, pathlib
@@ -67,7 +72,8 @@ for i in range(1, len(sys.argv), 2):
 ' "$tmpdir/k2.txt" "$tmpdir/k2.bin" \
   "$tmpdir/k6.txt" "$tmpdir/k6.bin" \
   "$tmpdir/k8.txt" "$tmpdir/k8.bin" \
-  "$tmpdir/ks.txt" "$tmpdir/ks.bin"
+  "$tmpdir/ks.txt" "$tmpdir/ks.bin" \
+  "$tmpdir/ko.txt" "$tmpdir/ko.bin"
 
 printf '=== Reference C / OpenSSL (200 MiB) ===\n'
 ./bench/ref_bench
@@ -76,7 +82,7 @@ printf '\n=== Verified RattleAssembly AVX2 (%s run(s), 200 MiB each) ===\n' "$ru
 i=1
 while [ "$i" -le "$runs" ]; do
   printf -- '-- run %d/%d --\n' "$i" "$runs"
-  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" "$tmpdir/k8.bin" "$tmpdir/ks.bin" --bench
+  ./bench/verify_kernels "$tmpdir/k2.bin" "$tmpdir/k6.bin" "$tmpdir/k8.bin" "$tmpdir/ks.bin" "$tmpdir/ko.bin" --bench
   i=$((i + 1))
 done
 

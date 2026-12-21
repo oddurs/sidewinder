@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.chacha20_poly1305_aead.crate.given use copy_slice-given, zeroize_slice-given
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub copy_slice {𝓁} : copy_slice-given {𝓁, _}
+copy_slice = record {
+  copy = λ now.
+      (length now.dst.old ≡ length now.args.src.now)
+      × (now.len ≡ length now.args.src.now)
+      × (now.i ≤ now.len)
+      × ((j : ℕ) → j < now.i → get_or now.dst.old j 0 ≡ get_or now.args.src.now j 0);
+  copy-measure = λ now. now.len - now.i;
+}
+
+abbrev pub zeroize_slice {𝓁} : zeroize_slice-given {𝓁, _}
+zeroize_slice = record {
+  zero = λ now.
+      (length now.buf.old ≡ length now.args.buf.old)
+      × (now.len ≡ length now.args.buf.old)
+      × (now.i ≤ now.len)
+      × ((j : ℕ) → j < now.i → get_or now.buf.old j 0 ≡ 0);
+  zero-measure = λ now. now.len - now.i;
+}

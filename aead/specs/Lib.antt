@@ -1,7 +1,9 @@
 pub from Rattle.chacha20_avx2.specs use
-    IsStitchedSeal8x, implements_stitched8x, stitched8x_body
+    IsStitchedOpen8x, IsStitchedSeal8x, implements_stitched8x, implements_stitched_open8x,
+    stitched8x_body, stitched_open8x_body
 pub from Rattle.chacha20_spec.specs.Aead use
-    IsAeadOpen, IsAeadSeal, aead_mac_data, aead_mac_stream_eq, aead_open_of_seal,
+    IsAeadOpen, IsAeadOpenDetached, IsAeadSeal, aead_mac_data, aead_mac_stream_eq,
+    aead_open_detached_of_seal, aead_open_detached_zeroes_on_forged, aead_open_of_seal,
     aead_open_rejects_forged, aead_seal, aead_tag
 pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, keystream_byte, little_endian
 pub from Rattle.chacha20_spec.specs.Poly1305 use
