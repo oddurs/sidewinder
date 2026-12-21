@@ -5,6 +5,10 @@ pub from Rattle.chacha20_spec.specs.Aead use
     IsAeadOpen, IsAeadOpenDetached, IsAeadSeal, aead_mac_data, aead_mac_stream_eq,
     aead_open_detached_of_seal, aead_open_detached_zeroes_on_forged, aead_open_of_seal,
     aead_open_rejects_forged, aead_seal, aead_tag
+pub from Rattle.chacha20_spec.specs.XChaCha20 use
+    IsXChaCha20AeadOpen, IsXChaCha20AeadOpenDetached, IsXChaCha20AeadSeal, xchacha20_aead_seal,
+    xchacha20_aead_tag, xchacha20_open_detached_of_seal, xchacha20_open_detached_zeroes_on_forged,
+    xchacha20_open_of_seal, xchacha20_open_rejects_forged
 pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, keystream_byte, little_endian
 pub from Rattle.chacha20_spec.specs.Poly1305 use
     CLAMP_HI, CLAMP_LO, POLY1305_P, clamp_halves_eq, clamp_r, eval3, eval_r64, pad16, pad16_len,

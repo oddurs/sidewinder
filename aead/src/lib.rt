@@ -1,17 +1,19 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Formally verified RFC 8439 §2.8 AEAD_CHACHA20_POLY1305 (in-place and detached out-of-place).
+//! Formally verified RFC 8439 §2.8 `AEAD_CHACHA20_POLY1305` and IETF `draft-irtf-cfrg-xchacha`
+//! `AEAD_XCHACHA20_POLY1305` (in-place and detached out-of-place).
 //!
 //! Combines:
 //! - verified stitched 8-block AVX2 ChaCha20 + radix-2^64 `mulx`/`adc` Poly1305 seal and open kernels,
+//! - verified `HChaCha20` 256-bit subkey derivation (`chacha20_scalar::hchacha20`),
 //! - verified AVX2 ChaCha20 encryption (`chacha20_avx2::chacha20_xor`),
 //! - verified 4-lane SIMD / streaming radix-2^44 Poly1305 (`poly1305`), and
 //! - branch-free 16-byte tag verification (`poly1305::ct_eq_16`) with explicit output zeroization on
 //!   detached tag mismatch and zero heap allocations.
 
 use chacha20_avx2::{chacha20_xor, chacha20_xor_avx2_8x};
-use chacha20_scalar::chacha20_block_words;
+use chacha20_scalar::{chacha20_block_words, xchacha20_subkey, xchacha20_subnonce};
 use poly1305::{
     Poly1305, ct_eq_16, poly1305_finalize, poly1305_init, poly1305_update_block,
     poly1305_update_blocks, poly1305_update_padded,
@@ -430,6 +432,75 @@ pub fn open_detached(
     }
 }
 
+/// IETF `draft-irtf-cfrg-xchacha` §2.4 `AEAD_XCHACHA20_POLY1305` in-place authenticated encryption
+/// (192-bit / 24-byte nonce), backed by `HChaCha20` + stitched AVX2 8x ChaCha20+Poly1305.
+pub fn xchacha20_seal_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    data: &mut [u8],
+) -> [u8; 16]
+    ensures { specs.IsXChaCha20AeadSeal key.now nonce.now aad.now data.old data.new result }
+{
+    let subkey = xchacha20_subkey(key, nonce);
+    let subnonce = xchacha20_subnonce(nonce);
+    seal_in_place(&subkey, &subnonce, aad, data)
+}
+
+/// IETF `draft-irtf-cfrg-xchacha` §2.4 `AEAD_XCHACHA20_POLY1305` in-place verify-then-decrypt
+/// (192-bit / 24-byte nonce). Preserves `data` untouched on tag mismatch.
+pub fn xchacha20_open_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    data: &mut [u8],
+    tag: &[u8; 16],
+) -> bool
+    ensures { specs.IsXChaCha20AeadOpen key.now nonce.now aad.now data.old tag.now data.new result }
+{
+    let subkey = xchacha20_subkey(key, nonce);
+    let subnonce = xchacha20_subnonce(nonce);
+    open_in_place(&subkey, &subnonce, aad, data, tag)
+}
+
+/// IETF `draft-irtf-cfrg-xchacha` §2.4 `AEAD_XCHACHA20_POLY1305` detached out-of-place seal
+/// (192-bit / 24-byte nonce).
+pub fn xchacha20_seal_detached(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    pt: &[u8],
+    out: &mut [u8],
+) -> [u8; 16]
+    requires { length out.old ≡ length pt.now }
+    ensures { specs.IsXChaCha20AeadSeal key.now nonce.now aad.now pt.now out.new result }
+{
+    let subkey = xchacha20_subkey(key, nonce);
+    let subnonce = xchacha20_subnonce(nonce);
+    seal_detached(&subkey, &subnonce, aad, pt, out)
+}
+
+/// IETF `draft-irtf-cfrg-xchacha` §2.4 `AEAD_XCHACHA20_POLY1305` detached out-of-place open
+/// (192-bit / 24-byte nonce), backed by `HChaCha20` + single-pass stitched AVX2 8x open with
+/// explicit `out` zeroization on tag mismatch.
+pub fn xchacha20_open_detached(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    out: &mut [u8],
+) -> bool
+    requires { length out.old ≡ length ct.now }
+    ensures {
+        specs.IsXChaCha20AeadOpenDetached key.now nonce.now aad.now ct.now tag.now out.new result
+    }
+{
+    let subkey = xchacha20_subkey(key, nonce);
+    let subnonce = xchacha20_subnonce(nonce);
+    open_detached(&subkey, &subnonce, aad, ct, tag, out)
+}
+
 #[test]
 #[partial]
 fn test_aead_rfc8439_sunscreen_and_forgery() {
@@ -650,6 +721,88 @@ fn test_aead_rfc8439_sunscreen_and_forgery() {
     while i < 20000 {
         assert!(b20k[i] == 0x19);
         assert!(out20k[i] == 0x19);
+        i += 1;
+    }
+
+    // 11. IETF `draft-irtf-cfrg-xchacha-03` §A.3.1 `AEAD_XCHACHA20_POLY1305` sunscreen test vector.
+    let xnonce: [u8; 24] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+    ];
+    let expected_xct: [u8; 114] = [
+        0xbd, 0x6d, 0x17, 0x9d, 0x3e, 0x83, 0xd4, 0x3b,
+        0x95, 0x76, 0x57, 0x94, 0x93, 0xc0, 0xe9, 0x39,
+        0x57, 0x2a, 0x17, 0x00, 0x25, 0x2b, 0xfa, 0xcc,
+        0xbe, 0xd2, 0x90, 0x2c, 0x21, 0x39, 0x6c, 0xbb,
+        0x73, 0x1c, 0x7f, 0x1b, 0x0b, 0x4a, 0xa6, 0x44,
+        0x0b, 0xf3, 0xa8, 0x2f, 0x4e, 0xda, 0x7e, 0x39,
+        0xae, 0x64, 0xc6, 0x70, 0x8c, 0x54, 0xc2, 0x16,
+        0xcb, 0x96, 0xb7, 0x2e, 0x12, 0x13, 0xb4, 0x52,
+        0x2f, 0x8c, 0x9b, 0xa4, 0x0d, 0xb5, 0xd9, 0x45,
+        0xb1, 0x1b, 0x69, 0xb9, 0x82, 0xc1, 0xbb, 0x9e,
+        0x3f, 0x3f, 0xac, 0x2b, 0xc3, 0x69, 0x48, 0x8f,
+        0x76, 0xb2, 0x38, 0x35, 0x65, 0xd3, 0xff, 0xf9,
+        0x21, 0xf9, 0x66, 0x4c, 0x97, 0x63, 0x7d, 0xa9,
+        0x76, 0x88, 0x12, 0xf6, 0x15, 0xc6, 0x8b, 0x13,
+        0xb5, 0x2e,
+    ];
+    let expected_xtag: [u8; 16] = [
+        0xc0, 0x87, 0x59, 0x24, 0xc1, 0xc7, 0x98, 0x79,
+        0x47, 0xde, 0xaf, 0xd8, 0x78, 0x0a, 0xcf, 0x49,
+    ];
+    let mut xbuf = pt;
+    let xtag = xchacha20_seal_in_place(&key, &xnonce, &aad, &mut xbuf);
+    let mut xdet_ct = [0u8; 114];
+    let xdet_tag = xchacha20_seal_detached(&key, &xnonce, &aad, &pt, &mut xdet_ct);
+    i = 0;
+    while i < 114 {
+        assert!(xbuf[i] == expected_xct[i]);
+        assert!(xdet_ct[i] == expected_xct[i]);
+        i += 1;
+    }
+    assert!(ct_eq_16(&xtag, &expected_xtag));
+    assert!(ct_eq_16(&xdet_tag, &expected_xtag));
+
+    // Forged tag must preserve `xbuf` in-place and zeroize `xdet_out` detached.
+    let mut bad_xtag = xtag;
+    bad_xtag[0] ^= 1;
+    assert!(!xchacha20_open_in_place(&key, &xnonce, &aad, &mut xbuf, &bad_xtag));
+    let mut xdet_out = [0xeeu8; 114];
+    assert!(!xchacha20_open_detached(&key, &xnonce, &aad, &xdet_ct, &bad_xtag, &mut xdet_out));
+    i = 0;
+    while i < 114 {
+        assert!(xbuf[i] == expected_xct[i]);
+        assert!(xdet_out[i] == 0);
+        i += 1;
+    }
+    assert!(xchacha20_open_in_place(&key, &xnonce, &aad, &mut xbuf, &xtag));
+    assert!(xchacha20_open_detached(&key, &xnonce, &aad, &xdet_ct, &xdet_tag, &mut xdet_out));
+    i = 0;
+    while i < 114 {
+        assert!(xbuf[i] == pt[i]);
+        assert!(xdet_out[i] == pt[i]);
+        i += 1;
+    }
+
+    // 12. Multi-tier stitched XChaCha20-Poly1305 (1599 B = 3x512 stitched + 63 B tail) + forgery zeroization.
+    let mut xbig = [0x6bu8; 1599];
+    let xbig_tag = xchacha20_seal_in_place(&key, &xnonce, &aligned_aad, &mut xbig);
+    let mut xbig_bad = xbig_tag;
+    xbig_bad[15] ^= 0x80;
+    let mut xbig_out = [0xffu8; 1599];
+    assert!(!xchacha20_open_detached(&key, &xnonce, &aligned_aad, &xbig, &xbig_bad, &mut xbig_out));
+    i = 0;
+    while i < 1599 {
+        assert!(xbig_out[i] == 0);
+        i += 1;
+    }
+    assert!(xchacha20_open_detached(&key, &xnonce, &aligned_aad, &xbig, &xbig_tag, &mut xbig_out));
+    assert!(xchacha20_open_in_place(&key, &xnonce, &aligned_aad, &mut xbig, &xbig_tag));
+    i = 0;
+    while i < 1599 {
+        assert!(xbig[i] == 0x6b);
+        assert!(xbig_out[i] == 0x6b);
         i += 1;
     }
 }

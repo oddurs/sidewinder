@@ -24,3 +24,4 @@ pub from Stitched8xProof use IsStitchedSeal8x, implements_stitched8x
 pub from StitchedOpen8x use stitched_open8x_body, stitched_open8x_code
 pub from StitchedOpen8xProof use IsStitchedOpen8x, implements_stitched_open8x
 pub from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, keystream_byte
+pub from Rattle.chacha20_spec.specs.XChaCha20 use IsXChaCha20Xor

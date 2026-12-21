@@ -1,0 +1,120 @@
+-- IETF `draft-irtf-cfrg-xchacha` specification:
+--   §2.2 HChaCha20 256-bit subkey derivation (128-bit nonce, 20 rounds, no feed-forward),
+--   §2.3 XChaCha20 extended-nonce stream cipher (192-bit / 24-byte nonce), and
+--   §2.4 AEAD_XCHACHA20_POLY1305 authenticated encryption (in-place and detached),
+-- together with universal round-trip, forgery-preservation, and forgery-zeroization theorems.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.chacha20_spec.specs.Aead use
+    IsAeadOpen, IsAeadOpenDetached, IsAeadSeal, aead_open_detached_of_seal,
+    aead_open_detached_zeroes_on_forged, aead_open_of_seal, aead_open_rejects_forged, aead_seal,
+    aead_tag
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, Words, chacha20_xor, const0, const1, const2, const3, little_endian, read_le_u32,
+    rounds
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## 1. §2.2 HChaCha20 (256-bit key, 128-bit / 16-byte nonce -> 256-bit subkey)
+
+abbrev pub init_hchacha20 : List ℕ → List ℕ → Words
+init_hchacha20 key nonce16 = record {
+  w0 = const0;
+  w1 = const1;
+  w2 = const2;
+  w3 = const3;
+  w4 = read_le_u32 key 0;
+  w5 = read_le_u32 key 4;
+  w6 = read_le_u32 key 8;
+  w7 = read_le_u32 key 12;
+  w8 = read_le_u32 key 16;
+  w9 = read_le_u32 key 20;
+  w10 = read_le_u32 key 24;
+  w11 = read_le_u32 key 28;
+  w12 = read_le_u32 nonce16 0;
+  w13 = read_le_u32 nonce16 4;
+  w14 = read_le_u32 nonce16 8;
+  w15 = read_le_u32 nonce16 12;
+}
+
+abbrev pub hchacha20_words : List ℕ → List ℕ → Words
+hchacha20_words key nonce16 = rounds 10 (init_hchacha20 key nonce16)
+
+-- Serialize row 0 (`w0..w3`) and row 3 (`w12..w15`) in little-endian without feed-forward addition.
+abbrev pub hchacha20_serialize : Words → List ℕ
+hchacha20_serialize s =
+    little_endian 4 s.w0 ++ little_endian 4 s.w1 ++ little_endian 4 s.w2 ++ little_endian 4 s.w3
+    ++ little_endian 4 s.w12 ++ little_endian 4 s.w13 ++ little_endian 4 s.w14 ++ little_endian 4 s.w15
+
+abbrev pub hchacha20 : List ℕ → List ℕ → List ℕ
+hchacha20 key nonce16 = hchacha20_serialize (hchacha20_words key nonce16)
+
+-- ## 2. §2.3 XChaCha20 (256-bit key, 32-bit counter, 192-bit / 24-byte nonce)
+
+abbrev pub xchacha20_subnonce : List ℕ → List ℕ
+xchacha20_subnonce nonce24 = [ 0, 0, 0, 0 ] ++ take 8 (drop 16 nonce24)
+
+abbrev pub xchacha20_xor : List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+xchacha20_xor key counter nonce24 input =
+    chacha20_xor (hchacha20 key (take 16 nonce24)) counter (xchacha20_subnonce nonce24) input
+
+abbrev pub IsXChaCha20Xor : List ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsXChaCha20Xor key counter nonce24 input output =
+    IsChaCha20Xor (hchacha20 key (take 16 nonce24)) counter (xchacha20_subnonce nonce24) input output
+
+-- ## 3. §2.4 AEAD_XCHACHA20_POLY1305 (192-bit / 24-byte nonce)
+
+abbrev pub xchacha20_aead_tag : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+xchacha20_aead_tag key nonce24 aad ct =
+    aead_tag (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24) aad ct
+
+abbrev pub xchacha20_aead_seal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ × List ℕ
+xchacha20_aead_seal key nonce24 aad pt =
+    aead_seal (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24) aad pt
+
+abbrev pub IsXChaCha20AeadSeal :
+    List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+IsXChaCha20AeadSeal key nonce24 aad pt ct tag =
+    IsAeadSeal (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24) aad pt ct tag
+
+abbrev pub IsXChaCha20AeadOpen :
+    List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Bool → Type 0
+IsXChaCha20AeadOpen key nonce24 aad ct tag out ok =
+    IsAeadOpen (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24) aad ct tag out ok
+
+abbrev pub IsXChaCha20AeadOpenDetached :
+    List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Bool → Type 0
+IsXChaCha20AeadOpenDetached key nonce24 aad ct tag out ok =
+    IsAeadOpenDetached (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24) aad ct tag out ok
+
+-- ## 4. Universal AEAD_XCHACHA20_POLY1305 round-trip and forgery theorems
+
+pub xchacha20_open_of_seal : (key nonce24 aad pt ct tag out : List ℕ) (ok : Bool)
+    → IsXChaCha20AeadSeal key nonce24 aad pt ct tag
+    → IsXChaCha20AeadOpen key nonce24 aad ct tag out ok
+    → (ok ≡ true) × (out ≡ pt)
+xchacha20_open_of_seal key nonce24 =
+    aead_open_of_seal (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24)
+
+pub xchacha20_open_rejects_forged : (key nonce24 aad ct tag out : List ℕ) (ok : Bool)
+    → (tag ≡ xchacha20_aead_tag key nonce24 aad ct → ⊥)
+    → IsXChaCha20AeadOpen key nonce24 aad ct tag out ok
+    → (ok ≡ false) × (out ≡ ct)
+xchacha20_open_rejects_forged key nonce24 =
+    aead_open_rejects_forged (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24)
+
+pub xchacha20_open_detached_of_seal : (key nonce24 aad pt ct tag out : List ℕ) (ok : Bool)
+    → IsXChaCha20AeadSeal key nonce24 aad pt ct tag
+    → IsXChaCha20AeadOpenDetached key nonce24 aad ct tag out ok
+    → (ok ≡ true) × (out ≡ pt)
+xchacha20_open_detached_of_seal key nonce24 =
+    aead_open_detached_of_seal (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24)
+
+pub xchacha20_open_detached_zeroes_on_forged : (key nonce24 aad ct tag out : List ℕ) (ok : Bool)
+    → (tag ≡ xchacha20_aead_tag key nonce24 aad ct → ⊥)
+    → IsXChaCha20AeadOpenDetached key nonce24 aad ct tag out ok
+    → (ok ≡ false) × (length out ≡ length ct) × ((i : ℕ) → i < length out → get_or out i 0 ≡ 0)
+xchacha20_open_detached_zeroes_on_forged key nonce24 =
+    aead_open_detached_zeroes_on_forged (hchacha20 key (take 16 nonce24)) (xchacha20_subnonce nonce24)

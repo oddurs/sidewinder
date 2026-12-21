@@ -2,9 +2,11 @@ pub mod ChaCha20
 pub mod BitLaws
 pub mod Poly1305
 pub mod Aead
+pub mod XChaCha20
 pub mod Vectors
 
 pub from ChaCha20 use *
 pub from BitLaws use *
 pub from Poly1305 use *
 pub from Aead use *
+pub from XChaCha20 use *

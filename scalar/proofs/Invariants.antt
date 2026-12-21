@@ -2,13 +2,22 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.chacha20_scalar.crate.given use chacha20_block_words-given, chacha20_xor-given
+from Rattle.chacha20_scalar.crate.given use
+    chacha20_block_words-given, chacha20_xor-given, hchacha20_words-given
 from Rattle.chacha20_spec.specs.ChaCha20 use keystream_byte, rounds
 from native.List use get_or, length
 from std.Path use ◌≡◌
 
 abbrev pub chacha20_block_words {𝓁} : chacha20_block_words-given {𝓁, _}
 chacha20_block_words = record {
+  rounds = λ now.
+      (now.r ≤ 10)
+      × (rounds (10 - now.r) now.s ≡ rounds 10 now.init);
+  rounds-measure = λ now. 10 - now.r;
+}
+
+abbrev pub hchacha20_words {𝓁} : hchacha20_words-given {𝓁, _}
+hchacha20_words = record {
   rounds = λ now.
       (now.r ≤ 10)
       × (rounds (10 - now.r) now.s ≡ rounds 10 now.init);
