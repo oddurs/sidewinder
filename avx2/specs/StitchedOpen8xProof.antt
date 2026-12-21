@@ -2,7 +2,12 @@
 -- ChaCha20 decrypt + radix-2^64 `mulx`/`adc` Poly1305 authenticate kernel (`stitched_open8x_body`)
 -- satisfies both RFC 8439 `IsChaCha20Xor` (writing mutable `out` from immutable `ct`) and
 -- canonical `poly1305_acc` (over `ct`) on every buffer whose length is a multiple of 512
--- (including 0), with zero out-of-bounds accesses and preserved callee-saved registers.
+-- (including 0), with zero out-of-bounds accesses, zeroized stack/YMM secrets, and preserved
+-- callee-saved registers.
+--
+-- Also exports the shared 8-arg detached prologue, 512-byte out-of-place transpose-XOR-store, and
+-- canonical-reduction + stack/YMM-zeroization epilogue combinators reused by
+-- `StitchedSealDetached8xProof`.
 
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_avx2.specs.Kernel8x use double_round_8x_code, load_state_8x_code, pair_join_code
@@ -12,19 +17,20 @@ from Rattle.chacha20_avx2.specs.Kernel8xProof use
     lane_bcast_read_le, pair_join_ks_ok, preserve_init_frame, vec_set_other
 from Rattle.chacha20_avx2.specs.Poly16Lemmas use
     PolyAccReg, PolyKeySlots, block64_bytes, block_load_u64_at, block_stitched_double_round_at,
-    block_store_u64_at, canon_r64_ok, has_vert_of_vec, store_u64_keeps_slot, store_u64_other,
-    store_u64_same, take64_drop_eq
+    block_store_u64_at, block_wipe_poly_frame_8x_at, canon_r64_ok, has_vert_of_vec,
+    store_u64_keeps_slot, store_u64_other, store_u64_same, take64_drop_eq
 from Rattle.chacha20_avx2.specs.Round8xLemmas use
     FrameAreaAt, FrameSlot, HasVert, block_double_round_8x_at, block_load_slot_at,
     block_store_slot_at, block_vpaddd_slot_at, store_frame_slot_other, store_frame_slot_same,
     store_frame_u64_other
 from Rattle.chacha20_avx2.specs.RoundLemmas use step_pure, v_add
-from Rattle.chacha20_avx2.specs.Stitched8x use canon_r64_code, stitched_double_round_8x_code
+from Rattle.chacha20_avx2.specs.Stitched8x use
+    canon_r64_code, stitched_double_round_8x_code, wipe_poly_frame_8x_code
 from Rattle.chacha20_avx2.specs.Stitched8xProof use IsPoly64Absorb
 from Rattle.chacha20_avx2.specs.StitchedOpen8x use
     epilogue_open_code, half_store_open_8x_code, lblo_done, lblo_outer, lblo_pure_round,
-    lblo_stitch_round, pair_join_xor32_open_code, stitched_open8x_body, stitched_open8x_code,
-    store_512_open_code
+    lblo_stitch_round, pair_join_xor32_open_code, prologue_open_code, restore_open_code,
+    stitched_open8x_body, stitched_open8x_code, store_512_open_code
 from Rattle.chacha20_avx2.specs.Transpose8xLemmas use
     bcast32_lt, inc8_val, inc8_val_lt, lane_const0, lane_const1, lane_const2, lane_const3,
     xor32_byte_mem
@@ -71,22 +77,22 @@ IsStitchedOpen8x key counter nonce ct _ poly out_new poly_new =
     IsChaCha20Xor key counter nonce ct out_new
     × IsPoly64Absorb poly ct poly_new
 
--- ## 2. Scalar frame slots invariant (`[rsi + 672..768]` = `base_idx + 84 .. base_idx + 96`)
+-- ## 2. Shared detached scalar-frame & entry-bounds invariants (`[rsi + 672..768]` = `base_idx + 84..96`)
 
-record ScalarFrameOpen (base_idx : ℕ) (f : ℕ → ℕ) (entry : Entry) (len poly_ptr r0 r1 : ℕ) : Type 0 where
-  rbx_s  : f (base_idx + 84) ≡ entry.general rbx
-  rbp_s  : f (base_idx + 85) ≡ entry.general rbp
-  r12_s  : f (base_idx + 86) ≡ entry.general r12
-  r13_s  : f (base_idx + 87) ≡ entry.general r13
-  r14_s  : f (base_idx + 88) ≡ entry.general r14
-  r15_s  : f (base_idx + 89) ≡ entry.general r15
-  ct_s   : f (base_idx + 90) ≡ entry.general rcx
-  len_s  : f (base_idx + 91) ≡ len
-  poly_s : f (base_idx + 92) ≡ poly_ptr
-  out_s  : f (base_idx + 96) ≡ entry.general r9
-  key_s  : PolyKeySlots base_idx f r0 r1
+pub record ScalarFrameOpen (base_idx : ℕ) (f : ℕ → ℕ) (entry : Entry) (len poly_ptr r0 r1 : ℕ) : Type 0 where
+  pub rbx_s  : f (base_idx + 84) ≡ entry.general rbx
+  pub rbp_s  : f (base_idx + 85) ≡ entry.general rbp
+  pub r12_s  : f (base_idx + 86) ≡ entry.general r12
+  pub r13_s  : f (base_idx + 87) ≡ entry.general r13
+  pub r14_s  : f (base_idx + 88) ≡ entry.general r14
+  pub r15_s  : f (base_idx + 89) ≡ entry.general r15
+  pub ct_s   : f (base_idx + 90) ≡ entry.general rcx
+  pub len_s  : f (base_idx + 91) ≡ len
+  pub poly_s : f (base_idx + 92) ≡ poly_ptr
+  pub out_s  : f (base_idx + 96) ≡ entry.general r9
+  pub key_s  : PolyKeySlots base_idx f r0 r1
 
-preserve_scalar_frame_open :
+pub preserve_scalar_frame_open :
     (base_idx : ℕ) (f f' : ℕ → ℕ) (entry : Entry) (len poly_ptr r0 r1 : ℕ)
     → ((idx : ℕ) → base_idx + 84 ≤ idx → f' idx ≡ f idx)
     → ScalarFrameOpen base_idx f entry len poly_ptr r0 r1
@@ -112,93 +118,116 @@ preserve_scalar_frame_open base_idx f f' entry len poly_ptr r0 r1 keep sf = reco
   };
 }
 
--- ## 3. Shared instruction suffixes matching `stitched_open8x_code` definitionally
+pub record EntryBoundsOpen (src out : List ℕ) (entry : Entry) : Type 0 where
+  pub rdi_fit   : entry.general rdi + 32 < 2 ^ 64
+  pub rdx_fit   : entry.general rdx + 12 < 2 ^ 64
+  pub rcx_fit   : entry.general rcx + length src < 2 ^ 64
+  pub r9_fit    : entry.general r9 + length out < 2 ^ 64
+  pub poly_fit  : word_at entry 7 + 48 < 2 ^ 64
+  pub stack_fit : entry.general rsp + 24 < 2 ^ 64
+  pub rsp_mod   : entry.general rsp % 16 ≡ 8
+  pub rsp_lo    : 1024 ≤ entry.general rsp
+  pub rsp_hi    : entry.general rsp < 2 ^ 64
+  pub rbx_lt    : entry.general rbx < 2 ^ 64
+  pub rbp_lt    : entry.general rbp < 2 ^ 64
+  pub r12_lt    : entry.general r12 < 2 ^ 64
+  pub r13_lt    : entry.general r13 < 2 ^ 64
+  pub r14_lt    : entry.general r14 < 2 ^ 64
+  pub r15_lt    : entry.general r15 < 2 ^ 64
+  pub rcx_lt    : entry.general rcx < 2 ^ 64
+  pub r9_lt     : entry.general r9 < 2 ^ 64
 
-abbrev tail_restore_open_code : List Instruction
-tail_restore_open_code =
-    [ mov m_rax (at m_rsi 736)
-    , mov (at m_rax 0) m_r8
-    , mov (at m_rax 8) m_rbx
-    , mov (at m_rax 16) m_rbp
-    , mov m_rbx (at m_rsi 672)
-    , mov m_rbp (at m_rsi 680)
-    , mov m_r12 (at m_rsi 688)
-    , mov m_r13 (at m_rsi 696)
-    , mov m_r14 (at m_rsi 704)
-    , mov m_r15 (at m_rsi 712)
-    , add m_rsp (imm 848)
-    , vzeroupper
-    , ret
+abbrev pub detached_arguments : (key : List ℕ) (counter : ℕ) (nonce src out poly : List ℕ) → List Argument
+detached_arguments key counter nonce src out poly =
+    [ shared (array (unsigned size8) 32) key
+    , by_value (unsigned size32) counter
+    , shared (array (unsigned size8) 12) nonce
+    , shared_slice (unsigned size8) src
+    , unique_slice (unsigned size8) out
+    , unique (array (unsigned size64) 6) poly
     ]
 
-abbrev outer_open_after_store_code : List Instruction
-outer_open_after_store_code = jmp lblo_outer ∷ epilogue_open_code
+pub record DetachedValid (key : List ℕ) (counter : ℕ) (nonce src out poly : List ℕ) : Type 0 where
+  pub valid    : AreValid (detached_arguments key counter nonce src out poly)
+  pub aligned  : length src % 512 ≡ 0
+  pub hlen_eq  : length out ≡ length src
+  pub hh2_le   : get_or poly 2 0 ≤ 4
+  pub hr0_lt   : get_or poly 3 0 < 2 ^ 60
+  pub hr1_lt   : get_or poly 4 0 < 2 ^ 60
+  pub hr1_mod4 : get_or poly 4 0 % 4 ≡ 0
+  pub hs1_eq   : get_or poly 5 0 ≡ get_or poly 4 0 + get_or poly 4 0 / 4
 
-abbrev outer_open_after_pure_code : List Instruction
-outer_open_after_pure_code =
-    [ dec m_r10
-    , jnz lblo_pure_round
-    ]
-    ++ store_512_open_code
-    ++ outer_open_after_store_code
+abbrev pub detached_wanted : (key : List ℕ) (counter : ℕ) (nonce src : List ℕ) → ℕ → ℕ
+detached_wanted key counter nonce src i =
+    bit_xor (get_or src i 0) (keystream_byte key counter nonce i)
 
-abbrev outer_open_after_stitch_code : List Instruction
-outer_open_after_stitch_code =
-    [ add m_r11 (imm 64)
-    , dec m_r10
-    , jnz lblo_stitch_round
-    , mov m_r10 (imm 2)
-    , label lblo_pure_round
-    ]
-    ++ double_round_8x_code
-    ++ outer_open_after_pure_code
+abbrev pub detached_wanted_list : (key : List ℕ) (counter : ℕ) (nonce src : List ℕ) → List ℕ
+detached_wanted_list key counter nonce src =
+    tabulated (length src) (detached_wanted key counter nonce src)
 
-abbrev outer_open_after_load_code : List Instruction
-outer_open_after_load_code =
-    [ mov m_r11 (at m_rsi 720)
-    , add m_r11 m_r9
-    , mov m_r10 (imm 8)
-    , label lblo_stitch_round
-    ]
-    ++ stitched_double_round_8x_code
-    ++ outer_open_after_stitch_code
+abbrev pub detached_poly_out : (poly poly_msg : List ℕ) → List ℕ
+detached_poly_out poly poly_msg =
+    let h0 = get_or poly 0 0 in
+    let h1 = get_or poly 1 0 in
+    let h2 = get_or poly 2 0 in
+    let r0 = get_or poly 3 0 in
+    let r1 = get_or poly 4 0 in
+    let s1 = get_or poly 5 0 in
+    let r = r0 + 2 ^ 64 * r1 in
+    let acc_init = eval_r64 h0 h1 h2 % POLY1305_P in
+    let af = poly1305_acc r acc_init poly_msg in
+    [ af % 2 ^ 64, (af / 2 ^ 64) % 2 ^ 64, af / 2 ^ 128, r0, r1, s1 ]
 
-abbrev outer_open_from_load_code : List Instruction
-outer_open_from_load_code = load_state_8x_code ++ outer_open_after_load_code
+pub detached_poly_out_valid :
+    (poly poly_msg : List ℕ)
+    → get_or poly 3 0 < 2 ^ 60
+    → get_or poly 4 0 < 2 ^ 60
+    → get_or poly 5 0 ≡ get_or poly 4 0 + get_or poly 4 0 / 4
+    → (i : ℕ) → i < 6 → get_or (detached_poly_out poly poly_msg) i 0 < 2 ^ 64
+detached_poly_out_valid poly poly_msg hr0_lt hr1_lt hs1_eq i hi =
+    let r = get_or poly 3 0 + 2 ^ 64 * get_or poly 4 0 in
+    let acc_init = eval_r64 (get_or poly 0 0) (get_or poly 1 0) (get_or poly 2 0) % POLY1305_P in
+    let af = poly1305_acc r acc_init poly_msg in
+    let hacc_lt : af < POLY1305_P =
+      let hm = poly1305_acc_mod r acc_init poly_msg (mod-mod _ POLY1305_P) in
+      omega only hm in
+    elim i as (λ k. k < 6 → get_or (detached_poly_out poly poly_msg) k 0 < 2 ^ 64) [
+      | zero ↦ λ _. omega
+      | suc zero ↦ λ _. omega
+      | suc (suc zero) ↦ λ _. omega only hacc_lt
+      | suc (suc (suc zero)) ↦ λ _. omega only hr0_lt
+      | suc (suc (suc (suc zero))) ↦ λ _. omega only hr1_lt
+      | suc (suc (suc (suc (suc zero)))) ↦ λ _. rw hs1_eq (omega only hr1_lt)
+      | suc (suc (suc (suc (suc (suc _))))) ↦ λ h. absurd (omega only h)
+    ] hi
 
-abbrev outer_open_entry_code : List Instruction
-outer_open_entry_code =
-    [ label lblo_outer
-    , mov m_rax (at m_rsi 728)
-    , cmp m_r9 m_rax
-    , jae lblo_done
-    ]
-    ++ outer_open_from_load_code
+abbrev pub detached_call :
+    (key : List ℕ) (counter : ℕ) (nonce src out poly poly_msg : List ℕ) → List Passed
+detached_call key counter nonce src out poly poly_msg =
+    passed (detached_arguments key counter nonce src out poly)
+      (detached_wanted_list key counter nonce src, (detached_poly_out poly poly_msg, tt))
 
--- ## 4. Proof module parameterized by the call arguments
+abbrev pub detached_job :
+    (key : List ℕ) (counter : ℕ) (nonce src out poly poly_msg : List ℕ)
+    (kernel_code : List Instruction) (entry : Entry) → Job
+detached_job key counter nonce src out poly poly_msg kernel_code entry =
+    job kernel_code (detached_call key counter nonce src out poly poly_msg) none entry
 
-mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
-  abbrev arguments : List Argument
-  arguments =
-      [ shared (array (unsigned size8) 32) key
-      , by_value (unsigned size32) counter
-      , shared (array (unsigned size8) 12) nonce
-      , shared_slice (unsigned size8) ct
-      , unique_slice (unsigned size8) out
-      , unique (array (unsigned size64) 6) poly
-      ]
+abbrev pub detached_base_idx : Entry → ℕ
+detached_base_idx entry =
+    (((entry.general rsp - 848 + 31) / 32) * 32 - (entry.general rsp - 1024)) / 8
 
+-- ## 3. Shared detached out-of-place ChaCha20 + Poly1305 proof combinators
+-- Parameterized over `poly_msg` (`ct` for detached open, `wanted_list` for detached seal) and
+-- `kernel_code` so both detached 8x kernels share 100% of prologue, 512B transpose-XOR-store,
+-- and canonical-reduction + stack/YMM-zeroization epilogue proofs.
+
+mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly poly_msg : List ℕ) (kernel_code : List Instruction) where
   abbrev ct_orig : ℕ → ℕ
   ct_orig i = get_or ct i 0
 
   abbrev out_orig : ℕ → ℕ
   out_orig i = get_or out i 0
-
-  abbrev wanted : ℕ → ℕ
-  wanted i = bit_xor (ct_orig i) (keystream_byte key counter nonce i)
-
-  abbrev wanted_list : List ℕ
-  wanted_list = tabulated (length ct) wanted
 
   abbrev h0_in : ℕ
   h0_in = get_or poly 0 0
@@ -225,52 +254,11 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
   acc0 = eval_r64 h0_in h1_in h2_in % POLY1305_P
 
   abbrev acc_final : ℕ
-  acc_final = poly1305_acc r_val acc0 ct
+  acc_final = poly1305_acc r_val acc0 poly_msg
 
-  abbrev poly_out : List ℕ
-  poly_out =
-      [ acc_final % 2 ^ 64
-      , (acc_final / 2 ^ 64) % 2 ^ 64
-      , acc_final / 2 ^ 128
-      , r0_in
-      , r1_in
-      , s1_in
-      ]
-
-  abbrev call : List Passed
-  call = passed arguments (wanted_list, (poly_out, tt))
-
-  record EntryBoundsOpen (entry : Entry) : Type 0 where
-    rdi_fit   : entry.general rdi + 32 < 2 ^ 64
-    rdx_fit   : entry.general rdx + 12 < 2 ^ 64
-    rcx_fit   : entry.general rcx + length ct < 2 ^ 64
-    r9_fit    : entry.general r9 + length out < 2 ^ 64
-    poly_fit  : word_at entry 7 + 48 < 2 ^ 64
-    stack_fit : entry.general rsp + 24 < 2 ^ 64
-    rsp_mod   : entry.general rsp % 16 ≡ 8
-    rsp_lo    : 1024 ≤ entry.general rsp
-    rsp_hi    : entry.general rsp < 2 ^ 64
-    rbx_lt    : entry.general rbx < 2 ^ 64
-    rbp_lt    : entry.general rbp < 2 ^ 64
-    r12_lt    : entry.general r12 < 2 ^ 64
-    r13_lt    : entry.general r13 < 2 ^ 64
-    r14_lt    : entry.general r14 < 2 ^ 64
-    r15_lt    : entry.general r15 < 2 ^ 64
-    rcx_lt    : entry.general rcx < 2 ^ 64
-    r9_lt     : entry.general r9 < 2 ^ 64
-
-  mod _ (entry : Entry) (valid : AreValid arguments)
-      (aligned : length ct % 512 ≡ 0)
-      (hlen_eq : length out ≡ length ct)
-      (hh2_le : h2_in ≤ 4)
-      (hr0_lt : r0_in < 2 ^ 60)
-      (hr1_lt : r1_in < 2 ^ 60)
-      (hr1_mod4 : r1_in % 4 ≡ 0)
-      (hs1_eq : s1_in ≡ r1_in + r1_in / 4)
-      (bounds : EntryBoundsOpen entry) where
-
-    abbrev this : Job
-    this = job stitched_open8x_code call none entry
+  mod _ (entry : Entry)
+      (dv : DetachedValid key counter nonce ct out poly)
+      (bounds : EntryBoundsOpen ct out entry) where
 
     abbrev rsp0 : ℕ
     rsp0 = entry.general rsp
@@ -278,37 +266,35 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
     abbrev poly_ptr : ℕ
     poly_ptr = word_at entry 7
 
-    abbrev base_idx : ℕ
-    base_idx = (((rsp0 - 848 + 31) / 32) * 32 - (rsp0 - 1024)) / 8
-
-    base_idx_ok :
-        ((rsp0 - 848 + 31) / 32) * 32 ≡ (rsp0 - 1024) + 8 * base_idx
-        × base_idx + 97 ≤ 128
-    base_idx_ok =
+    pub detached_base_idx_ok :
+        ((rsp0 - 848 + 31) / 32) * 32 ≡ (rsp0 - 1024) + 8 * detached_base_idx entry
+        × detached_base_idx entry + 97 ≤ 128
+    detached_base_idx_ok =
         let hmod = bounds.rsp_mod in
         let hlo = bounds.rsp_lo in
         (omega only (hmod, hlo), omega only (hmod, hlo))
 
-    hf : FrameAreaAt 5 this rsp0 base_idx
-    hf = (refl, bounds.rsp_lo, bounds.rsp_hi, omega only base_idx_ok.1)
+    pub detached_hf :
+        FrameAreaAt 5 (detached_job key counter nonce ct out poly poly_msg kernel_code entry) rsp0 (detached_base_idx entry)
+    detached_hf = (refl, bounds.rsp_lo, bounds.rsp_hi, omega only detached_base_idx_ok.1)
 
     key_len : length key ≡ 32
-    key_len = valid.0.0
+    key_len = dv.valid.0.0
 
     key_ok : (i : ℕ) → i < 32 → get_or key i 0 < 256
-    key_ok = valid.0.1
+    key_ok = dv.valid.0.1
 
     nonce_len : length nonce ≡ 12
-    nonce_len = valid.1.1.0.0
+    nonce_len = dv.valid.1.1.0.0
 
     nonce_ok : (i : ℕ) → i < 12 → get_or nonce i 0 < 256
-    nonce_ok = valid.1.1.0.1
+    nonce_ok = dv.valid.1.1.0.1
 
     ct_ok : (i : ℕ) → i < length ct → ct_orig i < 256
-    ct_ok = valid.1.1.1.0.1
+    ct_ok = dv.valid.1.1.1.0.1
 
     poly_ok : (i : ℕ) → i < 6 → get_or poly i 0 < 2 ^ 64
-    poly_ok = valid.1.1.1.1.1.0.1
+    poly_ok = dv.valid.1.1.1.1.1.0.1
 
     len_lt_64 : length ct < 2 ^ 64
     len_lt_64 = omega only bounds.rcx_fit
@@ -316,10 +302,23 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
     poly_ptr_lt : poly_ptr < 2 ^ 64
     poly_ptr_lt = omega only bounds.poly_fit
 
-    -- ## 5. 512-byte transpose & out-of-place XOR-store lemmas (frame area 5, ct area 2, out area 3)
+    abbrev d_job : Job
+    d_job = detached_job key counter nonce ct out poly poly_msg kernel_code entry
+
+    abbrev d_base_idx : ℕ
+    d_base_idx = detached_base_idx entry
+
+    abbrev d_wanted : ℕ → ℕ
+    d_wanted = detached_wanted key counter nonce ct
+
+    abbrev d_wanted_list : List ℕ
+    d_wanted_list = detached_wanted_list key counter nonce ct
+
+    abbrev d_poly_out : List ℕ
+    d_poly_out = detached_poly_out poly poly_msg
 
     abbrev OutMatches : (ℕ → Bool) → (ℕ → ℕ) → Type 0
-    OutMatches P f = (j : ℕ) → f j ≡ cond (P j) (wanted j) (out_orig j)
+    OutMatches P f = (j : ℕ) → f j ≡ cond (P j) (d_wanted j) (out_orig j)
 
     xor32_mem_open_ok : (r i rel : ℕ) (rest : List Instruction)
         (s : Registers) (c : Contents) (P : ℕ → Bool)
@@ -337,13 +336,14 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
             → ((k : ℕ) → (k ≡ r → ⊥) → s'.vector k ≡ s.vector k)
             → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
             → OutMatches P' (c' 3)
-            → Block this rest s' c')
-        → Block this
+            → Block d_job rest s' c')
+        → Block d_job
             (vpxord (vector bits256 r) (vector bits256 r) (at m_r11 rel)
              ∷ vmovdqu (at m_r12 rel) (vector bits256 r)
              ∷ rest) s c
     xor32_mem_open_ok r i rel rest s c P hr11 hr12 hfit hct hout hks cont =
         let pos = i + rel in
+        let hlen_eq = dv.hlen_eq in
         within 2 pos (rw hr11 (omega bounds.rcx_fit), omega, refl) (
           within 3 pos
             (rw hr12 (omega only (hfit, hlen_eq, bounds.r9_fit)), omega only (hfit, hlen_eq), refl)
@@ -362,7 +362,7 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                      let keep : stored size8 pos 32 xval (c 3) j ≡ c 3 j =
                        unfold stored in (grind_qf only out_rng) in
                      let eq_p : P' j ≡ P j = grind_qf only out_rng in
-                     keep ∙ hout j ∙ ap (λ b. cond b (wanted j) (out_orig j)) (sym eq_p)
+                     keep ∙ hout j ∙ ap (λ b. cond b (d_wanted j) (out_orig j)) (sym eq_p)
                  | inr inside ↦
                      let m = j - pos in
                      let hm : m < 32 = omega in
@@ -377,7 +377,7 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                        hks m hm ∙ ap (keystream_byte key counter nonce) eq_j in
                      let eq_t : P' j ≡ true = grind_qf only inside in
                      wr ∙ xb ∙ (λ t. bit_xor (b_ct t) (ks_j t))
-                     ∙ ap (λ b. cond b (wanted j) (out_orig j)) (sym eq_t)
+                     ∙ ap (λ b. cond b (d_wanted j) (out_orig j)) (sym eq_t)
                ] in
              rw ((eqb-eq-true_iff r r).1 refl)
                (cont s' c' refl
@@ -410,8 +410,8 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                 → s'.vector k ≡ s.vector k)
             → ((ar : ℕ) → (ar ≡ 3 → ⊥) → c' ar ≡ c ar)
             → OutMatches P' (c' 3)
-            → Block this rest s' c')
-        → Block this
+            → Block d_job rest s' c')
+        → Block d_job
             (pair_join_xor32_open_code a b t0 t1 (64 * b_lo + 32 * h) (64 * (b_lo + 4) + 32 * h) ++ rest)
             s c
     pair_join_xor32_open_ok a b t0 t1 i h b_lo rest s c P fin
@@ -442,21 +442,21 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
         (s : Registers) (c : Contents) (fin : ℕ → Words)
         → h < 2 → i % 64 ≡ 0 → i + 512 ≤ length ct
         → ((p q : ℕ) → p < 10 → q < 10 → reg p ≡ reg q → p ≡ q)
-        → s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
+        → s.general rsi ≡ (rsp0 - 1024) + 8 * d_base_idx
         → s.general r11 ≡ entry.general rcx + i
         → s.general r12 ≡ entry.general r9 + i
         → c 2 ≡ ct_orig
-        → HasInitFrame base_idx (c 5) key nonce (counter + i / 64)
+        → HasInitFrame d_base_idx (c 5) key nonce (counter + i / 64)
         → OutMatches (half_pred i h) (c 3)
         → (iv0 iv1 iv2 iv3 iv4 iv5 iv6 iv7 : ℕ)
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 0) iv0 → iv0 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 1) iv1 → iv1 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 2) iv2 → iv2 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 3) iv3 → iv3 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 4) iv4 → iv4 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 5) iv5 → iv5 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 6) iv6 → iv6 < 2 ^ 256
-        → FrameSlot base_idx (c 5) (4 + 8 * h + 7) iv7 → iv7 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 0) iv0 → iv0 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 1) iv1 → iv1 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 2) iv2 → iv2 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 3) iv3 → iv3 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 4) iv4 → iv4 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 5) iv5 → iv5 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 6) iv6 → iv6 < 2 ^ 256
+        → FrameSlot d_base_idx (c 5) (4 + 8 * h + 7) iv7 → iv7 < 2 ^ 256
         → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector (reg 0)) iv0) ≡ hword_lo h (fin b) 0)
         → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector (reg 1)) iv1) ≡ hword_lo h (fin b) 1)
         → ((b : ℕ) → b < 8 → lane size32 b (v_add (s.vector (reg 2)) iv2) ≡ hword_lo h (fin b) 2)
@@ -471,8 +471,8 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
             → ((k : ℕ) → ((p : ℕ) → p < 10 → (k ≡ reg p → ⊥)) → s'.vector k ≡ s.vector k)
             → ((a : ℕ) → (a ≡ 3 → ⊥) → c' a ≡ c a)
             → OutMatches (half_pred i (h + 1)) (c' 3)
-            → Block this rest s' c')
-        → Block this
+            → Block d_job rest s' c')
+        → Block d_job
             (half_store_open_8x_code h (reg 0) (reg 1) (reg 2) (reg 3)
                (reg 4) (reg 5) (reg 6) (reg 7) (reg 8) (reg 9) ++ rest)
             s c
@@ -490,8 +490,8 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
         let p2_code = pair_join_xor32_open_code s0 a0 b0 b2 (128 + off) (384 + off) ++ p3_code in
         let p1_code = pair_join_xor32_open_code a3 b3 b0 b2 (64 + off) (320 + off) ++ p2_code in
         let p0_code = pair_join_xor32_open_code a1 b1 b0 b2 (0 + off) (256 + off) ++ p1_code in
-        block_add_transpose_half_8x_at 5 this rsp0 base_idx h reg p0_code s c fin
-          hf hh hinj hrsi
+        block_add_transpose_half_8x_at 5 d_job rsp0 d_base_idx h reg p0_code s c fin
+          detached_hf hh hinj hrsi
           iv0 iv1 iv2 iv3 iv4 iv5 iv6 iv7
           hfs0 hlt0 hfs1 hlt1 hfs2 hlt2 hfs3 hlt3 hfs4 hlt4 hfs5 hlt5 hfs6 hlt6 hfs7 hlt7
           ha0 ha1 ha2 ha3 hb0 hb1 hb2 hb3
@@ -587,7 +587,7 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                                                                  || half_pred i h j))))))))
                                     ≡ half_pred i (h + 1) j =
                                 grind_qf only (hh, h64) in
-                              hb3' j ∙ ap (λ b. cond b (wanted j) (out_orig j)) eq_p in
+                              hb3' j ∙ ap (λ b. cond b (d_wanted j) (out_orig j)) eq_p in
                             cont sp3 cp3
                               (hg3 ∙ hg2 ∙ hg1 ∙ hg0 ∙ hg_tr)
                               (λ k hk.
@@ -599,20 +599,37 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                               (λ ar hne. hc3 ar hne ∙ hc2 ar hne ∙ hc1 ar hne ∙ hc0 ar hne)
                               collapse)))))
 
-    -- ## 6. Stitched open loop invariant & shared load/store helpers
+    pub record StitchOpenState (i poly_done : ℕ) (s : Registers) (c : Contents) : Type 0 where
+      pub rsp_eq   : s.general rsp ≡ rsp0 - 848
+      pub rsi_eq   : s.general rsi ≡ (rsp0 - 1024) + 8 * d_base_idx
+      pub r9_eq    : s.general r9 ≡ i
+      pub frame_ok : HasInitFrame d_base_idx (c 5) key nonce (counter + i / 64)
+      pub scal_ok  : ScalarFrameOpen d_base_idx (c 5) entry (length ct) poly_ptr r0_in r1_in
+      pub ct_ro    : c 2 ≡ ct_orig
+      pub poly_ro  : (k : ℕ) → 3 ≤ k → k < 6 → c 4 k ≡ get_or poly k 0
+      pub filled   : IsFilled i out_orig d_wanted (c 3)
+      pub acc_ok   : PolyAccReg s r_val (poly1305_acc r_val acc0 (take poly_done poly_msg))
 
-    record StitchOpenState (i poly_done : ℕ) (s : Registers) (c : Contents) : Type 0 where
-      rsp_eq   : s.general rsp ≡ rsp0 - 848
-      rsi_eq   : s.general rsi ≡ (rsp0 - 1024) + 8 * base_idx
-      r9_eq    : s.general r9 ≡ i
-      frame_ok : HasInitFrame base_idx (c 5) key nonce (counter + i / 64)
-      scal_ok  : ScalarFrameOpen base_idx (c 5) entry (length ct) poly_ptr r0_in r1_in
-      ct_ro    : c 2 ≡ ct_orig
-      poly_ro  : (k : ℕ) → 3 ≤ k → k < 6 → c 4 k ≡ get_or poly k 0
-      filled   : IsFilled i out_orig wanted (c 3)
-      acc_ok   : PolyAccReg s r_val (poly1305_acc r_val acc0 (take poly_done ct))
+    pub detached_state_of_dec : (i p : ℕ) (s : Registers) (c : Contents)
+        → StitchOpenState i p s c → StitchOpenState i p (step_pure [ dec m_r10 ] s) c
+    detached_state_of_dec _ _ _ _ st = record {
+      rsp_eq   = st.rsp_eq;
+      rsi_eq   = st.rsi_eq;
+      r9_eq    = st.r9_eq;
+      frame_ok = st.frame_ok;
+      scal_ok  = st.scal_ok;
+      ct_ro    = st.ct_ro;
+      poly_ro  = st.poly_ro;
+      filled   = st.filled;
+      acc_ok   = record {
+        h0_lt  = st.acc_ok.h0_lt;
+        h1_lt  = st.acc_ok.h1_lt;
+        h2_le  = st.acc_ok.h2_le;
+        acc_eq = st.acc_ok.acc_eq;
+      };
+    }
 
-    block_store_512_open : (i poly_done : ℕ) (rest : List Instruction)
+    pub block_store_512_open : (i poly_done : ℕ) (rest : List Instruction)
         (s : Registers) (c : Contents) (ws0 ws : ℕ → Words)
         → i % 512 ≡ 0 → i + 512 ≤ length ct
         → StitchOpenState i poly_done s c
@@ -621,10 +638,12 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
         → HasVert s ws
         → ((s' : Registers) (c' : Contents)
             → StitchOpenState (i + 512) poly_done s' c'
-            → Block this rest s' c')
-        → Block this (store_512_open_code ++ rest) s c
+            → Block d_job rest s' c')
+        → Block d_job (store_512_open_code ++ rest) s c
     block_store_512_open i poly_done rest s c ws0 ws h512 hfit now hws0 hws hv cont =
         let hfr = now.frame_ok in
+        let hlen_eq = dv.hlen_eq in
+        let base_idx = d_base_idx in
         let fin = λ (b : ℕ). add_words (ws b) (ws0 b) in
         let hfin : (b : ℕ) → b < 8 → fin b ≡ chacha20_block_words key ((counter + i / 64 + b) % 2 ^ 32) nonce =
           λ b hb. ap (λ x. add_words x (ws0 b)) (hws b hb) ∙ ap (λ x. add_words (rounds 10 x) x) (hws0 b hb) in
@@ -642,11 +661,11 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
         let add_r12_code = add m_r12 m_r9 ∷ spill8_code in
         let ld_r12_code = mov m_r12 (at m_rsi 768) ∷ add_r12_code in
         let add_r11_code = add m_r11 m_r9 ∷ ld_r12_code in
-        block_load_u64_at 5 this rsp0 base_idx 90 r11 (entry.general rcx) add_r11_code s c
-          hf (omega only base_idx_ok.1) now.rsi_eq now.scal_ok.ct_s (
+        block_load_u64_at 5 d_job rsp0 base_idx 90 r11 (entry.general rcx) add_r11_code s c
+          detached_hf (omega only detached_base_idx_ok.1) now.rsi_eq now.scal_ok.ct_s (
           let s_p1 = step_pure [ add m_r11 m_r9 ] (set_general r11 (entry.general rcx) s) in
-          block_load_u64_at 5 this rsp0 base_idx 96 r12 (entry.general r9) add_r12_code s_p1 c
-            hf (omega only base_idx_ok.1) now.rsi_eq now.scal_ok.out_s (
+          block_load_u64_at 5 d_job rsp0 base_idx 96 r12 (entry.general r9) add_r12_code s_p1 c
+            detached_hf (omega only detached_base_idx_ok.1) now.rsi_eq now.scal_ok.out_s (
             let s_ptr = step_pure [ add m_r12 m_r9 ] (set_general r12 (entry.general r9) s_p1) in
             let hr11 : s_ptr.general r11 ≡ entry.general rcx + i =
               rw now.r9_eq (omega only (hfit, bounds.rcx_fit)) in
@@ -692,10 +711,10 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
             let eq_w15 : (b : ℕ) → b < 8 → (ws0 b).w15 ≡ read_le_u32 nonce 8 = λ b hb. ap (λ w. w.w15) (hws0 b hb) in
             let reg0 : ℕ → ℕ = λ p. p in
             let reg1 : ℕ → ℕ = λ p. cond (ltb p 8) (p + 8) (p - 8) in
-            block_store_slot_at 5 this rsp0 base_idx 0 8 spill9_code s_ptr c hf hrsi omega (
-            block_store_slot_at 5 this rsp0 base_idx 20 9 h0_code s_ptr c1 hf hrsi omega (
+            block_store_slot_at 5 d_job rsp0 base_idx 0 8 spill9_code s_ptr c detached_hf hrsi omega (
+            block_store_slot_at 5 d_job rsp0 base_idx 20 9 h0_code s_ptr c1 detached_hf hrsi omega (
               half_store_open_8x_ok 0 reg0 i reload89_code s_ptr c2 fin omega omega hfit
-                (λ _ _ _ _ e. e) hrsi hr11 hr12 now.ct_ro hfr2 (filled_to_h0 out_orig wanted i (c 3) now.filled)
+                (λ _ _ _ _ e. e) hrsi hr11 hr12 now.ct_ro hfr2 (filled_to_h0 out_orig d_wanted i (c 3) now.filled)
                 _ _ _ _ _ _ _ _
                 hfr2.s0 (bcast32_lt _) hfr2.s1 (bcast32_lt _) hfr2.s2 (bcast32_lt _) hfr2.s3 (bcast32_lt _)
                 hfr2.s4 (bcast32_lt _) hfr2.s5 (bcast32_lt _) hfr2.s6 (bcast32_lt _) hfr2.s7 (bcast32_lt _)
@@ -719,8 +738,8 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                   let hr11_0 : s_h0.general r11 ≡ entry.general rcx + i = rw hg0 hr11 in
                   let hr12_0 : s_h0.general r12 ≡ entry.general r9 + i = rw hg0 hr12 in
                   let s_r8 = set_vector 8 (s.vector 8) s_h0 in
-                  block_load_slot_at 5 this rsp0 base_idx 0 8 (s.vector 8) (vmovdqu ymm9 (at m_rsi 640) ∷ h1_code) s_h0 c_h0 hf hrsi0 omega hs8_h0 hv.b8 (
-                  block_load_slot_at 5 this rsp0 base_idx 20 9 (s.vector 9) h1_code s_r8 c_h0 hf hrsi0 omega hs9_h0 hv.b9 (
+                  block_load_slot_at 5 d_job rsp0 base_idx 0 8 (s.vector 8) (vmovdqu ymm9 (at m_rsi 640) ∷ h1_code) s_h0 c_h0 detached_hf hrsi0 omega hs8_h0 hv.b8 (
+                  block_load_slot_at 5 d_job rsp0 base_idx 20 9 (s.vector 9) h1_code s_r8 c_h0 detached_hf hrsi0 omega hs9_h0 hv.b9 (
                     let s_r89 = set_vector 9 (s.vector 9) s_r8 in
                     let keep_hi : (k : ℕ) → 10 ≤ k → s_r89.vector k ≡ s.vector k = λ k hk.
                       vec_set_other 9 k _ s_r8 omega ∙ vec_set_other 8 k _ s_h0 omega ∙ hv0 k (λ p hp. omega) in
@@ -750,10 +769,10 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                               ∷ vmovdqu (at m_rsi 512) ymm0
                               ∷ add m_r9 (imm 512)
                               ∷ rest in
-                        block_load_slot_at 5 this rsp0 base_idx 16 0 hfr_h1.ctr_v c_add_ctr s_h1 c_h1 hf hrsi1 omega hfr_h1.s12 hfr_h1.ctr_lt (
+                        block_load_slot_at 5 d_job rsp0 base_idx 16 0 hfr_h1.ctr_v c_add_ctr s_h1 c_h1 detached_hf hrsi1 omega hfr_h1.s12 hfr_h1.ctr_lt (
                           let s_ld = set_vector 0 hfr_h1.ctr_v s_h1 in
-                          block_vpaddd_slot_at 5 this rsp0 base_idx 3 0 inc8_val
-                            (vmovdqu (at m_rsi 512) ymm0 ∷ add m_r9 (imm 512) ∷ rest) s_ld c_h1 hf hrsi1 omega hfr_h1.inc8 inc8_val_lt (
+                          block_vpaddd_slot_at 5 d_job rsp0 base_idx 3 0 inc8_val
+                            (vmovdqu (at m_rsi 512) ymm0 ∷ add m_r9 (imm 512) ∷ rest) s_ld c_h1 detached_hf hrsi1 omega hfr_h1.inc8 inc8_val_lt (
                             let s_inc = set_vector 0 (v_add hfr_h1.ctr_v inc8_val) s_ld in
                             let c_next = with_area 5 (stored size64 (base_idx + 4 * 16) 4 (s_inc.vector 0) (c_h1 5)) c_h1 in
                             let hfr_adv : HasInitFrame base_idx (c_next 5) key nonce (counter + (i + 512) / 64) =
@@ -763,12 +782,12 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                             let hsf_next : ScalarFrameOpen base_idx (c_next 5) entry (length ct) poly_ptr r0_in r1_in =
                               preserve_scalar_frame_open base_idx (c_h1 5) (c_next 5) entry (length ct) poly_ptr r0_in r1_in
                                 (λ idx hge. store_frame_u64_other base_idx (c_h1 5) 16 idx _ omega) hsf_h1 in
-                            block_store_slot_at 5 this rsp0 base_idx 16 0 (add m_r9 (imm 512) ∷ rest) s_inc c_h1 hf hrsi1 omega (
+                            block_store_slot_at 5 d_job rsp0 base_idx 16 0 (add m_r9 (imm 512) ∷ rest) s_inc c_h1 detached_hf hrsi1 omega (
                               let s_next = step_pure [ add m_r9 (imm 512) ] s_inc in
                               let hg_all : s_h1.general ≡ s_ptr.general = hg1 ∙ hg0 in
                               let hr9_next : s_next.general r9 ≡ i + 512 =
                                 rw (ap (λ g. g r9) hg_all, now.r9_eq) (omega only (hfit, bounds.rcx_fit)) in
-                              let hacc_next : PolyAccReg s_next r_val (poly1305_acc r_val acc0 (take poly_done ct)) = record {
+                              let hacc_next : PolyAccReg s_next r_val (poly1305_acc r_val acc0 (take poly_done poly_msg)) = record {
                                 h0_lt  = rw (ap (λ g. g r8) hg_all) now.acc_ok.h0_lt;
                                 h1_lt  = rw (ap (λ g. g rbx) hg_all) now.acc_ok.h1_lt;
                                 h2_le  = rw (ap (λ g. g rbp) hg_all) now.acc_ok.h2_le;
@@ -782,21 +801,24 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                                 scal_ok  = hsf_next;
                                 ct_ro    = hct_h1;
                                 poly_ro  = λ k h3 h6. ap (λ f. f k) (hc1 4 omega ∙ hc0 4 omega) ∙ now.poly_ro k h3 h6;
-                                filled   = h2_to_filled out_orig wanted i (c_h1 3) hout2;
+                                filled   = h2_to_filled out_orig d_wanted i (c_h1 3) hout2;
                                 acc_ok   = hacc_next;
                               }))))))))))))
 
-    -- ## 7. Canonical reduction + epilogue (`lblo_done`)
-
-    finish_epilogue : (s : Registers) (c : Contents)
+    pub detached_finish_epilogue :
+        length poly_msg ≡ length ct
+        → (s : Registers) (c : Contents)
         → StitchOpenState (length ct) (length ct) s c
-        → Block this (canon_r64_code ++ tail_restore_open_code) s c
-    finish_epilogue s c now =
-        let take_all : take (length ct) ct ≡ ct = take_of_length-le ct omega in
+        → Block d_job (canon_r64_code ++ restore_open_code) s c
+    detached_finish_epilogue hmsg_len s c now =
+        let base_idx = d_base_idx in
+        let hlen_eq = dv.hlen_eq in
+        let take_all : take (length ct) poly_msg ≡ poly_msg =
+          take_of_length-le poly_msg (omega only hmsg_len) in
         let hacc_fin : eval_r64 (s.general r8) (s.general rbx) (s.general rbp) % POLY1305_P ≡ acc_final =
           now.acc_ok.acc_eq
           ∙ ap (λ x. poly1305_acc r_val acc0 x % POLY1305_P) take_all
-          ∙ poly1305_acc_mod r_val acc0 ct (mod-mod _ POLY1305_P) in
+          ∙ poly1305_acc_mod r_val acc0 poly_msg (mod-mod _ POLY1305_P) in
         let s_can = step_pure canon_r64_code s in
         let (cr8, crbx, crbp, crsi, crsp) = canon_r64_ok s now.acc_ok.h0_lt now.acc_ok.h1_lt now.acc_ok.h2_le in
         let hr8_fin : s_can.general r8 ≡ acc_final % 2 ^ 64 = cr8 ∙ ap (λ x. x % 2 ^ 64) hacc_fin in
@@ -805,19 +827,19 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
         let hrbp_fin : s_can.general rbp ≡ acc_final / 2 ^ 128 =
           crbp ∙ ap (λ x. x / 2 ^ 128) hacc_fin in
         let hacc_lt : acc_final < POLY1305_P =
-          let hm = poly1305_acc_mod r_val acc0 ct (mod-mod _ POLY1305_P) in
+          let hm = poly1305_acc_mod r_val acc0 poly_msg (mod-mod _ POLY1305_P) in
           omega only hm in
         let hrsi_can : s_can.general rsi ≡ (rsp0 - 1024) + 8 * base_idx = crsi ∙ now.rsi_eq in
         let hrsp_can : s_can.general rsp ≡ rsp0 - 848 = crsp ∙ now.rsp_eq in
+        let after_r15 = wipe_poly_frame_8x_code ++ [ add m_rsp (imm 848), vzeroupper, ret ] in
         let rest_after_rax =
               [ mov (at m_rax 0) m_r8, mov (at m_rax 8) m_rbx, mov (at m_rax 16) m_rbp
               , mov m_rbx (at m_rsi 672), mov m_rbp (at m_rsi 680)
               , mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696)
               , mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-              , add m_rsp (imm 848), vzeroupper, ret
-              ] in
-        block_load_u64_at 5 this rsp0 base_idx 92 rax poly_ptr rest_after_rax s_can c
-          hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.poly_s (
+              ] ++ after_r15 in
+        block_load_u64_at 5 d_job rsp0 base_idx 92 rax poly_ptr rest_after_rax s_can c
+          detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.poly_s (
           let s_p = set_general rax poly_ptr s_can in
           let p0 = stored size64 0 1 (s_p.general r8) (c 4) in
           let cp0 = with_area 4 p0 c in
@@ -831,388 +853,85 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                 let rest_after_rbx =
                       [ mov m_rbp (at m_rsi 680), mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696)
                       , mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-                      , add m_rsp (imm 848), vzeroupper, ret
-                      ] in
-                block_load_u64_at 5 this rsp0 base_idx 84 rbx (entry.general rbx) rest_after_rbx s_p cp2
-                  hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.rbx_s (
+                      ] ++ after_r15 in
+                block_load_u64_at 5 d_job rsp0 base_idx 84 rbx (entry.general rbx) rest_after_rbx s_p cp2
+                  detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.rbx_s (
                   let s_1 = set_general rbx (entry.general rbx) s_p in
-                  block_load_u64_at 5 this rsp0 base_idx 85 rbp (entry.general rbp)
-                    [ mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704)
-                    , mov m_r15 (at m_rsi 712), add m_rsp (imm 848), vzeroupper, ret ] s_1 cp2
-                    hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.rbp_s (
+                  block_load_u64_at 5 d_job rsp0 base_idx 85 rbp (entry.general rbp)
+                    ([ mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704)
+                     , mov m_r15 (at m_rsi 712) ] ++ after_r15) s_1 cp2
+                    detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.rbp_s (
                     let s_2 = set_general rbp (entry.general rbp) s_1 in
-                    block_load_u64_at 5 this rsp0 base_idx 86 r12 (entry.general r12)
-                      [ mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-                      , add m_rsp (imm 848), vzeroupper, ret ] s_2 cp2
-                      hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r12_s (
+                    block_load_u64_at 5 d_job rsp0 base_idx 86 r12 (entry.general r12)
+                      ([ mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712) ] ++ after_r15) s_2 cp2
+                      detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.r12_s (
                       let s_3 = set_general r12 (entry.general r12) s_2 in
-                      block_load_u64_at 5 this rsp0 base_idx 87 r13 (entry.general r13)
-                        [ mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-                        , add m_rsp (imm 848), vzeroupper, ret ] s_3 cp2
-                        hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r13_s (
+                      block_load_u64_at 5 d_job rsp0 base_idx 87 r13 (entry.general r13)
+                        ([ mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712) ] ++ after_r15) s_3 cp2
+                        detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.r13_s (
                         let s_4 = set_general r13 (entry.general r13) s_3 in
-                        block_load_u64_at 5 this rsp0 base_idx 88 r14 (entry.general r14)
-                          [ mov m_r15 (at m_rsi 712), add m_rsp (imm 848), vzeroupper, ret ] s_4 cp2
-                          hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r14_s (
+                        block_load_u64_at 5 d_job rsp0 base_idx 88 r14 (entry.general r14)
+                          (mov m_r15 (at m_rsi 712) ∷ after_r15) s_4 cp2
+                          detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.r14_s (
                           let s_5 = set_general r14 (entry.general r14) s_4 in
-                          block_load_u64_at 5 this rsp0 base_idx 89 r15 (entry.general r15)
-                            [ add m_rsp (imm 848), vzeroupper, ret ] s_5 cp2
-                            hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r15_s (
-                            let rsp_back : (s_5.general rsp + 848) % 2 ^ 64 ≡ rsp0 =
-                              rw hrsp_can (omega only (bounds.rsp_lo, bounds.rsp_hi)) in
-                            let out_leaves : (j : ℕ) → j < length out → cp2 3 j ≡ get_or wanted_list j 0 =
-                              λ j hj.
-                                let hj_ct : j < length ct = omega only (hj, hlen_eq) in
-                                now.filled.below j hj_ct ∙ sym (get_or-tabulated (length ct) wanted j hj_ct) in
-                            let poly_leaves : (k : ℕ) → k < 6 → cp2 4 k ≡ get_or poly_out k 0 = λ k hk.
-                              elim k as (λ j. j < 6 → cp2 4 j ≡ get_or poly_out j 0) [
-                                | zero ↦ λ _.
-                                    store_u64_other 2 0 _ p1 omega
-                                    ∙ store_u64_other 1 0 _ p0 omega
-                                    ∙ store_u64_same 0 (s_p.general r8) (c 4) (rw hr8_fin omega)
-                                    ∙ hr8_fin
-                                | suc zero ↦ λ _.
-                                    store_u64_other 2 1 _ p1 omega
-                                    ∙ store_u64_same 1 (s_p.general rbx) p0 (rw hrbx_fin omega)
-                                    ∙ hrbx_fin
-                                | suc (suc zero) ↦ λ _.
-                                    store_u64_same 2 (s_p.general rbp) p1 (rw hrbp_fin (omega only hacc_lt))
-                                    ∙ hrbp_fin
-                                | suc (suc (suc zero)) ↦ λ _.
-                                    store_u64_other 2 3 _ p1 omega
-                                    ∙ store_u64_other 1 3 _ p0 omega
-                                    ∙ store_u64_other 0 3 _ (c 4) omega
-                                    ∙ now.poly_ro 3 omega omega
-                                | suc (suc (suc (suc zero))) ↦ λ _.
-                                    store_u64_other 2 4 _ p1 omega
-                                    ∙ store_u64_other 1 4 _ p0 omega
-                                    ∙ store_u64_other 0 4 _ (c 4) omega
-                                    ∙ now.poly_ro 4 omega omega
-                                | suc (suc (suc (suc (suc zero)))) ↦ λ _.
-                                    store_u64_other 2 5 _ p1 omega
-                                    ∙ store_u64_other 1 5 _ p0 omega
-                                    ∙ store_u64_other 0 5 _ (c 4) omega
-                                    ∙ now.poly_ro 5 omega omega
-                                | suc (suc (suc (suc (suc (suc _))))) ↦ λ h. absurd (omega only h)
-                              ] hk in
-                            ( (λ t. [ rsp_back t, entry.general rbx, entry.general rbp,
-                                      entry.general r12, entry.general r13,
-                                      entry.general r14, entry.general r15 ])
-                            , tt
-                            , ( out_leaves
-                              , (poly_leaves, tt) ) )))))))))))
+                          block_load_u64_at 5 d_job rsp0 base_idx 89 r15 (entry.general r15)
+                            after_r15 s_5 cp2
+                            detached_hf (omega only detached_base_idx_ok.1) hrsi_can now.scal_ok.r15_s (
+                            let s_6 = set_general r15 (entry.general r15) s_5 in
+                            block_wipe_poly_frame_8x_at 5 d_job rsp0 base_idx
+                              [ add m_rsp (imm 848), vzeroupper, ret ] s_6 cp2
+                              detached_hf (omega only detached_base_idx_ok.1) hrsi_can
+                              (λ s_w c_w hg_w hca_w.
+                                let rsp_back : (s_w.general rsp + 848) % 2 ^ 64 ≡ rsp0 =
+                                  rw (hg_w rsp omega, hrsp_can) (omega only (bounds.rsp_lo, bounds.rsp_hi)) in
+                                let out_leaves : (j : ℕ) → j < length out → c_w 3 j ≡ get_or d_wanted_list j 0 =
+                                  λ j hj.
+                                    let hj_ct : j < length ct = omega only (hj, hlen_eq) in
+                                    ap (λ f. f j) (hca_w 3 omega)
+                                    ∙ now.filled.below j hj_ct
+                                    ∙ sym (get_or-tabulated (length ct) d_wanted j hj_ct) in
+                                let poly_leaves : (k : ℕ) → k < 6 → c_w 4 k ≡ get_or d_poly_out k 0 = λ k hk.
+                                  ap (λ f. f k) (hca_w 4 omega)
+                                  ∙ elim k as (λ j. j < 6 → cp2 4 j ≡ get_or d_poly_out j 0) [
+                                    | zero ↦ λ _.
+                                        store_u64_other 2 0 _ p1 omega
+                                        ∙ store_u64_other 1 0 _ p0 omega
+                                        ∙ store_u64_same 0 (s_p.general r8) (c 4) (rw hr8_fin omega)
+                                        ∙ hr8_fin
+                                    | suc zero ↦ λ _.
+                                        store_u64_other 2 1 _ p1 omega
+                                        ∙ store_u64_same 1 (s_p.general rbx) p0 (rw hrbx_fin omega)
+                                        ∙ hrbx_fin
+                                    | suc (suc zero) ↦ λ _.
+                                        store_u64_same 2 (s_p.general rbp) p1 (rw hrbp_fin (omega only hacc_lt))
+                                        ∙ hrbp_fin
+                                    | suc (suc (suc zero)) ↦ λ _.
+                                        store_u64_other 2 3 _ p1 omega
+                                        ∙ store_u64_other 1 3 _ p0 omega
+                                        ∙ store_u64_other 0 3 _ (c 4) omega
+                                        ∙ now.poly_ro 3 omega omega
+                                    | suc (suc (suc (suc zero))) ↦ λ _.
+                                        store_u64_other 2 4 _ p1 omega
+                                        ∙ store_u64_other 1 4 _ p0 omega
+                                        ∙ store_u64_other 0 4 _ (c 4) omega
+                                        ∙ now.poly_ro 4 omega omega
+                                    | suc (suc (suc (suc (suc zero)))) ↦ λ _.
+                                        store_u64_other 2 5 _ p1 omega
+                                        ∙ store_u64_other 1 5 _ p0 omega
+                                        ∙ store_u64_other 0 5 _ (c 4) omega
+                                        ∙ now.poly_ro 5 omega omega
+                                    | suc (suc (suc (suc (suc (suc _))))) ↦ λ h. absurd (omega only h)
+                                  ] hk in
+                                ( (λ t. [ rsp_back t, hg_w rbx omega t, hg_w rbp omega t,
+                                          hg_w r12 omega t, hg_w r13 omega t,
+                                          hg_w r14 omega t, hg_w r15 omega t ])
+                                , tt
+                                , ( out_leaves
+                                  , (poly_leaves, tt) ) ))))))))))))
 
-    state_of_dec : (i p : ℕ) (s : Registers) (c : Contents)
-        → StitchOpenState i p s c → StitchOpenState i p (step_pure [ dec m_r10 ] s) c
-    state_of_dec _ _ _ _ st = record {
-      rsp_eq   = st.rsp_eq;
-      rsi_eq   = st.rsi_eq;
-      r9_eq    = st.r9_eq;
-      frame_ok = st.frame_ok;
-      scal_ok  = st.scal_ok;
-      ct_ro    = st.ct_ro;
-      poly_ro  = st.poly_ro;
-      filled   = st.filled;
-      acc_ok   = record {
-        h0_lt  = st.acc_ok.h0_lt;
-        h1_lt  = st.acc_ok.h1_lt;
-        h2_le  = st.acc_ok.h2_le;
-        acc_eq = st.acc_ok.acc_eq;
-      };
-    }
-
-    -- ## 8. Inner round loops (stitched 8x over `ct[i..i+512]`, pure 2x, transpose-XOR-store to `out[i..i+512]`)
-
-    acc_step64_ct : (pos : ℕ) (f : ℕ → ℕ)
-        → pos % 16 ≡ 0 → pos + 64 ≤ length ct
-        → f ≡ ct_orig
-        → poly1305_acc r_val
-            (poly1305_acc r_val acc0 (take pos ct) % POLY1305_P)
-            (block64_bytes (λ k. f (pos + k)))
-          ≡ poly1305_acc r_val acc0 (take (pos + 64) ct)
-    acc_step64_ct pos f h16 hfit hf_eq =
-        let blk_eq : block64_bytes (λ k. f (pos + k)) ≡ take 64 (drop pos ct) =
-          take64_drop_eq ct pos (λ k. f (pos + k)) hfit (λ k _. ap (λ g. g (pos + k)) hf_eq) in
-        let acc_mod : poly1305_acc r_val acc0 (take pos ct) % POLY1305_P
-                      ≡ poly1305_acc r_val acc0 (take pos ct) =
-          poly1305_acc_mod r_val acc0 (take pos ct) (mod-mod _ POLY1305_P) in
-        let take_len : length (take pos ct) ≡ pos =
-          length-take pos ct ∙ omega only hfit in
-        let take_mod16 : length (take pos ct) % 16 ≡ 0 =
-          ap (λ n. n % 16) take_len ∙ h16 in
-        (λ t. poly1305_acc r_val (acc_mod t) (blk_eq t))
-        ∙ sym (poly1305_acc_append r_val acc0 (take pos ct) (take 64 (drop pos ct)) take_mod16)
-        ∙ ap (poly1305_acc r_val acc0) (sym (take-add pos 64 ct))
-
-    pure_round_step : (left i : ℕ) (ws : ℕ → Words) (s : Registers) (c : Contents)
-        → StitchOpenState i (i + 512) s c
-        → s.general r10 ≡ suc left
-        → HasVert s ws
-        → ((s1 : Registers) (c1 : Contents)
-            → StitchOpenState i (i + 512) s1 c1
-            → s1.general r10 ≡ suc left
-            → HasVert s1 (λ k. double_round (ws k))
-            → Block this
-                (dec m_r10 ∷ jnz lblo_pure_round ∷ (store_512_open_code ++ outer_open_after_store_code))
-                s1 c1)
-        → From this lblo_pure_round s c
-    pure_round_step left i ws s c now hr10 hv cont =
-        run (
-          block_double_round_8x_at 5 this rsp0 base_idx outer_open_after_pure_code s c ws
-            hf now.rsi_eq now.frame_ok.m16 now.frame_ok.m8 hv
-            (λ s1 c1 hv1 hg1 _ hca1 hfs1 hsc1.
-              let hr10_1 : s1.general r10 ≡ suc left = ap (λ g. g r10) hg1 ∙ hr10 in
-              let now1 : StitchOpenState i (i + 512) s1 c1 = record {
-                rsp_eq   = ap (λ g. g rsp) hg1 ∙ now.rsp_eq;
-                rsi_eq   = ap (λ g. g rsi) hg1 ∙ now.rsi_eq;
-                r9_eq    = ap (λ g. g r9) hg1 ∙ now.r9_eq;
-                frame_ok = preserve_init_frame base_idx (c 5) (c1 5) key nonce (counter + i / 64) hfs1 now.frame_ok;
-                scal_ok  = preserve_scalar_frame_open base_idx (c 5) (c1 5) entry (length ct) poly_ptr r0_in r1_in hsc1 now.scal_ok;
-                ct_ro    = hca1 2 omega ∙ now.ct_ro;
-                poly_ro  = λ k h3 h6. ap (λ f. f k) (hca1 4 omega) ∙ now.poly_ro k h3 h6;
-                filled   = rw (hca1 3 omega) now.filled;
-                acc_ok   = record {
-                  h0_lt  = rw (ap (λ g. g r8) hg1) now.acc_ok.h0_lt;
-                  h1_lt  = rw (ap (λ g. g rbx) hg1) now.acc_ok.h1_lt;
-                  h2_le  = rw (ap (λ g. g rbp) hg1) now.acc_ok.h2_le;
-                  acc_eq = rw (ap (λ g. g r8) hg1, ap (λ g. g rbx) hg1, ap (λ g. g rbp) hg1) now.acc_ok.acc_eq;
-                };
-              } in
-              cont s1 c1 now1 hr10_1 hv1))
-
-    by_pure_rounds : (left i : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
-        → left < 64
-        → i % 512 ≡ 0 → i + 512 ≤ length ct
-        → StitchOpenState i (i + 512) s c
-        → s.general r10 ≡ suc left
-        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
-        → ((k : ℕ) → k < 8 → rounds (suc left) (ws k) ≡ rounds 10 (ws0 k))
-        → HasVert s ws
-        → ((s' : Registers) (c' : Contents)
-            → StitchOpenState i (i + 512) s' c'
-            → HasVert s' (λ k. rounds 10 (ws0 k))
-            → Block this (store_512_open_code ++ outer_open_after_store_code) s' c')
-        → From this lblo_pure_round s c
-    by_pure_rounds zero i ws0 ws s c _ _ _ now hr10 _ hdone hv cont =
-        pure_round_step zero i ws s c now hr10 hv (λ s1 c1 now1 hr10_1 hv1.
-          let s_dec = step_pure [ dec m_r10 ] s1 in
-          let hv_fin : HasVert s_dec (λ k. rounds 10 (ws0 k)) = record {
-            v0  = λ k hk. hv1.v0 k hk ∙ ap (λ w. w.w0) (hdone k hk);
-            v1  = λ k hk. hv1.v1 k hk ∙ ap (λ w. w.w1) (hdone k hk);
-            v2  = λ k hk. hv1.v2 k hk ∙ ap (λ w. w.w2) (hdone k hk);
-            v3  = λ k hk. hv1.v3 k hk ∙ ap (λ w. w.w3) (hdone k hk);
-            v4  = λ k hk. hv1.v4 k hk ∙ ap (λ w. w.w4) (hdone k hk);
-            v5  = λ k hk. hv1.v5 k hk ∙ ap (λ w. w.w5) (hdone k hk);
-            v6  = λ k hk. hv1.v6 k hk ∙ ap (λ w. w.w6) (hdone k hk);
-            v7  = λ k hk. hv1.v7 k hk ∙ ap (λ w. w.w7) (hdone k hk);
-            v8  = λ k hk. hv1.v8 k hk ∙ ap (λ w. w.w8) (hdone k hk);
-            v9  = λ k hk. hv1.v9 k hk ∙ ap (λ w. w.w9) (hdone k hk);
-            v10 = λ k hk. hv1.v10 k hk ∙ ap (λ w. w.w10) (hdone k hk);
-            v11 = λ k hk. hv1.v11 k hk ∙ ap (λ w. w.w11) (hdone k hk);
-            v12 = λ k hk. hv1.v12 k hk ∙ ap (λ w. w.w12) (hdone k hk);
-            v13 = λ k hk. hv1.v13 k hk ∙ ap (λ w. w.w13) (hdone k hk);
-            v14 = λ k hk. hv1.v14 k hk ∙ ap (λ w. w.w14) (hdone k hk);
-            v15 = λ k hk. hv1.v15 k hk ∙ ap (λ w. w.w15) (hdone k hk);
-            b8 = hv1.b8; b9 = hv1.b9;
-          } in
-          ( λ taken. absurd (grind_qf only (taken, hr10_1))
-          , λ _. cont s_dec c1 (state_of_dec _ _ _ _ now1) hv_fin ))
-    by_pure_rounds (suc rem') i ws0 ws s c hleft h512 hfit now hr10 hws0 hdone hv cont =
-        pure_round_step (suc rem') i ws s c now hr10 hv (λ s1 c1 now1 hr10_1 hv1.
-          let s_dec = step_pure [ dec m_r10 ] s1 in
-          let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
-          ( λ _. by_pure_rounds rem' i ws0 (λ k. double_round (ws k)) s_dec c1 (omega only hleft) h512 hfit
-                   (state_of_dec _ _ _ _ now1) hr_s hws0 hdone (has_vert_of_vec s1 s_dec _ refl hv1) cont
-          , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
-
-    -- ## 9. Outer stitched open loop (512 bytes per iteration, from i = 0 up to length ct)
-
-    stitch_round_step : (left i pos : ℕ) (ws : ℕ → Words) (s : Registers) (c : Contents)
-        → i + 512 ≤ length ct
-        → pos % 16 ≡ 0 → pos + 64 ≤ i + 512
-        → StitchOpenState i pos s c
-        → s.general r11 ≡ entry.general rcx + pos
-        → s.general r10 ≡ suc left
-        → HasVert s ws
-        → ((s_add : Registers) (c1 : Contents)
-            → StitchOpenState i (pos + 64) s_add c1
-            → s_add.general r11 ≡ entry.general rcx + (pos + 64)
-            → s_add.general r10 ≡ suc left
-            → HasVert s_add (λ k. double_round (ws k))
-            → Block this
-                (dec m_r10 ∷ jnz lblo_stitch_round ∷ mov m_r10 (imm 2) ∷ label lblo_pure_round
-                 ∷ double_round_8x_code ++ outer_open_after_pure_code)
-                s_add c1)
-        → From this lblo_stitch_round s c
-    stitch_round_step left i pos ws s c hfit h16 hpos64 now hr11 hr10 hv cont =
-        run (
-          block_stitched_double_round_at 5 false this rsp0 base_idx (entry.general rcx) (length ct) pos r0_in r1_in
-            (poly1305_acc r_val acc0 (take pos ct))
-            outer_open_after_stitch_code s c ws
-            omega hf (omega only base_idx_ok.1) refl bounds.rcx_fit now.rsi_eq hr11 omega
-            (λ k hk. rw (ap (λ g. g (pos + k)) now.ct_ro) (ct_ok (pos + k) omega))
-            now.frame_ok.m16 now.frame_ok.m8 now.scal_ok.key_s hv now.acc_ok
-            (λ s1 c1 hv1 hacc1 hrsi1 _ hr9_1 hr10_1 hr11_1 hrsp1 hca1 hfs1 hsc1.
-              let s_add = step_pure [ add m_r11 (imm 64) ] s1 in
-              let hr11_next : s_add.general r11 ≡ entry.general rcx + (pos + 64) =
-                rw (hr11_1 ∙ hr11) (omega only (hfit, hpos64, bounds.rcx_fit)) in
-              let hr10_1' : s_add.general r10 ≡ suc left = hr10_1 ∙ hr10 in
-              let acc_next_eq :
-                    poly1305_acc r_val
-                      (poly1305_acc r_val acc0 (take pos ct) % POLY1305_P)
-                      (block64_bytes (λ k. c 2 (pos + k)))
-                    ≡ poly1305_acc r_val acc0 (take (pos + 64) ct) =
-                acc_step64_ct pos (c 2) h16 omega now.ct_ro in
-              let now1 : StitchOpenState i (pos + 64) s_add c1 = record {
-                rsp_eq   = hrsp1 ∙ now.rsp_eq;
-                rsi_eq   = hrsi1 ∙ now.rsi_eq;
-                r9_eq    = hr9_1 ∙ now.r9_eq;
-                frame_ok = preserve_init_frame base_idx (c 5) (c1 5) key nonce (counter + i / 64) hfs1 now.frame_ok;
-                scal_ok  = preserve_scalar_frame_open base_idx (c 5) (c1 5) entry (length ct) poly_ptr r0_in r1_in hsc1 now.scal_ok;
-                ct_ro    = hca1 2 omega ∙ now.ct_ro;
-                poly_ro  = λ k h3 h6. ap (λ f. f k) (hca1 4 omega) ∙ now.poly_ro k h3 h6;
-                filled   = rw (hca1 3 omega) now.filled;
-                acc_ok   = record {
-                  h0_lt  = hacc1.h0_lt;
-                  h1_lt  = hacc1.h1_lt;
-                  h2_le  = hacc1.h2_le;
-                  acc_eq = hacc1.acc_eq ∙ ap (λ a. a % POLY1305_P) acc_next_eq;
-                };
-              } in
-              cont s_add c1 now1 hr11_next hr10_1' (has_vert_of_vec s1 s_add _ refl hv1)))
-
-    by_stitch_then_store : (left i pos : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
-        → left < 64
-        → i % 512 ≡ 0 → i + 512 ≤ length ct
-        → pos % 16 ≡ 0 → pos + 64 * suc left ≡ i + 512
-        → StitchOpenState i pos s c
-        → s.general r11 ≡ entry.general rcx + pos
-        → s.general r10 ≡ suc left
-        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
-        → ((k : ℕ) → k < 8 → rounds (suc (suc (suc left))) (ws k) ≡ rounds 10 (ws0 k))
-        → HasVert s ws
-        → ((s' : Registers) (c' : Contents)
-            → StitchOpenState (i + 512) (i + 512) s' c'
-            → From this lblo_outer s' c')
-        → From this lblo_stitch_round s c
-    by_stitch_then_store zero i pos ws0 ws s c _ h512 hfit h16 hpos now hr11 hr10 hws0 hdone hv cont =
-        stitch_round_step zero i pos ws s c hfit h16 (omega only hpos) now hr11 hr10 hv
-          (λ s_add c1 now1 _ hr10_1 hv1.
-            let eq_i : pos + 64 ≡ i + 512 = omega only hpos in
-            let s_dec = step_pure [ dec m_r10 ] s_add in
-            ( λ taken. absurd (grind_qf only (taken, hr10_1))
-            , λ _.
-                let s_r10 = step_pure [ mov m_r10 (imm 2) ] s_dec in
-                let now_r10 : StitchOpenState i (pos + 64) s_r10 c1 = record {
-                  rsp_eq   = now1.rsp_eq;
-                  rsi_eq   = now1.rsi_eq;
-                  r9_eq    = now1.r9_eq;
-                  frame_ok = now1.frame_ok;
-                  scal_ok  = now1.scal_ok;
-                  ct_ro    = now1.ct_ro;
-                  poly_ro  = now1.poly_ro;
-                  filled   = now1.filled;
-                  acc_ok   = record {
-                    h0_lt  = now1.acc_ok.h0_lt;
-                    h1_lt  = now1.acc_ok.h1_lt;
-                    h2_le  = now1.acc_ok.h2_le;
-                    acc_eq = now1.acc_ok.acc_eq;
-                  };
-                } in
-                let cast_p : (a b : ℕ) → a ≡ b → StitchOpenState i a s_r10 c1 → StitchOpenState i b s_r10 c1 =
-                  λ a b e x. rw (← e) x in
-                let now_p : StitchOpenState i (i + 512) s_r10 c1 = cast_p (pos + 64) (i + 512) eq_i now_r10 in
-                by_pure_rounds 1 i ws0 (λ k. double_round (ws k)) s_r10 c1 omega h512 hfit now_p
-                  refl hws0 hdone (has_vert_of_vec s_add s_r10 _ refl hv1)
-                  (λ s_e c_e now_e hv_e.
-                    block_store_512_open i (i + 512) outer_open_after_store_code s_e c_e ws0
-                      (λ k. rounds 10 (ws0 k)) h512 hfit now_e hws0 (λ _ _. refl) hv_e cont) ))
-    by_stitch_then_store (suc rem') i pos ws0 ws s c hleft h512 hfit h16 hpos now hr11 hr10 hws0 hdone hv cont =
-        stitch_round_step (suc rem') i pos ws s c hfit h16 (omega only hpos) now hr11 hr10 hv
-          (λ s_add c1 now1 hr11_next hr10_1 hv1.
-            let s_dec = step_pure [ dec m_r10 ] s_add in
-            let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
-            ( λ _. by_stitch_then_store rem' i (pos + 64) ws0 (λ k. double_round (ws k)) s_dec c1
-                     (omega only hleft) h512 hfit (omega only h16) (omega only hpos)
-                     (state_of_dec _ _ _ _ now1) hr11_next hr_s hws0 hdone
-                     (has_vert_of_vec s_add s_dec _ refl hv1) cont
-            , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
-
-    by_outer : (fuel i : ℕ) (s : Registers) (c : Contents)
-        → length ct - i < fuel
-        → i % 512 ≡ 0 → i ≤ length ct
-        → StitchOpenState i i s c
-        → From this lblo_outer s c
-    by_outer zero _ _ _ hfuel _ _ _ = absurd omega
-    by_outer (suc left) i s c hfuel h512 hle now =
-        run (
-          block_load_u64_at 5 this rsp0 base_idx 91 rax (length ct)
-            (cmp m_r9 m_rax ∷ jae lblo_done ∷ outer_open_from_load_code) s c
-            hf (omega only base_idx_ok.1) now.rsi_eq now.scal_ok.len_s (
-            let s_cmp = step_pure [ cmp m_r9 m_rax ] (set_general rax (length ct) s) in
-            let now_cmp : StitchOpenState i i s_cmp c = record {
-              rsp_eq   = now.rsp_eq;
-              rsi_eq   = now.rsi_eq;
-              r9_eq    = now.r9_eq;
-              frame_ok = now.frame_ok;
-              scal_ok  = now.scal_ok;
-              ct_ro    = now.ct_ro;
-              poly_ro  = now.poly_ro;
-              filled   = now.filled;
-              acc_ok   = record {
-                h0_lt  = now.acc_ok.h0_lt;
-                h1_lt  = now.acc_ok.h1_lt;
-                h2_le  = now.acc_ok.h2_le;
-                acc_eq = now.acc_ok.acc_eq;
-              };
-            } in
-            ( λ is_done.
-                let eq_len : i ≡ length ct = grind_qf only (is_done, now.r9_eq, hle) in
-                let cast_len : (a b : ℕ) → a ≡ b → StitchOpenState a a s_cmp c → StitchOpenState b b s_cmp c =
-                  λ a b e x. rw (← e) x in
-                run (finish_epilogue s_cmp c (cast_len i (length ct) eq_len now_cmp))
-            , λ has_more.
-                let fit : i + 512 ≤ length ct =
-                  grind_qf only (has_more, now.r9_eq, aligned, h512) in
-                block_load_state_8x_at 5 this rsp0 base_idx counter i key nonce outer_open_after_load_code s_cmp c
-                  hf key_len key_ok nonce_len nonce_ok now_cmp.rsi_eq now_cmp.frame_ok
-                  (λ s_ld hg_ld hv_ld.
-                    block_load_u64_at 5 this rsp0 base_idx 90 r11 (entry.general rcx)
-                      (add m_r11 m_r9 ∷ mov m_r10 (imm 8)
-                       ∷ label lblo_stitch_round ∷ stitched_double_round_8x_code ++ outer_open_after_stitch_code)
-                      s_ld c hf (omega only base_idx_ok.1) (ap (λ g. g rsi) hg_ld ∙ now.rsi_eq) now.scal_ok.ct_s (
-                      let s_st0 = step_pure [ add m_r11 m_r9, mov m_r10 (imm 8) ]
-                                    (set_general r11 (entry.general rcx) s_ld) in
-                      let hr11_st : s_st0.general r11 ≡ entry.general rcx + i =
-                        rw (ap (λ g. g r9) hg_ld, now.r9_eq) (omega only (hle, bounds.rcx_fit)) in
-                      let ws0 = λ (k : ℕ). init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce in
-                      let now_st0 : StitchOpenState i i s_st0 c = record {
-                        rsp_eq   = ap (λ g. g rsp) hg_ld ∙ now.rsp_eq;
-                        rsi_eq   = ap (λ g. g rsi) hg_ld ∙ now.rsi_eq;
-                        r9_eq    = ap (λ g. g r9) hg_ld ∙ now.r9_eq;
-                        frame_ok = now.frame_ok;
-                        scal_ok  = now.scal_ok;
-                        ct_ro    = now.ct_ro;
-                        poly_ro  = now.poly_ro;
-                        filled   = now.filled;
-                        acc_ok   = record {
-                          h0_lt  = rw (ap (λ g. g r8) hg_ld) now.acc_ok.h0_lt;
-                          h1_lt  = rw (ap (λ g. g rbx) hg_ld) now.acc_ok.h1_lt;
-                          h2_le  = rw (ap (λ g. g rbp) hg_ld) now.acc_ok.h2_le;
-                          acc_eq = rw (ap (λ g. g r8) hg_ld, ap (λ g. g rbx) hg_ld, ap (λ g. g rbp) hg_ld) now.acc_ok.acc_eq;
-                        };
-                      } in
-                      by_stitch_then_store 7 i i ws0 ws0 s_st0 c omega h512 fit
-                        (omega only h512) omega
-                        now_st0 hr11_st refl (λ _ _. refl) (λ _ _. refl)
-                        (has_vert_of_vec s_ld s_st0 _ refl hv_ld)
-                        (λ s_o c_o now_o.
-                          by_outer left (i + 512) s_o c_o omega omega fit now_o))) )))
-
-    -- ## 10. Prologue verification (`mov r10, [rsp + 16]` + `init_frame_8x_code` + scalar slots 84..96)
-
-    prologue_open_ok :
-        entry.general rsi % 2 ^ 32 ≡ counter
+    pub block_prologue_detached :
+        (after_prologue_code : List Instruction)
+        → entry.general rsi % 2 ^ 32 ≡ counter
         → entry.general r8 ≡ length ct
         → (c0 : Contents)
         → c0 0 ≡ (λ idx. get_or key idx 0)
@@ -1220,9 +939,13 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
         → c0 2 ≡ ct_orig
         → c0 4 ≡ (λ idx. get_or poly idx 0)
         → c0 6 1 ≡ poly_ptr
-        → IsFilled 0 out_orig wanted (c0 3)
-        → Block this stitched_open8x_code (registers_at entry) c0
-    prologue_open_ok hctr hr8 c0 hc0 hc1 hc2 hc4 hc6 hfill0 =
+        → IsFilled 0 out_orig d_wanted (c0 3)
+        → ((s_enter : Registers) (c_enter : Contents)
+            → StitchOpenState 0 0 s_enter c_enter
+            → Block d_job after_prologue_code s_enter c_enter)
+        → Block d_job (prologue_open_code ++ after_prologue_code) (registers_at entry) c0
+    block_prologue_detached after_prologue_code hctr hr8 c0 hc0 hc1 hc2 hc4 hc6 hfill0 cont =
+        let base_idx = d_base_idx in
         within 6 1 (omega only bounds.stack_fit, omega, refl) (
           rw hc6 (
           let s0 = set_general r10 poly_ptr (registers_at entry) in
@@ -1236,11 +959,11 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
             let hmod = bounds.rsp_mod in
             let e_sh : ((rsp0 - 848 + 31) / 32 * 32) % 2 ^ 64 ≡ (rsp0 - 848 + 31) / 32 * 32 =
               omega only (hlo, hhi, hmod) in
-            omega only (e_sh, base_idx_ok.0, hlo, hhi, hmod) in
+            omega only (e_sh, detached_base_idx_ok.0, hlo, hhi, hmod) in
           let ps_ldh =
                 [ mov m_r8 (at m_r10 0), mov m_rbx (at m_r10 8)
                 , mov m_rbp (at m_r10 16), mov m_r9 (imm 0)
-                ] ++ outer_open_entry_code in
+                ] ++ after_prologue_code in
           let ps_s1  = mov (at m_rsi 760) m_rax ∷ ps_ldh in
           let ps_ls1 = mov m_rax (at m_r10 40) ∷ ps_s1 in
           let ps_r1  = mov (at m_rsi 752) m_rax ∷ ps_ls1 in
@@ -1257,9 +980,9 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
           let ps_86  = mov (at m_rsi 688) m_r12 ∷ ps_87 in
           let ps_85  = mov (at m_rsi 680) m_rbp ∷ ps_86 in
           let p_scalar = mov (at m_rsi 672) m_rbx ∷ ps_85 in
-          block_init_frame_8x_at 5 this rsp0 base_idx (entry.general rdi) (entry.general rdx) counter
+          block_init_frame_8x_at 5 d_job rsp0 base_idx (entry.general rdi) (entry.general rdx) counter
             key nonce p_scalar s_sub c0
-            omega omega hf refl refl bounds.rdi_fit bounds.rdx_fit
+            omega omega detached_hf refl refl bounds.rdi_fit bounds.rdx_fit
             key_len (rw key_len key_ok) nonce_len (rw nonce_len nonce_ok)
             refl refl hctr hrsi_align hc0 hc1
             (λ s_init c19 hfr19 hrsi hgen hca.
@@ -1267,7 +990,7 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
               let hr10_i : s_init.general r10 ≡ poly_ptr = hgen r10 omega omega in
               let hc2_19 : c19 2 ≡ ct_orig = hca 2 omega ∙ hc2 in
               let hc4_19 : c19 4 ≡ (λ idx. get_or poly idx 0) = hca 4 omega ∙ hc4 in
-              let hfill19 : IsFilled 0 out_orig wanted (c19 3) = rw (hca 3 omega) hfill0 in
+              let hfill19 : IsFilled 0 out_orig d_wanted (c19 3) = rw (hca 3 omega) hfill0 in
               let g84 = stored size64 (base_idx + 84) 1 (s_init.general rbx) (c19 5) in
               let g85 = stored size64 (base_idx + 85) 1 (s_init.general rbp) g84 in
               let g86 = stored size64 (base_idx + 86) 1 (s_init.general r12) g85 in
@@ -1294,28 +1017,28 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
               let c93 = with_area 5 g93 c96 in
               let c94 = with_area 5 g94 c93 in
               let c95 = with_area 5 g95 c94 in
-              block_store_u64_at 5 this rsp0 base_idx 84 rbx ps_85 s_init c19 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 85 rbp ps_86 s_init c84 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 86 r12 ps_87 s_init c85 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 87 r13 ps_88 s_init c86 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 88 r14 ps_89 s_init c87 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 89 r15 ps_90 s_init c88 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 90 rcx ps_91 s_init c89 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 91 r8  ps_92 s_init c90 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 92 r10 ps_96 s_init c91 hf (omega only base_idx_ok.1) hrsi (
-              block_store_u64_at 5 this rsp0 base_idx 96 r9  ps_lr0 s_init c92 hf (omega only base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 84 rbx ps_85 s_init c19 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 85 rbp ps_86 s_init c84 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 86 r12 ps_87 s_init c85 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 87 r13 ps_88 s_init c86 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 88 r14 ps_89 s_init c87 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 89 r15 ps_90 s_init c88 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 90 rcx ps_91 s_init c89 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 91 r8  ps_92 s_init c90 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 92 r10 ps_96 s_init c91 detached_hf (omega only detached_base_idx_ok.1) hrsi (
+              block_store_u64_at 5 d_job rsp0 base_idx 96 r9  ps_lr0 s_init c92 detached_hf (omega only detached_base_idx_ok.1) hrsi (
               within 4 3 (rw hr10_i (omega only bounds.poly_fit), omega, refl) (
                 rw (ap (λ f. f 3) hc4_19) (
                 let s_r0 = set_general rax r0_in s_init in
-                block_store_u64_at 5 this rsp0 base_idx 93 rax ps_lr1 s_r0 c96 hf (omega only base_idx_ok.1) hrsi (
+                block_store_u64_at 5 d_job rsp0 base_idx 93 rax ps_lr1 s_r0 c96 detached_hf (omega only detached_base_idx_ok.1) hrsi (
                 within 4 4 (rw hr10_i (omega only bounds.poly_fit), omega, refl) (
                   rw (ap (λ f. f 4) hc4_19) (
                   let s_r1 = set_general rax r1_in s_r0 in
-                  block_store_u64_at 5 this rsp0 base_idx 94 rax ps_ls1 s_r1 c93 hf (omega only base_idx_ok.1) hrsi (
+                  block_store_u64_at 5 d_job rsp0 base_idx 94 rax ps_ls1 s_r1 c93 detached_hf (omega only detached_base_idx_ok.1) hrsi (
                   within 4 5 (rw hr10_i (omega only bounds.poly_fit), omega, refl) (
                     rw (ap (λ f. f 5) hc4_19) (
                     let s_s1 = set_general rax s1_in s_r1 in
-                    block_store_u64_at 5 this rsp0 base_idx 95 rax ps_ldh s_s1 c94 hf (omega only base_idx_ok.1) hrsi (
+                    block_store_u64_at 5 d_job rsp0 base_idx 95 rax ps_ldh s_s1 c94 detached_hf (omega only detached_base_idx_ok.1) hrsi (
                     within 4 0 (rw hr10_i (omega only bounds.poly_fit), omega, refl) (
                       rw (ap (λ f. f 0) hc4_19) (
                       let s_h0 = set_general r8 h0_in s_s1 in
@@ -1449,15 +1172,15 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                                     ∙ store_u64_same (base_idx + 96) (s_init.general r9) g92 (rw hr9_i bounds.r9_lt)
                                     ∙ hr9_i;
                             key_s = record {
-                              hr0_lt   = hr0_lt;
-                              hr1_lt   = hr1_lt;
-                              hr1_mod4 = hr1_mod4;
+                              hr0_lt   = dv.hr0_lt;
+                              hr1_lt   = dv.hr1_lt;
+                              hr1_mod4 = dv.hr1_mod4;
                               slot_r0  = store_u64_other (base_idx + 95) (base_idx + 93) _ g94 omega
                                          ∙ store_u64_other (base_idx + 94) (base_idx + 93) _ g93 omega
-                                         ∙ store_u64_same (base_idx + 93) r0_in g96 (omega only hr0_lt);
+                                         ∙ store_u64_same (base_idx + 93) r0_in g96 (omega only dv.hr0_lt);
                               slot_r1  = store_u64_other (base_idx + 95) (base_idx + 94) _ g94 omega
-                                         ∙ store_u64_same (base_idx + 94) r1_in g93 (omega only hr1_lt);
-                              slot_s1  = store_u64_same (base_idx + 95) s1_in g94 (rw hs1_eq (omega only hr1_lt)) ∙ hs1_eq;
+                                         ∙ store_u64_same (base_idx + 94) r1_in g93 (omega only dv.hr1_lt);
+                              slot_s1  = store_u64_same (base_idx + 95) s1_in g94 (rw dv.hs1_eq (omega only dv.hr1_lt)) ∙ dv.hs1_eq;
                             };
                           } in
                           let now0 : StitchOpenState 0 0 s_enter c95 = record {
@@ -1472,38 +1195,433 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                             acc_ok   = record {
                               h0_lt  = poly_ok 0 omega;
                               h1_lt  = poly_ok 1 omega;
-                              h2_le  = hh2_le;
+                              h2_le  = dv.hh2_le;
                               acc_eq = sym (mod-mod (eval_r64 h0_in h1_in h2_in) POLY1305_P);
                             };
                           } in
-                          by_outer (suc (length ct)) 0 s_enter c95 omega refl omega now0
+                          cont s_enter c95 now0
                           ))))))))))))))))))))))))))))
+
+-- ## 4. `stitched_open8x_code` instruction suffixes & loop proofs (`poly_msg = ct`)
+
+abbrev outer_open_after_store_code : List Instruction
+outer_open_after_store_code = jmp lblo_outer ∷ epilogue_open_code
+
+abbrev outer_open_after_pure_code : List Instruction
+outer_open_after_pure_code =
+    [ dec m_r10
+    , jnz lblo_pure_round
+    ]
+    ++ store_512_open_code
+    ++ outer_open_after_store_code
+
+abbrev outer_open_after_stitch_code : List Instruction
+outer_open_after_stitch_code =
+    [ add m_r11 (imm 64)
+    , dec m_r10
+    , jnz lblo_stitch_round
+    , mov m_r10 (imm 2)
+    , label lblo_pure_round
+    ]
+    ++ double_round_8x_code
+    ++ outer_open_after_pure_code
+
+abbrev outer_open_after_load_code : List Instruction
+outer_open_after_load_code =
+    [ mov m_r11 (at m_rsi 720)
+    , add m_r11 m_r9
+    , mov m_r10 (imm 8)
+    , label lblo_stitch_round
+    ]
+    ++ stitched_double_round_8x_code
+    ++ outer_open_after_stitch_code
+
+abbrev outer_open_from_load_code : List Instruction
+outer_open_from_load_code = load_state_8x_code ++ outer_open_after_load_code
+
+abbrev outer_open_entry_code : List Instruction
+outer_open_entry_code =
+    [ label lblo_outer
+    , mov m_rax (at m_rsi 728)
+    , cmp m_r9 m_rax
+    , jae lblo_done
+    ]
+    ++ outer_open_from_load_code
+
+mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
+  abbrev arguments : List Argument
+  arguments = detached_arguments key counter nonce ct out poly
+
+  abbrev ct_orig_o : ℕ → ℕ
+  ct_orig_o i = get_or ct i 0
+
+  abbrev wanted : ℕ → ℕ
+  wanted = detached_wanted key counter nonce ct
+
+  abbrev wanted_list : List ℕ
+  wanted_list = detached_wanted_list key counter nonce ct
+
+  abbrev h0_o : ℕ
+  h0_o = get_or poly 0 0
+
+  abbrev h1_o : ℕ
+  h1_o = get_or poly 1 0
+
+  abbrev h2_o : ℕ
+  h2_o = get_or poly 2 0
+
+  abbrev r0_o : ℕ
+  r0_o = get_or poly 3 0
+
+  abbrev r1_o : ℕ
+  r1_o = get_or poly 4 0
+
+  abbrev s1_o : ℕ
+  s1_o = get_or poly 5 0
+
+  abbrev r_val_o : ℕ
+  r_val_o = r0_o + 2 ^ 64 * r1_o
+
+  abbrev acc0_o : ℕ
+  acc0_o = eval_r64 h0_o h1_o h2_o % POLY1305_P
+
+  abbrev poly_out : List ℕ
+  poly_out = detached_poly_out poly ct
+
+  abbrev call : List Passed
+  call = detached_call key counter nonce ct out poly ct
+
+  mod _ (entry : Entry)
+      (dv : DetachedValid key counter nonce ct out poly)
+      (bounds : EntryBoundsOpen ct out entry) where
+
+    abbrev this : Job
+    this = detached_job key counter nonce ct out poly ct stitched_open8x_code entry
+
+    abbrev rsp0_o : ℕ
+    rsp0_o = entry.general rsp
+
+    abbrev poly_ptr_o : ℕ
+    poly_ptr_o = word_at entry 7
+
+    abbrev base_idx : ℕ
+    base_idx = detached_base_idx entry
+
+    abbrev hf : FrameAreaAt 5 this rsp0_o base_idx
+    hf = detached_hf key counter nonce ct out poly ct stitched_open8x_code entry dv bounds
+
+    abbrev State : ℕ → ℕ → Registers → Contents → Type 0
+    State = StitchOpenState key counter nonce ct out poly ct stitched_open8x_code entry dv bounds
+
+    acc_step64_ct : (pos : ℕ) (f : ℕ → ℕ)
+        → pos % 16 ≡ 0 → pos + 64 ≤ length ct
+        → f ≡ ct_orig_o
+        → poly1305_acc r_val_o
+            (poly1305_acc r_val_o acc0_o (take pos ct) % POLY1305_P)
+            (block64_bytes (λ k. f (pos + k)))
+          ≡ poly1305_acc r_val_o acc0_o (take (pos + 64) ct)
+    acc_step64_ct pos f h16 hfit hf_eq =
+        let blk_eq : block64_bytes (λ k. f (pos + k)) ≡ take 64 (drop pos ct) =
+          take64_drop_eq ct pos (λ k. f (pos + k)) hfit (λ k _. ap (λ g. g (pos + k)) hf_eq) in
+        let acc_mod : poly1305_acc r_val_o acc0_o (take pos ct) % POLY1305_P
+                      ≡ poly1305_acc r_val_o acc0_o (take pos ct) =
+          poly1305_acc_mod r_val_o acc0_o (take pos ct) (mod-mod _ POLY1305_P) in
+        let take_len : length (take pos ct) ≡ pos =
+          length-take pos ct ∙ omega only hfit in
+        let take_mod16 : length (take pos ct) % 16 ≡ 0 =
+          ap (λ n. n % 16) take_len ∙ h16 in
+        (λ t. poly1305_acc r_val_o (acc_mod t) (blk_eq t))
+        ∙ sym (poly1305_acc_append r_val_o acc0_o (take pos ct) (take 64 (drop pos ct)) take_mod16)
+        ∙ ap (poly1305_acc r_val_o acc0_o) (sym (take-add pos 64 ct))
+
+    pure_round_step : (left i : ℕ) (ws : ℕ → Words) (s : Registers) (c : Contents)
+        → State i (i + 512) s c
+        → s.general r10 ≡ suc left
+        → HasVert s ws
+        → ((s1 : Registers) (c1 : Contents)
+            → State i (i + 512) s1 c1
+            → s1.general r10 ≡ suc left
+            → HasVert s1 (λ k. double_round (ws k))
+            → Block this
+                (dec m_r10 ∷ jnz lblo_pure_round ∷ (store_512_open_code ++ outer_open_after_store_code))
+                s1 c1)
+        → From this lblo_pure_round s c
+    pure_round_step left i ws s c now hr10 hv cont =
+        run (
+          block_double_round_8x_at 5 this rsp0_o base_idx outer_open_after_pure_code s c ws
+            hf now.rsi_eq now.frame_ok.m16 now.frame_ok.m8 hv
+            (λ s1 c1 hv1 hg1 _ hca1 hfs1 hsc1.
+              let hr10_1 : s1.general r10 ≡ suc left = ap (λ g. g r10) hg1 ∙ hr10 in
+              let now1 : State i (i + 512) s1 c1 = record {
+                rsp_eq   = ap (λ g. g rsp) hg1 ∙ now.rsp_eq;
+                rsi_eq   = ap (λ g. g rsi) hg1 ∙ now.rsi_eq;
+                r9_eq    = ap (λ g. g r9) hg1 ∙ now.r9_eq;
+                frame_ok = preserve_init_frame base_idx (c 5) (c1 5) key nonce (counter + i / 64) hfs1 now.frame_ok;
+                scal_ok  = preserve_scalar_frame_open base_idx (c 5) (c1 5) entry (length ct) poly_ptr_o r0_o r1_o hsc1 now.scal_ok;
+                ct_ro    = hca1 2 omega ∙ now.ct_ro;
+                poly_ro  = λ k h3 h6. ap (λ f. f k) (hca1 4 omega) ∙ now.poly_ro k h3 h6;
+                filled   = rw (hca1 3 omega) now.filled;
+                acc_ok   = record {
+                  h0_lt  = rw (ap (λ g. g r8) hg1) now.acc_ok.h0_lt;
+                  h1_lt  = rw (ap (λ g. g rbx) hg1) now.acc_ok.h1_lt;
+                  h2_le  = rw (ap (λ g. g rbp) hg1) now.acc_ok.h2_le;
+                  acc_eq = rw (ap (λ g. g r8) hg1, ap (λ g. g rbx) hg1, ap (λ g. g rbp) hg1) now.acc_ok.acc_eq;
+                };
+              } in
+              cont s1 c1 now1 hr10_1 hv1))
+
+    by_pure_rounds : (left i : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
+        → left < 64
+        → i % 512 ≡ 0 → i + 512 ≤ length ct
+        → State i (i + 512) s c
+        → s.general r10 ≡ suc left
+        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+        → ((k : ℕ) → k < 8 → rounds (suc left) (ws k) ≡ rounds 10 (ws0 k))
+        → HasVert s ws
+        → ((s' : Registers) (c' : Contents)
+            → State i (i + 512) s' c'
+            → HasVert s' (λ k. rounds 10 (ws0 k))
+            → Block this (store_512_open_code ++ outer_open_after_store_code) s' c')
+        → From this lblo_pure_round s c
+    by_pure_rounds zero i ws0 ws s c _ _ _ now hr10 _ hdone hv cont =
+        pure_round_step zero i ws s c now hr10 hv (λ s1 c1 now1 hr10_1 hv1.
+          let s_dec = step_pure [ dec m_r10 ] s1 in
+          let hv_fin : HasVert s_dec (λ k. rounds 10 (ws0 k)) = record {
+            v0  = λ k hk. hv1.v0 k hk ∙ ap (λ w. w.w0) (hdone k hk);
+            v1  = λ k hk. hv1.v1 k hk ∙ ap (λ w. w.w1) (hdone k hk);
+            v2  = λ k hk. hv1.v2 k hk ∙ ap (λ w. w.w2) (hdone k hk);
+            v3  = λ k hk. hv1.v3 k hk ∙ ap (λ w. w.w3) (hdone k hk);
+            v4  = λ k hk. hv1.v4 k hk ∙ ap (λ w. w.w4) (hdone k hk);
+            v5  = λ k hk. hv1.v5 k hk ∙ ap (λ w. w.w5) (hdone k hk);
+            v6  = λ k hk. hv1.v6 k hk ∙ ap (λ w. w.w6) (hdone k hk);
+            v7  = λ k hk. hv1.v7 k hk ∙ ap (λ w. w.w7) (hdone k hk);
+            v8  = λ k hk. hv1.v8 k hk ∙ ap (λ w. w.w8) (hdone k hk);
+            v9  = λ k hk. hv1.v9 k hk ∙ ap (λ w. w.w9) (hdone k hk);
+            v10 = λ k hk. hv1.v10 k hk ∙ ap (λ w. w.w10) (hdone k hk);
+            v11 = λ k hk. hv1.v11 k hk ∙ ap (λ w. w.w11) (hdone k hk);
+            v12 = λ k hk. hv1.v12 k hk ∙ ap (λ w. w.w12) (hdone k hk);
+            v13 = λ k hk. hv1.v13 k hk ∙ ap (λ w. w.w13) (hdone k hk);
+            v14 = λ k hk. hv1.v14 k hk ∙ ap (λ w. w.w14) (hdone k hk);
+            v15 = λ k hk. hv1.v15 k hk ∙ ap (λ w. w.w15) (hdone k hk);
+            b8 = hv1.b8; b9 = hv1.b9;
+          } in
+          ( λ taken. absurd (grind_qf only (taken, hr10_1))
+          , λ _. cont s_dec c1
+                   (detached_state_of_dec key counter nonce ct out poly ct stitched_open8x_code entry dv bounds _ _ _ _ now1)
+                   hv_fin ))
+    by_pure_rounds (suc rem') i ws0 ws s c hleft h512 hfit now hr10 hws0 hdone hv cont =
+        pure_round_step (suc rem') i ws s c now hr10 hv (λ s1 c1 now1 hr10_1 hv1.
+          let s_dec = step_pure [ dec m_r10 ] s1 in
+          let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
+          ( λ _. by_pure_rounds rem' i ws0 (λ k. double_round (ws k)) s_dec c1 (omega only hleft) h512 hfit
+                   (detached_state_of_dec key counter nonce ct out poly ct stitched_open8x_code entry dv bounds _ _ _ _ now1)
+                   hr_s hws0 hdone (has_vert_of_vec s1 s_dec _ refl hv1) cont
+          , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
+
+    stitch_round_step : (left i pos : ℕ) (ws : ℕ → Words) (s : Registers) (c : Contents)
+        → i + 512 ≤ length ct
+        → pos % 16 ≡ 0 → pos + 64 ≤ i + 512
+        → State i pos s c
+        → s.general r11 ≡ entry.general rcx + pos
+        → s.general r10 ≡ suc left
+        → HasVert s ws
+        → ((s_add : Registers) (c1 : Contents)
+            → State i (pos + 64) s_add c1
+            → s_add.general r11 ≡ entry.general rcx + (pos + 64)
+            → s_add.general r10 ≡ suc left
+            → HasVert s_add (λ k. double_round (ws k))
+            → Block this
+                (dec m_r10 ∷ jnz lblo_stitch_round ∷ mov m_r10 (imm 2) ∷ label lblo_pure_round
+                 ∷ double_round_8x_code ++ outer_open_after_pure_code)
+                s_add c1)
+        → From this lblo_stitch_round s c
+    stitch_round_step left i pos ws s c hfit h16 hpos64 now hr11 hr10 hv cont =
+        let b_ok = detached_base_idx_ok key counter nonce ct out poly ct stitched_open8x_code entry dv bounds in
+        run (
+          block_stitched_double_round_at 5 2 false this rsp0_o base_idx (entry.general rcx) (length ct) pos r0_o r1_o
+            (poly1305_acc r_val_o acc0_o (take pos ct))
+            outer_open_after_stitch_code s c ws
+            omega hf (omega only b_ok.1) refl bounds.rcx_fit now.rsi_eq hr11 omega
+            (λ k hk. rw (ap (λ g. g (pos + k)) now.ct_ro) (dv.valid.1.1.1.0.1 (pos + k) omega))
+            now.frame_ok.m16 now.frame_ok.m8 now.scal_ok.key_s hv now.acc_ok
+            (λ s1 c1 hv1 hacc1 hrsi1 _ hr9_1 hr10_1 hr11_1 hrsp1 hca1 hfs1 hsc1.
+              let s_add = step_pure [ add m_r11 (imm 64) ] s1 in
+              let hr11_next : s_add.general r11 ≡ entry.general rcx + (pos + 64) =
+                rw (hr11_1 ∙ hr11) (omega only (hfit, hpos64, bounds.rcx_fit)) in
+              let hr10_1' : s_add.general r10 ≡ suc left = hr10_1 ∙ hr10 in
+              let acc_next_eq :
+                    poly1305_acc r_val_o
+                      (poly1305_acc r_val_o acc0_o (take pos ct) % POLY1305_P)
+                      (block64_bytes (λ k. c 2 (pos + k)))
+                    ≡ poly1305_acc r_val_o acc0_o (take (pos + 64) ct) =
+                acc_step64_ct pos (c 2) h16 omega now.ct_ro in
+              let now1 : State i (pos + 64) s_add c1 = record {
+                rsp_eq   = hrsp1 ∙ now.rsp_eq;
+                rsi_eq   = hrsi1 ∙ now.rsi_eq;
+                r9_eq    = hr9_1 ∙ now.r9_eq;
+                frame_ok = preserve_init_frame base_idx (c 5) (c1 5) key nonce (counter + i / 64) hfs1 now.frame_ok;
+                scal_ok  = preserve_scalar_frame_open base_idx (c 5) (c1 5) entry (length ct) poly_ptr_o r0_o r1_o hsc1 now.scal_ok;
+                ct_ro    = hca1 2 omega ∙ now.ct_ro;
+                poly_ro  = λ k h3 h6. ap (λ f. f k) (hca1 4 omega) ∙ now.poly_ro k h3 h6;
+                filled   = rw (hca1 3 omega) now.filled;
+                acc_ok   = record {
+                  h0_lt  = hacc1.h0_lt;
+                  h1_lt  = hacc1.h1_lt;
+                  h2_le  = hacc1.h2_le;
+                  acc_eq = hacc1.acc_eq ∙ ap (λ a. a % POLY1305_P) acc_next_eq;
+                };
+              } in
+              cont s_add c1 now1 hr11_next hr10_1' (has_vert_of_vec s1 s_add _ refl hv1)))
+
+    by_stitch_then_store : (left i pos : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
+        → left < 64
+        → i % 512 ≡ 0 → i + 512 ≤ length ct
+        → pos % 16 ≡ 0 → pos + 64 * suc left ≡ i + 512
+        → State i pos s c
+        → s.general r11 ≡ entry.general rcx + pos
+        → s.general r10 ≡ suc left
+        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+        → ((k : ℕ) → k < 8 → rounds (suc (suc (suc left))) (ws k) ≡ rounds 10 (ws0 k))
+        → HasVert s ws
+        → ((s' : Registers) (c' : Contents)
+            → State (i + 512) (i + 512) s' c'
+            → From this lblo_outer s' c')
+        → From this lblo_stitch_round s c
+    by_stitch_then_store zero i pos ws0 ws s c _ h512 hfit h16 hpos now hr11 hr10 hws0 hdone hv cont =
+        stitch_round_step zero i pos ws s c hfit h16 (omega only hpos) now hr11 hr10 hv
+          (λ s_add c1 now1 _ hr10_1 hv1.
+            let eq_i : pos + 64 ≡ i + 512 = omega only hpos in
+            let s_dec = step_pure [ dec m_r10 ] s_add in
+            ( λ taken. absurd (grind_qf only (taken, hr10_1))
+            , λ _.
+                let s_r10 = step_pure [ mov m_r10 (imm 2) ] s_dec in
+                let now_r10 : State i (pos + 64) s_r10 c1 = record {
+                  rsp_eq   = now1.rsp_eq;
+                  rsi_eq   = now1.rsi_eq;
+                  r9_eq    = now1.r9_eq;
+                  frame_ok = now1.frame_ok;
+                  scal_ok  = now1.scal_ok;
+                  ct_ro    = now1.ct_ro;
+                  poly_ro  = now1.poly_ro;
+                  filled   = now1.filled;
+                  acc_ok   = record {
+                    h0_lt  = now1.acc_ok.h0_lt;
+                    h1_lt  = now1.acc_ok.h1_lt;
+                    h2_le  = now1.acc_ok.h2_le;
+                    acc_eq = now1.acc_ok.acc_eq;
+                  };
+                } in
+                let cast_p : (a b : ℕ) → a ≡ b → State i a s_r10 c1 → State i b s_r10 c1 =
+                  λ a b e x. rw (← e) x in
+                let now_p : State i (i + 512) s_r10 c1 = cast_p (pos + 64) (i + 512) eq_i now_r10 in
+                by_pure_rounds 1 i ws0 (λ k. double_round (ws k)) s_r10 c1 omega h512 hfit now_p
+                  refl hws0 hdone (has_vert_of_vec s_add s_r10 _ refl hv1)
+                  (λ s_e c_e now_e hv_e.
+                    block_store_512_open key counter nonce ct out poly ct stitched_open8x_code entry dv bounds
+                      i (i + 512) outer_open_after_store_code s_e c_e ws0
+                      (λ k. rounds 10 (ws0 k)) h512 hfit now_e hws0 (λ _ _. refl) hv_e cont) ))
+    by_stitch_then_store (suc rem') i pos ws0 ws s c hleft h512 hfit h16 hpos now hr11 hr10 hws0 hdone hv cont =
+        stitch_round_step (suc rem') i pos ws s c hfit h16 (omega only hpos) now hr11 hr10 hv
+          (λ s_add c1 now1 hr11_next hr10_1 hv1.
+            let s_dec = step_pure [ dec m_r10 ] s_add in
+            let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
+            ( λ _. by_stitch_then_store rem' i (pos + 64) ws0 (λ k. double_round (ws k)) s_dec c1
+                     (omega only hleft) h512 hfit (omega only h16) (omega only hpos)
+                     (detached_state_of_dec key counter nonce ct out poly ct stitched_open8x_code entry dv bounds _ _ _ _ now1)
+                     hr11_next hr_s hws0 hdone
+                     (has_vert_of_vec s_add s_dec _ refl hv1) cont
+            , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
+
+    by_outer : (fuel i : ℕ) (s : Registers) (c : Contents)
+        → length ct - i < fuel
+        → i % 512 ≡ 0 → i ≤ length ct
+        → State i i s c
+        → From this lblo_outer s c
+    by_outer zero _ _ _ hfuel _ _ _ = absurd omega
+    by_outer (suc left) i s c hfuel h512 hle now =
+        let b_ok = detached_base_idx_ok key counter nonce ct out poly ct stitched_open8x_code entry dv bounds in
+        run (
+          block_load_u64_at 5 this rsp0_o base_idx 91 rax (length ct)
+            (cmp m_r9 m_rax ∷ jae lblo_done ∷ outer_open_from_load_code) s c
+            hf (omega only b_ok.1) now.rsi_eq now.scal_ok.len_s (
+            let s_cmp = step_pure [ cmp m_r9 m_rax ] (set_general rax (length ct) s) in
+            let now_cmp : State i i s_cmp c = record {
+              rsp_eq   = now.rsp_eq;
+              rsi_eq   = now.rsi_eq;
+              r9_eq    = now.r9_eq;
+              frame_ok = now.frame_ok;
+              scal_ok  = now.scal_ok;
+              ct_ro    = now.ct_ro;
+              poly_ro  = now.poly_ro;
+              filled   = now.filled;
+              acc_ok   = record {
+                h0_lt  = now.acc_ok.h0_lt;
+                h1_lt  = now.acc_ok.h1_lt;
+                h2_le  = now.acc_ok.h2_le;
+                acc_eq = now.acc_ok.acc_eq;
+              };
+            } in
+            ( λ is_done.
+                let eq_len : i ≡ length ct = grind_qf only (is_done, now.r9_eq, hle) in
+                let cast_len : (a b : ℕ) → a ≡ b → State a a s_cmp c → State b b s_cmp c =
+                  λ a b e x. rw (← e) x in
+                run (detached_finish_epilogue key counter nonce ct out poly ct stitched_open8x_code entry dv bounds
+                       refl s_cmp c (cast_len i (length ct) eq_len now_cmp))
+            , λ has_more.
+                let aligned = dv.aligned in
+                let fit : i + 512 ≤ length ct =
+                  grind_qf only (has_more, now.r9_eq, aligned, h512) in
+                block_load_state_8x_at 5 this rsp0_o base_idx counter i key nonce outer_open_after_load_code s_cmp c
+                  hf dv.valid.0.0 dv.valid.0.1 dv.valid.1.1.0.0 dv.valid.1.1.0.1 now_cmp.rsi_eq now_cmp.frame_ok
+                  (λ s_ld hg_ld hv_ld.
+                    block_load_u64_at 5 this rsp0_o base_idx 90 r11 (entry.general rcx)
+                      (add m_r11 m_r9 ∷ mov m_r10 (imm 8)
+                       ∷ label lblo_stitch_round ∷ stitched_double_round_8x_code ++ outer_open_after_stitch_code)
+                      s_ld c hf (omega only b_ok.1) (ap (λ g. g rsi) hg_ld ∙ now.rsi_eq) now.scal_ok.ct_s (
+                      let s_st0 = step_pure [ add m_r11 m_r9, mov m_r10 (imm 8) ]
+                                    (set_general r11 (entry.general rcx) s_ld) in
+                      let hr11_st : s_st0.general r11 ≡ entry.general rcx + i =
+                        rw (ap (λ g. g r9) hg_ld, now.r9_eq) (omega only (hle, bounds.rcx_fit)) in
+                      let ws0 = λ (k : ℕ). init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce in
+                      let now_st0 : State i i s_st0 c = record {
+                        rsp_eq   = ap (λ g. g rsp) hg_ld ∙ now.rsp_eq;
+                        rsi_eq   = ap (λ g. g rsi) hg_ld ∙ now.rsi_eq;
+                        r9_eq    = ap (λ g. g r9) hg_ld ∙ now.r9_eq;
+                        frame_ok = now.frame_ok;
+                        scal_ok  = now.scal_ok;
+                        ct_ro    = now.ct_ro;
+                        poly_ro  = now.poly_ro;
+                        filled   = now.filled;
+                        acc_ok   = record {
+                          h0_lt  = rw (ap (λ g. g r8) hg_ld) now.acc_ok.h0_lt;
+                          h1_lt  = rw (ap (λ g. g rbx) hg_ld) now.acc_ok.h1_lt;
+                          h2_le  = rw (ap (λ g. g rbp) hg_ld) now.acc_ok.h2_le;
+                          acc_eq = rw (ap (λ g. g r8) hg_ld, ap (λ g. g rbx) hg_ld, ap (λ g. g rbp) hg_ld) now.acc_ok.acc_eq;
+                        };
+                      } in
+                      by_stitch_then_store 7 i i ws0 ws0 s_st0 c omega h512 fit
+                        (omega only h512) omega
+                        now_st0 hr11_st refl (λ _ _. refl) (λ _ _. refl)
+                        (has_vert_of_vec s_ld s_st0 _ refl hv_ld)
+                        (λ s_o c_o now_o.
+                          by_outer left (i + 512) s_o c_o omega omega fit now_o))) )))
 
   pub implements_stitched_open8x :
       AreValid arguments
       → length ct % 512 ≡ 0
       → length out ≡ length ct
-      → h2_in ≤ 4
-      → r0_in < 2 ^ 60
-      → r1_in < 2 ^ 60
-      → r1_in % 4 ≡ 0
-      → s1_in ≡ r1_in + r1_in / 4
+      → h2_o ≤ 4
+      → r0_o < 2 ^ 60
+      → r1_o < 2 ^ 60
+      → r1_o % 4 ≡ 0
+      → s1_o ≡ r1_o + r1_o / 4
       → Implements stitched_open8x_body arguments none
           λ _ left. IsStitchedOpen8x key counter nonce ct out poly left.0 left.1.0
   implements_stitched_open8x valid aligned hlen_eq hh2_le hr0_lt hr1_lt hr1_mod4 hs1_eq =
-      let hacc_lt : acc_final < POLY1305_P =
-        let hm = poly1305_acc_mod r_val acc0 ct (mod-mod _ POLY1305_P) in
-        omega only hm in
-      let poly_out_valid : (i : ℕ) → i < 6 → get_or poly_out i 0 < 2 ^ 64 = λ i hi.
-        elim i as (λ k. k < 6 → get_or poly_out k 0 < 2 ^ 64) [
-          | zero ↦ λ _. omega
-          | suc zero ↦ λ _. omega
-          | suc (suc zero) ↦ λ _. omega only hacc_lt
-          | suc (suc (suc zero)) ↦ λ _. omega only hr0_lt
-          | suc (suc (suc (suc zero))) ↦ λ _. omega only hr1_lt
-          | suc (suc (suc (suc (suc zero)))) ↦ λ _. rw hs1_eq (omega only hr1_lt)
-          | suc (suc (suc (suc (suc (suc _))))) ↦ λ h. absurd (omega only h)
-        ] hi in
+      let dv : DetachedValid key counter nonce ct out poly = record {
+        valid = valid; aligned = aligned; hlen_eq = hlen_eq; hh2_le = hh2_le;
+        hr0_lt = hr0_lt; hr1_lt = hr1_lt; hr1_mod4 = hr1_mod4; hs1_eq = hs1_eq;
+      } in
       record {
         result = tt;
         left = (wanted_list, (poly_out, tt));
@@ -1514,7 +1632,7 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
                     let hi_ct : i < length ct = omega only (hi, hlen_eq) in
                     rw (get_or-tabulated (length ct) wanted i hi_ct)
                       (bit_xor-lt-two-pow 8 _ _ (valid.1.1.1.0.1 i hi_ct) (ks_byte_lt key counter nonce i)) )
-              , ( (refl, poly_out_valid), tt ) ) );
+              , ( (refl, detached_poly_out_valid poly ct hr0_lt hr1_lt hs1_eq), tt ) ) );
         is_allowed = ( (length-tabulated _ _, get_or-tabulated _ wanted), refl );
         is_only = λ _ others _ allow.
             let same_out : others.0 ≡ wanted_list =
@@ -1523,7 +1641,7 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
             (refl, λ t. (same_out t, (same_poly t, tt)));
         computes = begin omega λ entry known.
             let passes = known.passes in
-            let bounds : EntryBoundsOpen entry = record {
+            let bounds : EntryBoundsOpen ct out entry = record {
               rdi_fit = omega; rdx_fit = omega; rcx_fit = omega; r9_fit = omega;
               poly_fit = omega; stack_fit = omega;
               rsp_mod = omega; rsp_lo = omega; rsp_hi = known.are_words rsp;
@@ -1532,6 +1650,9 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce ct out poly : List ℕ) where
               r14_lt = known.are_words r14; r15_lt = known.are_words r15;
               rcx_lt = known.are_words rcx; r9_lt = known.are_words r9;
             } in
-            prologue_open_ok entry valid aligned hlen_eq hh2_le hr0_lt hr1_lt hr1_mod4 hs1_eq bounds
-              passes.1.0 omega (found_in entry call) refl refl refl refl refl unfilled;
+            block_prologue_detached key counter nonce ct out poly ct stitched_open8x_code
+              entry dv bounds outer_open_entry_code
+              passes.1.0 omega (found_in entry call) refl refl refl refl refl unfilled
+              (λ s_enter c_enter now0.
+                by_outer entry dv bounds (suc (length ct)) 0 s_enter c_enter omega refl omega now0);
       }

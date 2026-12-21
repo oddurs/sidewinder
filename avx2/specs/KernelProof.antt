@@ -4,7 +4,8 @@
 
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_avx2.specs.Kernel use
-    double_round_code, kernel_body, kernel_code, lbl_done, lbl_outer, lbl_round, xor_store_code
+    double_round_code, kernel_body, kernel_code, lbl_done, lbl_outer, lbl_round, wipe_ymm16_code,
+    xor_store_code
 from Rattle.chacha20_avx2.specs.RoundLemmas use
     HasRows, block_double_round, by8, double_round_ok, row0_word, row1_word, row2_word, row3_word,
     step_pure, two_of
@@ -52,7 +53,9 @@ finish_block_code =
        , vpaddd ymm7 ymm7 ymm11
        , jmp lbl_outer
        , label lbl_done
-       , vzeroupper
+       ]
+    ++ wipe_ymm16_code
+    ++ [ vzeroupper
        , ret
        ]
 

@@ -3,9 +3,10 @@
 
 //! Tier 2: pure safe, total 8-block parallel ChaCha20 using portable `Simd<u32, 8>` (AVX2).
 
+pub use chacha20_scalar::SecretKey;
 use chacha20_scalar::{
     chacha20_xor as scalar_xor, init_state as scalar_init, xchacha20_subkey, xchacha20_subnonce,
-    xchacha20_xor as scalar_xchacha20_xor,
+    xchacha20_xor as scalar_xchacha20_xor, zeroize_key32,
 };
 use core::marker::Model;
 use core::simd::{ToBytes, simd_swizzle, u32x8, u8x32};
@@ -353,9 +354,10 @@ pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [
 pub fn xchacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 24], data: &mut [u8])
     ensures { specs.IsXChaCha20Xor key.now counter nonce.now data.old data.new }
 {
-    let subkey = xchacha20_subkey(key, nonce);
+    let mut subkey = xchacha20_subkey(key, nonce);
     let subnonce = xchacha20_subnonce(nonce);
     chacha20_xor(&subkey, counter, &subnonce, data);
+    zeroize_key32(&mut subkey);
 }
 
 #[test]

@@ -17,6 +17,7 @@
 --   Callee-saved registers (rbx, rbp, r12..r15) are untouched; rsp is restored before ret.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.chacha20_avx2.specs.Kernel use wipe_ymm16_code
 from RattleAssembly.Body use Body
 from RattleAssembly.Encoding use assemble, can_encode_all
 from RattleAssembly.Machine use Instruction
@@ -330,6 +331,23 @@ half_store_8x_code h a0 a1 a2 a3 b0 b1 b2 b3 s0 s1 =
     ++ pair_join_xor32_code s0 a0 b0 b2 (128 + off) (384 + off)
     ++ pair_join_xor32_code s1 a2 b0 b2 (192 + off) (448 + off)
 
+-- Zero all 16 YMM registers and wipe secret key slots `[rsi + 256..480]` and state spill slots
+-- `[rsi + 0]`, `[rsi + 640]` in the stack frame before `ret`.
+abbrev pub wipe_frame_8x_code : List Instruction
+wipe_frame_8x_code =
+    wipe_ymm16_code
+    ++ [ vmovdqu (at rsi 0) ymm0
+       , vmovdqu (at rsi 256) ymm0
+       , vmovdqu (at rsi 288) ymm0
+       , vmovdqu (at rsi 320) ymm0
+       , vmovdqu (at rsi 352) ymm0
+       , vmovdqu (at rsi 384) ymm0
+       , vmovdqu (at rsi 416) ymm0
+       , vmovdqu (at rsi 448) ymm0
+       , vmovdqu (at rsi 480) ymm0
+       , vmovdqu (at rsi 640) ymm0
+       ]
+
 abbrev pub epilogue_store_8x_code : List Instruction
 epilogue_store_8x_code =
     [ mov r11 rcx
@@ -349,7 +367,9 @@ epilogue_store_8x_code =
        , add r9 (imm 512)
        , jmp lbl8_outer
        , label lbl8_done
-       , add rsp (imm 712)
+       ]
+    ++ wipe_frame_8x_code
+    ++ [ add rsp (imm 712)
        , vzeroupper
        , ret
        ]

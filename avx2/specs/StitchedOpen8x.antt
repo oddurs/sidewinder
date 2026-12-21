@@ -27,7 +27,8 @@ from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
 from Rattle.chacha20_avx2.specs.Kernel8x use
     add_transpose_half_8x_code, double_round_8x_code, init_frame_8x_code, load_state_8x_code,
     pair_join_code
-from Rattle.chacha20_avx2.specs.Stitched8x use canon_r64_code, stitched_double_round_8x_code
+from Rattle.chacha20_avx2.specs.Stitched8x use
+    canon_r64_code, stitched_double_round_8x_code, wipe_poly_frame_8x_code
 from RattleAssembly.Body use Body
 from RattleAssembly.Encoding use assemble, can_encode_all
 from RattleAssembly.Machine use Instruction
@@ -133,24 +134,32 @@ prologue_open_code =
        , mov r9 (imm 0)
        ]
 
+-- Shared 848-byte detached-kernel epilogue restore + stack/YMM zeroization (used by both
+-- `StitchedOpen8x` and `StitchedSealDetached8x`).
+abbrev pub restore_open_code : List Instruction
+restore_open_code =
+    [ mov rax (at rsi 736)
+    , mov (at rax 0) r8
+    , mov (at rax 8) rbx
+    , mov (at rax 16) rbp
+    , mov rbx (at rsi 672)
+    , mov rbp (at rsi 680)
+    , mov r12 (at rsi 688)
+    , mov r13 (at rsi 696)
+    , mov r14 (at rsi 704)
+    , mov r15 (at rsi 712)
+    ]
+    ++ wipe_poly_frame_8x_code
+    ++ [ add rsp (imm 848)
+       , vzeroupper
+       , ret
+       ]
+
 abbrev pub epilogue_open_code : List Instruction
 epilogue_open_code =
     [ label lblo_done ]
     ++ canon_r64_code
-    ++ [ mov rax (at rsi 736)
-       , mov (at rax 0) r8
-       , mov (at rax 8) rbx
-       , mov (at rax 16) rbp
-       , mov rbx (at rsi 672)
-       , mov rbp (at rsi 680)
-       , mov r12 (at rsi 688)
-       , mov r13 (at rsi 696)
-       , mov r14 (at rsi 704)
-       , mov r15 (at rsi 712)
-       , add rsp (imm 848)
-       , vzeroupper
-       , ret
-       ]
+    ++ restore_open_code
 
 abbrev pub stitched_open8x_code : List Instruction
 stitched_open8x_code =

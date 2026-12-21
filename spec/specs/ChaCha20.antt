@@ -2,12 +2,14 @@
 
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bits use bit_xor_cancel_right
+from native.Decide use dec_lt
 from native.List use
     drop, drop-drop, drop-eq-get_or-cons, ext_get_or, get_elem?, get_elem?-eq-get_or,
-    get_elem?-eq-none, get_or, length, take, take-add
+    get_elem?-eq-none, get_or, get_or-append, get_or-append_right, length, length-append, take,
+    take-add
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 -- ## 32-bit word arithmetic and little-endian encoding
 
@@ -231,6 +233,71 @@ is_chacha20_xor_involutive key counter nonce pt ct out (len_ct, get_ct) (len_out
       get_out i hi_ct
       ∙ ap (λ b. bit_xor b (keystream_byte key counter nonce i)) (get_ct i hi_pt)
       ∙ bit_xor_cancel_right (get_or pt i 0) (keystream_byte key counter nonce i))
+
+-- ## Arbitrary-chunk streaming ChaCha20 model and composition theorems
+
+pub record StreamModel : Type 0 where
+  pub key : List ℕ
+  pub counter : ℕ
+  pub nonce : List ℕ
+  pub ks_pos : ℕ
+
+abbrev pub stream_byte : StreamModel → ℕ → ℕ
+stream_byte st i = keystream_byte st.key st.counter st.nonce (st.ks_pos + i)
+
+abbrev pub IsStreamXor : StreamModel → List ℕ → List ℕ → StreamModel → Type 0
+IsStreamXor st_old input output st_new =
+    (length output ≡ length input)
+    × ((i : ℕ) → i < length input
+        → get_or output i 0 ≡ bit_xor (get_or input i 0) (stream_byte st_old i))
+    × ((j : ℕ) → stream_byte st_new j ≡ stream_byte st_old (length input + j))
+
+pub keystream_byte_shift : (key : List ℕ) (counter blocks rem : ℕ) (nonce : List ℕ)
+    → keystream_byte key ((counter + blocks) % 2 ^ 32) nonce rem
+      ≡ keystream_byte key counter nonce (64 * blocks + rem)
+keystream_byte_shift key counter blocks rem nonce =
+    let c_eq : ((counter + blocks) % 2 ^ 32 + rem / 64) % 2 ^ 32
+               ≡ (counter + (64 * blocks + rem) / 64) % 2 ^ 32 = omega in
+    let m_eq : rem % 64 ≡ (64 * blocks + rem) % 64 = omega in
+    λ t. get_or (chacha20_block key (c_eq t) nonce) (m_eq t) 0
+
+pub is_stream_xor_append : (s0 s1 s2 : StreamModel) (a a' b b' : List ℕ)
+    → IsStreamXor s0 a a' s1
+    → IsStreamXor s1 b b' s2
+    → IsStreamXor s0 (a ++ b) (a' ++ b') s2
+is_stream_xor_append s0 s1 s2 a a' b b' (la, ga, na) (lb, gb, nb) =
+    let hab = length-append a b in
+    ( length-append a' b' ∙ (λ t. la t + lb t) ∙ sym hab
+    , λ i hi.
+        elim (dec_lt i (length a)) [
+          | yes lt ↦
+              get_or-append a' b' 0 i (omega only (lt, la))
+              ∙ ga i lt
+              ∙ ap (λ x. bit_xor x (stream_byte s0 i)) (sym (get_or-append a b 0 i lt))
+          | no ge ↦
+              let hi_b : i - length a < length b = omega only (hi, hab, ge) in
+              let idx_eq : i - length a' ≡ i - length a = omega only la in
+              let pos_eq : length a + (i - length a) ≡ i = omega only ge in
+              let eq_b : get_or b (i - length a) 0 ≡ get_or (a ++ b) i 0 =
+                sym (get_or-append_right a b 0 i (omega only ge)) in
+              get_or-append_right a' b' 0 i (omega only (ge, la))
+              ∙ ap (λ k. get_or b' k 0) idx_eq
+              ∙ gb (i - length a) hi_b
+              ∙ (λ t. bit_xor (eq_b t) ((na (i - length a) ∙ ap (stream_byte s0) pos_eq) t))
+        ]
+    , λ j.
+        let assoc_len : length a + (length b + j) ≡ length (a ++ b) + j = omega only hab in
+        nb j ∙ na (length b + j) ∙ ap (stream_byte s0) assoc_len )
+
+pub is_chacha20_xor_of_stream :
+    (key : List ℕ) (counter : ℕ) (nonce pt ct : List ℕ) (s_end : StreamModel)
+    → IsStreamXor (record { key = key; counter = counter; nonce = nonce; ks_pos = 0 }) pt ct s_end
+    → IsChaCha20Xor key counter nonce pt ct
+is_chacha20_xor_of_stream key counter nonce pt ct _ (hlen, hbytes, _) =
+    ( hlen
+    , λ i hi.
+        let z : 0 + i ≡ i = omega in
+        hbytes i hi ∙ ap (λ p. bit_xor (get_or pt i 0) (keystream_byte key counter nonce p)) z )
 
 -- ## Byte-slice indexing and window lemmas
 

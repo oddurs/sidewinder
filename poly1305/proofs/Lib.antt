@@ -5,44 +5,48 @@ from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌,
 from Rattle.chacha20_spec.specs.ChaCha20 use
     elem_eq_get_or, little_endian, of_little_endian, take64_split, take8_drop
 from Rattle.chacha20_spec.specs.Poly1305 use
-    CLAMP_HI, CLAMP_LO, CLAMP_MASK, POLY1305_P, clamp_halves_eq, clamp_r, eval3, eval5,
-    of_le_take16_halves, of_little_endian_append, pad16, pad16_empty_of_mod16, pad16_len,
-    poly1305_acc, poly1305_acc_4blocks, poly1305_acc_append, poly1305_acc_mod, poly1305_acc_single,
-    poly1305_block_val_eq, poly1305_carry5_mod, poly1305_carry_mod, poly1305_eval3_of_eval5,
-    poly1305_eval5_of_eval3, poly1305_final_mod, poly1305_finish, poly1305_lane4_advance,
-    poly1305_lanes4_cong, poly1305_mac, poly1305_mul5_reduce_mod, poly1305_mul_reduce_mod,
-    poly1305_step, poly1305_step4_horner, poly1305_step_mod, read_s
+    CLAMP_HI, CLAMP_LO, CLAMP_MASK, IsMacUpdate, POLY1305_P, clamp_halves_eq, clamp_r, eval3, eval5,
+    is_mac_update_append, mac_eval, of_le_take16_halves, of_little_endian_append, pad16,
+    pad16_empty_of_mod16, pad16_len, poly1305_acc, poly1305_acc_4blocks, poly1305_acc_append,
+    poly1305_acc_mod, poly1305_acc_single, poly1305_block_val_eq, poly1305_carry5_mod,
+    poly1305_carry_mod, poly1305_eval3_of_eval5, poly1305_eval5_of_eval3, poly1305_final_mod,
+    poly1305_finish, poly1305_lane4_advance, poly1305_lanes4_cong, poly1305_mac,
+    poly1305_mul5_reduce_mod, poly1305_mul_reduce_mod, poly1305_step, poly1305_step4_horner,
+    poly1305_step_mod, read_s
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
 from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, lanes
 from Rattle.poly1305.crate.needs use
-    ct_eq_16-eq-preserved-goal, ct_eq_16-returns-goal, load_blocks4-returns-goal,
-    mul5_x4-returns-goal, poly1305_finalize-returns-goal, poly1305_init-returns-goal,
-    poly1305_mac-returns-goal, poly1305_mul_step-cast-c2-goal,
-    poly1305_mul_step-overflow_add-e1-goal, poly1305_mul_step-overflow_add-e2-goal,
-    poly1305_mul_step-overflow_add-f0-goal, poly1305_mul_step-overflow_mul-f0-goal,
-    poly1305_mul_step-returns-goal, poly1305_update_block-returns-goal,
-    poly1305_update_blocks-blocks-preserved-goal, poly1305_update_blocks-returns-goal,
-    poly1305_update_blocks_4x-blocks4-init-goal, poly1305_update_blocks_4x-blocks4-preserved-goal,
-    poly1305_update_blocks_4x-returns-goal, poly1305_update_padded-copy-init-goal,
-    poly1305_update_padded-copy-preserved-goal, poly1305_update_padded-returns-goal,
-    poly1305_update_partial-copy-init-goal, poly1305_update_partial-copy-preserved-goal,
-    poly1305_update_partial-returns-goal, poly44_to_26-returns-goal, read_u128_le-returns-goal,
-    read_u64_le-returns-goal, reduce_vec5_to_44-returns-goal
+    buf_append-returns-goal, ct_eq_16-eq-preserved-goal, ct_eq_16-returns-goal,
+    impl-OneTimeMac-finalize-returns-goal, load_blocks4-returns-goal,
+    mac_update_aligned-returns-goal, mac_update_raw-returns-goal, mul5_x4-returns-goal,
+    poly1305_finalize-returns-goal, poly1305_init-returns-goal, poly1305_mac-returns-goal,
+    poly1305_mul_step-cast-c2-goal, poly1305_mul_step-overflow_add-e1-goal,
+    poly1305_mul_step-overflow_add-e2-goal, poly1305_mul_step-overflow_add-f0-goal,
+    poly1305_mul_step-overflow_mul-f0-goal, poly1305_mul_step-returns-goal,
+    poly1305_update_block-returns-goal, poly1305_update_blocks-blocks-preserved-goal,
+    poly1305_update_blocks-returns-goal, poly1305_update_blocks_4x-blocks4-init-goal,
+    poly1305_update_blocks_4x-blocks4-preserved-goal, poly1305_update_blocks_4x-returns-goal,
+    poly1305_update_padded-copy-init-goal, poly1305_update_padded-copy-preserved-goal,
+    poly1305_update_padded-returns-goal, poly1305_update_partial-copy-init-goal,
+    poly1305_update_partial-copy-preserved-goal, poly1305_update_partial-returns-goal,
+    poly44_to_26-returns-goal, read_u128_le-returns-goal, read_u64_le-returns-goal,
+    reduce_vec5_to_44-returns-goal
 from Rattle.poly1305.specs use
-    LimbsValid, PolyKey4xValid, Vec5Loose, Vec5Tight, key4x_r4_eval, key4x_rp_eval, lane_eval5
+    LimbsValid, PolyKey4xValid, Vec5Loose, Vec5Tight, key4x_r4_eval, key4x_rp_eval, lane_eval5,
+    mac_of_state
 from native.Bits use
     bit_and-le_right, bit_and-two-pow-sub-one, bit_or-eq-zero_iff, bit_xor-eq-zero_iff
 from native.Bool use eqb-eq-true_iff
 from native.Decide use dec_lt, ℕ_discrete
 from native.List use
-    drop, elements, ext_get_or, get_or, get_or-append, get_or-append_right, get_or-replicate,
-    get_or-set-ne, get_or-set_same, get_or-take, length, length-append, length-drop,
-    length-replicate, length-set, length-take, lengths, replicate, set, take, take-add,
-    take-append-drop, take_of_length-le
+    drop, drop_of_length-le, elements, ext_get_or, get_or, get_or-append, get_or-append_right,
+    get_or-replicate, get_or-set-ne, get_or-set_same, get_or-take, length, length-append,
+    length-drop, length-replicate, length-set, length-take, lengths, replicate, set, take,
+    take-add, take-append-drop, take_of_length-le
 from native.Nat use
     add-mul, le_dest, le_intro, le_trans, mod-add-mod, mod-eq_of_lt, mod-mod, mul_comm
 from std.Bool use true
-from std.List use List, [], append-nil, zip_with, ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, zip_with, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -1832,3 +1836,203 @@ poly1305_update_blocks_4x-returns known =
       , ap (λ s. s.s2) (sym f.is)
       , ap (λ s. s.pad) (sym f.is)
       , acc_eq )
+
+-- ## 10. Arbitrary-chunk linear `OneTimeMac` proofs
+
+pub buf_append-returns {𝓁} : buf_append-returns-goal {𝓁}
+buf_append-returns known =
+    let start = known.args.start in
+    let src = known.args.src.now in
+    let buf_old = known.args.buf.old in
+    let buf_new = known.args.buf.new in
+    let (hlen_buf, hn_eq, hj_le, hpre, hsrc) = known.append.invariant in
+    let hj_eq : known.append.j ≡ length src =
+      omega only (hj_le, known.append-test.is, hn_eq) in
+    let hnew_len : length buf_new ≡ 16 = ap length known.end-buf ∙ hlen_buf in
+    let lhs = take (start + length src) buf_new in
+    let rhs = take start buf_old ++ src in
+    let hlhs_len : length lhs ≡ start + length src =
+      length-take (start + length src) buf_new ∙ omega only (hnew_len, known.requires) in
+    let ht0 : length (take start buf_old) ≡ start =
+      length-take start buf_old ∙ omega only (known.ranges.buf-length, known.requires) in
+    let hrhs_len : length rhs ≡ start + length src =
+      length-append (take start buf_old) src ∙ ap (λ x. x + length src) ht0 in
+    ext_get_or 0 lhs rhs (hlhs_len ∙ sym hrhs_len) (λ k hk.
+      let hk' : k < start + length src = omega only (hk, hlhs_len) in
+      let gl : get_or lhs k 0 ≡ get_or known.append.buf k 0 =
+        get_or-take (start + length src) buf_new k 0 hk'
+        ∙ ap (λ b. get_or b k 0) known.end-buf in
+      elim (dec_lt k start) [
+        | yes lt ↦
+            gl ∙ hpre k lt
+            ∙ sym (get_or-append (take start buf_old) src 0 k (omega only (lt, ht0))
+                   ∙ get_or-take start buf_old k 0 lt)
+        | no ge ↦
+            let off = k - start in
+            let k_eq : k ≡ start + off = omega only ge in
+            gl
+            ∙ ap (λ idx. get_or known.append.buf idx 0) k_eq
+            ∙ hsrc off (omega only (hk', ge, hj_eq))
+            ∙ sym (get_or-append_right (take start buf_old) src 0 k (omega only (ge, ht0))
+                   ∙ ap (λ idx. get_or src idx 0) (omega only ht0))
+      ])
+
+pub mac_update_aligned-returns {𝓁} : mac_update_aligned-returns-goal {𝓁}
+mac_update_aligned-returns known =
+    let bs = known.args.data.now in
+    let buf_old = known.args.buf.old in
+    let buf_new = known.args.buf.new in
+    let len_eq : known.len-len.result ≡ length bs = known.len-len.ensures.value in
+    let rem = known.rem.result in
+    let bulk = known.bulk.result in
+    let idx_eq : known.index.result.now ≡ take bulk bs = known.index.ensures.value in
+    let (blv, br0, br1, br2, _, _, bpad, bacc) = known.poly1305_update_blocks.ensures.value in
+    let r_old = eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2 in
+    let r_new = eval3 known.args.st.new.r0 known.args.st.new.r1 known.args.st.new.r2 in
+    let r_eq : r_new ≡ r_old = λ t. eval3 (br0 t) (br1 t) (br2 t) in
+    let acc_old = eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P in
+    let acc_new = eval3 known.args.st.new.h0 known.args.st.new.h1 known.args.st.new.h2 % POLY1305_P in
+    let acc_eq : acc_new ≡ poly1305_acc r_old acc_old (take bulk bs) =
+      bacc ∙ ap (poly1305_acc r_old acc_old) idx_eq in
+    let htake_len : length (take bulk bs) ≡ bulk =
+      length-take bulk bs ∙ omega only (known.bulk.is, known.rem.is, len_eq) in
+    let htake_mod : length (take bulk bs) % 16 ≡ 0 =
+      ap (λ n. n % 16) htake_len ∙ omega only (known.bulk.is, known.rem.is) in
+    let pend_old : take known.args.buf_len.old buf_old ≡ [] =
+      ap (λ n. take n buf_old) known.requires.0 in
+    let pend_new : take known.args.buf_len.new buf_new ≡ drop bulk bs =
+      elim known.if-rem-gt0.branch [
+        | inl w ↦
+            let tail_eq : w.index-then-rem-gt0.result.now ≡ drop bulk bs =
+              w.index-then-rem-gt0.ensures.value
+              ∙ ap (drop bulk) (take_of_length-le bs (omega only len_eq)) in
+            let tail_len : length w.index-then-rem-gt0.result.now ≡ rem =
+              ap length tail_eq ∙ length-drop bulk bs
+              ∙ omega only (known.bulk.is, known.rem.is, len_eq) in
+            ap (λ n. take n buf_new) (omega only (known.end-buf_len, tail_len))
+            ∙ w.buf_append.ensures.value
+            ∙ tail_eq
+        | inr w ↦
+            let rem0 : rem ≡ 0 = omega only w.if-rem-gt0.is in
+            ap (λ n. take n buf_new) (known.end-buf_len ∙ rem0)
+            ∙ sym (drop_of_length-le bs (omega only (rem0, known.bulk.is, len_eq)))
+      ] in
+    ( omega only (known.end-buf_len, known.rem.is)
+    , blv
+    , ( r_eq
+      , bpad
+      , λ rest.
+          (λ t. poly1305_acc (r_eq t) (acc_eq t) (pend_new t ++ rest))
+          ∙ sym (poly1305_acc_append r_old acc_old (take bulk bs) (drop bulk bs ++ rest) htake_mod)
+          ∙ ap (poly1305_acc r_old acc_old)
+              (sym (append_assoc (take bulk bs) (drop bulk bs) rest)
+               ∙ ap (λ xs. xs ++ rest) (take-append-drop bulk bs)
+               ∙ sym (ap (λ p. p ++ (bs ++ rest)) pend_old)) ) )
+
+pub mac_update_raw-returns {𝓁} : mac_update_raw-returns-goal {𝓁}
+mac_update_raw-returns known =
+    let cur = known.args.buf_len.old in
+    let buf_old = known.args.buf.old in
+    let bs = known.args.data.now in
+    let len_eq : known.len-len.result ≡ length bs = known.len-len.ensures.value in
+    elim known.if-cur-eq0.branch [
+      | inl w ↦ w.mac_update_aligned.ensures.value
+      | inr w ↦
+          let need = w.need.result in
+          elim w.if-len-need.branch [
+            | inl w2 ↦
+                let pend_eq : take known.args.buf_len.new known.args.buf.new ≡ take cur buf_old ++ bs =
+                  ap (λ n. take n known.args.buf.new) (w2.end-buf_len ∙ ap (λ n. cur + n) len_eq)
+                  ∙ w2.buf_append.ensures.value in
+                ( omega only (w2.end-buf_len, w2.if-len-need.is, w.need.is, known.requires.0)
+                , rw w2.end-st known.requires.1
+                , ( ap (λ s. eval3 s.r0 s.r1 s.r2) w2.end-st
+                  , ap (λ s. s.pad) w2.end-st
+                  , λ rest.
+                      rw w2.end-st
+                        (ap (λ p. poly1305_acc
+                                    (eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2)
+                                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P)
+                                    (p ++ rest)) pend_eq
+                         ∙ ap (poly1305_acc
+                                 (eval3 known.args.st.old.r0 known.args.st.old.r1 known.args.st.old.r2)
+                                 (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P))
+                             (append_assoc (take cur buf_old) bs rest)) ) )
+            | inr w2 ↦
+                let head = w2.index.result.now in
+                let hhead : head ≡ take need bs = w2.index.ensures.value in
+                let hlen_head : length head ≡ need =
+                  ap length hhead ∙ length-take need bs
+                  ∙ omega only (w2.if-len-need.is, len_eq) in
+                let blk = w2.borrow-buf_append-else-len-need.new in
+                let hblk_len : length blk ≡ 16 = w2.ranges-returned-buf.buf-length in
+                let h16 : cur + length head ≡ 16 =
+                  omega only (hlen_head, w.need.is, known.requires.0) in
+                let blk_eq : blk ≡ take cur buf_old ++ take need bs =
+                  sym (take_of_length-le blk {i = 16} (omega only hblk_len))
+                  ∙ ap (λ n. take n blk) (sym h16)
+                  ∙ w2.buf_append-else-len-need.ensures.value
+                  ∙ ap (λ h. take cur buf_old ++ h) hhead in
+                let (_, ur0, ur1, ur2, _, _, upad, ustep) = w2.poly1305_update_block.ensures.value in
+                let m0 = mac_of_state known.args.st.old buf_old cur in
+                let m1 = mac_of_state w2.borrow-poly1305_update_block.new blk 0 in
+                let m2 = mac_of_state known.args.st.new known.args.buf.new known.args.buf_len.new in
+                let r1_eq : m1.r ≡ m0.r = λ t. eval3 (ur0 t) (ur1 t) (ur2 t) in
+                let upd1 : IsMacUpdate m0 (take need bs) m1 =
+                  ( r1_eq
+                  , upad
+                  , λ rest.
+                      (λ t. poly1305_acc (r1_eq t) (ustep t) rest)
+                      ∙ sym (ap (λ a. poly1305_acc m0.r a rest)
+                               (poly1305_acc_single m0.r m0.acc blk
+                                  (omega only hblk_len) (omega only hblk_len)))
+                      ∙ sym (poly1305_acc_append m0.r m0.acc blk rest (omega only hblk_len))
+                      ∙ ap (poly1305_acc m0.r m0.acc)
+                          (ap (λ b. b ++ rest) blk_eq
+                           ∙ append_assoc (take cur buf_old) (take need bs) rest) ) in
+                let (hbl_lt, hslv, upd2_raw) = w2.mac_update_aligned-else-len-need.ensures.value in
+                let tail_eq : w2.index-else-len-need.result.now ≡ drop need bs =
+                  w2.index-else-len-need.ensures.value
+                  ∙ ap (drop need) (take_of_length-le bs (omega only len_eq)) in
+                let upd2 : IsMacUpdate m1 (drop need bs) m2 = rw (← tail_eq) upd2_raw in
+                let upd_all = is_mac_update_append m0 m1 m2 (take need bs) (drop need bs) upd1 upd2 in
+                ( hbl_lt
+                , hslv
+                , rw (← take-append-drop need bs) upd_all )
+          ]
+    ]
+
+pub impl-OneTimeMac-finalize-returns {𝓁} : impl-OneTimeMac-finalize-returns-goal {𝓁}
+impl-OneTimeMac-finalize-returns known =
+    let f = known.fields_of-value in
+    let (hbl_lt, _) = known.invariant_of-value.valid in
+    let r = eval3 f.st.r0 f.st.r1 f.st.r2 in
+    let acc0 = eval3 f.st.h0 f.st.h1 f.st.h2 % POLY1305_P in
+    let pend = take f.buf_len f.buf in
+    let (acc_fin, pad_fin) :
+          (eval3 known.if-buf_len-gt0.st.h0 known.if-buf_len-gt0.st.h1 known.if-buf_len-gt0.st.h2 % POLY1305_P
+           ≡ poly1305_acc r acc0 pend)
+          × (known.if-buf_len-gt0.st.pad ≡ f.st.pad) =
+      elim known.if-buf_len-gt0.branch [
+        | inl w ↦
+            let (_, _, _, _, _, _, ppad, pacc) = w.poly1305_update_partial.ensures.value in
+            let ht_len : length pend ≡ f.buf_len =
+              length-take f.buf_len f.buf
+              ∙ omega only (known.ranges-fields_of-value.value-buf-length, hbl_lt) in
+            ( rw w.st-is
+                (pacc
+                 ∙ ap (poly1305_step r acc0) w.index.ensures.value
+                 ∙ sym (poly1305_acc_single r acc0 pend
+                          (omega only (ht_len, w.if-buf_len-gt0.is))
+                          (omega only (ht_len, hbl_lt))))
+            , rw w.st-is ppad )
+        | inr w ↦
+            let bl0 : f.buf_len ≡ 0 = omega only w.if-buf_len-gt0.is in
+            ( rw w.st-is (ap (poly1305_acc r acc0) (sym (ap (λ n. take n f.buf) bl0)))
+            , ap (λ s. s.pad) w.st-is )
+      ] in
+    rw f.is
+      (known.poly1305_finalize-tag.ensures.value
+       ∙ (λ t. poly1305_finish
+                 ((acc_fin ∙ ap (poly1305_acc r acc0) (sym (append-nil pend))) t)
+                 (pad_fin t)))

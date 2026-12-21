@@ -29,7 +29,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.chacha20_avx2.specs.Kernel8x use
     col_round_8x_code, diag_round_8x_code, double_round_8x_code, half_store_8x_code,
-    init_frame_8x_code, load_state_8x_code
+    init_frame_8x_code, load_state_8x_code, wipe_frame_8x_code
 from RattleAssembly.Body use Body
 from RattleAssembly.Encoding use assemble, can_encode_all
 from RattleAssembly.Machine use Instruction
@@ -187,6 +187,16 @@ prologue_stitched_code =
        , mov r9 (imm 0)
        ]
 
+-- Wipe Poly1305 one-time key slots `[rsi + 744..760]`, ChaCha20 key/spill slots, and `ymm0..ymm15`.
+abbrev pub wipe_poly_frame_8x_code : List Instruction
+wipe_poly_frame_8x_code =
+    [ mov rax (imm 0)
+    , mov (at rsi 744) rax
+    , mov (at rsi 752) rax
+    , mov (at rsi 760) rax
+    ]
+    ++ wipe_frame_8x_code
+
 abbrev pub epilogue_stitched_code : List Instruction
 epilogue_stitched_code =
     [ label lbls_tail_poly
@@ -213,7 +223,9 @@ epilogue_stitched_code =
        , mov r13 (at rsi 696)
        , mov r14 (at rsi 704)
        , mov r15 (at rsi 712)
-       , add rsp (imm 840)
+       ]
+    ++ wipe_poly_frame_8x_code
+    ++ [ add rsp (imm 840)
        , vzeroupper
        , ret
        ]

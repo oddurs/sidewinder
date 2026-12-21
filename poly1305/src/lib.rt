@@ -8,8 +8,8 @@
 use core::marker::Model;
 use core::simd::u64x4;
 
-ghost { from native.List use drop, get_or, length, take };
-ghost { from std.List use ◌++◌ };
+ghost { from native.List use drop, get_or, length, replicate, take };
+ghost { from std.List use [], ◌++◌ };
 
 /// Streaming radix-2^44 Poly1305 accumulator (`h = h0 + 2^44*h1 + 2^88*h2 mod (2^130 - 5)`).
 #[derive(Clone, Copy)]
@@ -649,6 +649,157 @@ pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool
     diff == 0
 }
 
+#[inline(always)]
+fn buf_append(buf: &mut [u8; 16], start: usize, src: &[u8])
+    requires { start + length src.now ≤ 16 }
+    ensures { take (start + length src.now) buf.new ≡ take start buf.old ++ src.now }
+{
+    let n = src.len();
+    let mut j: usize = 0;
+    'append: while j < n {
+        buf[start + j] = src[j];
+        j += 1;
+    }
+}
+
+#[inline(always)]
+fn mac_update_aligned(
+    st: &mut Poly1305,
+    buf: &mut [u8; 16],
+    buf_len: &mut usize,
+    data: &[u8],
+)
+    requires { (buf_len.old ≡ 0) × specs.LimbsValid st.old }
+    ensures {
+        (buf_len.new < 16)
+        × specs.LimbsValid st.new
+        × specs.IsMacUpdate
+            (specs.mac_of_state st.old buf.old buf_len.old)
+            data.now
+            (specs.mac_of_state st.new buf.new buf_len.new)
+    }
+{
+    let len = data.len();
+    let rem = len % 16;
+    let bulk = len - rem;
+    poly1305_update_blocks(st, &data[0..bulk]);
+    if rem > 0 {
+        buf_append(buf, 0, &data[bulk..len]);
+    }
+    *buf_len = rem;
+}
+
+fn mac_update_raw(
+    st: &mut Poly1305,
+    buf: &mut [u8; 16],
+    buf_len: &mut usize,
+    data: &[u8],
+)
+    requires { (buf_len.old < 16) × specs.LimbsValid st.old }
+    ensures {
+        (buf_len.new < 16)
+        × specs.LimbsValid st.new
+        × specs.IsMacUpdate
+            (specs.mac_of_state st.old buf.old buf_len.old)
+            data.now
+            (specs.mac_of_state st.new buf.new buf_len.new)
+    }
+{
+    let cur = *buf_len;
+    let len = data.len();
+    if cur == 0 {
+        mac_update_aligned(st, buf, buf_len, data);
+    } else {
+        let need = 16 - cur;
+        if len < need {
+            buf_append(buf, cur, data);
+            *buf_len = cur + len;
+        } else {
+            buf_append(buf, cur, &data[0..need]);
+            poly1305_update_block(st, buf);
+            *buf_len = 0;
+            mac_update_aligned(st, buf, buf_len, &data[need..len]);
+        }
+    }
+}
+
+/// Linear (`!Copy`, `!Drop`) arbitrary-chunk streaming RFC 8439 §2.5 Poly1305 authenticator.
+///
+/// - `!Copy`: reusing a one-time Poly1305 state across two messages is a compile-time error.
+/// - `!Drop`: forgetting [`OneTimeMac::finalize`] (and its key/buffer zeroization) is a
+///   compile-time error.
+/// - Bridges arbitrary unaligned chunks across [`OneTimeMac::update`] calls while routing
+///   `>= 128 B` aligned bulk directly through the 4-lane AVX2 `u64x4` SIMD engine.
+pub struct OneTimeMac {
+    st: Poly1305,
+    buf: [u8; 16],
+    buf_len: usize,
+    ghost valid: { (buf_len < 16) × specs.LimbsValid st },
+}
+
+impl Model for OneTimeMac {
+    ghost Value = { specs.MacModel };
+    ghost OneTimeMac = { λ st buf buf_len. specs.mac_of_state st buf buf_len };
+}
+
+impl OneTimeMac {
+    /// Move a 32-byte one-time key into a linear `OneTimeMac` and provably wipe `otk`.
+    pub fn take_key(otk: &mut [u8; 32]) -> OneTimeMac
+        ensures init {
+            result ≡ record {
+              r = specs.clamp_r otk.old;
+              s = specs.read_s otk.old;
+              acc = 0;
+              pending = [];
+            }
+        }
+        ensures wiped { otk.new ≡ replicate 32 0 }
+    {
+        let st = poly1305_init(otk);
+        *otk = [0u8; 32];
+        OneTimeMac { st, buf: [0u8; 16], buf_len: 0 }
+    }
+
+    /// Initialize a linear `OneTimeMac` from a 32-byte one-time key reference.
+    pub fn from_key(otk: &[u8; 32]) -> OneTimeMac
+        ensures {
+            result ≡ record {
+              r = specs.clamp_r otk.now;
+              s = specs.read_s otk.now;
+              acc = 0;
+              pending = [];
+            }
+        }
+    {
+        let st = poly1305_init(otk);
+        OneTimeMac { st, buf: [0u8; 16], buf_len: 0 }
+    }
+
+    /// Absorb an arbitrary byte chunk into this one-time authenticator.
+    #[inline(always)]
+    pub fn update(&mut self, data: &[u8])
+        ensures { specs.IsMacUpdate self.old data.now self.new }
+    {
+        mac_update_raw(&mut self.st, &mut self.buf, &mut self.buf_len, data);
+    }
+
+    /// Flush any buffered `< 16 B` partial block, wipe internal key/buffer state, and return
+    /// the 16-byte RFC 8439 Poly1305 authentication tag.
+    pub fn finalize(self) -> [u8; 16]
+        ensures { result ≡ specs.poly1305_finish (specs.mac_eval self []) self.s }
+    {
+        let OneTimeMac { mut st, mut buf, buf_len } = self;
+        if buf_len > 0 {
+            poly1305_update_partial(&mut st, &buf[0..buf_len]);
+        }
+        let tag = poly1305_finalize(st);
+        st = Poly1305 { h0: 0, h1: 0, h2: 0, r0: 0, r1: 0, r2: 0, s1: 0, s2: 0, pad: 0 };
+        buf = [0u8; 16];
+        let _ = (st, buf);
+        tag
+    }
+}
+
 #[test]
 #[partial]
 fn test_poly1305_rfc8439() {
@@ -733,4 +884,23 @@ fn test_poly1305_rfc8439() {
     poly1305_update_padded(&mut st_pad_ref, &big[320..337]);
     let tag_stream_ref = poly1305_finalize(st_pad_ref);
     assert!(ct_eq_16(&tag_stream, &tag_stream_ref));
+
+    // Linear arbitrary-chunk OneTimeMac across prime/unaligned splits (1, 3, 15, 0, 16, 17, 129, 156 B = 337 B).
+    let mut otk_copy = key;
+    let mut mac = OneTimeMac::take_key(&mut otk_copy);
+    j = 0;
+    while j < 32 {
+        assert!(otk_copy[j] == 0);
+        j += 1;
+    }
+    mac.update(&big[0..1]);
+    mac.update(&big[1..4]);
+    mac.update(&big[4..19]);
+    mac.update(&[]);
+    mac.update(&big[19..35]);
+    mac.update(&big[35..52]);
+    mac.update(&big[52..181]);
+    mac.update(&big[181..337]);
+    let linear_tag = mac.finalize();
+    assert!(ct_eq_16(&linear_tag, &simd_tag));
 }

@@ -3,10 +3,15 @@
 
 //! Tier 3: verified AVX2 ("x86-64-v3") `asm fn` ChaCha20 and XChaCha20 implementation.
 
+pub use chacha20_scalar::SecretKey;
 use chacha20_scalar::{
-    chacha20_xor as scalar_xor, xchacha20_subkey, xchacha20_subnonce,
-    xchacha20_xor as scalar_xchacha20_xor,
+    chacha20_block, chacha20_xor as scalar_xor, xchacha20_subkey, xchacha20_subnonce,
+    xchacha20_xor as scalar_xchacha20_xor, zeroize_block64, zeroize_key32,
 };
+use core::marker::Model;
+
+ghost { from Prim.Native.Nat use bit_xor };
+ghost { from native.List use get_or, length, replicate, take };
 
 /// Verified 8-block (512-byte) vertical AVX2 ChaCha20 XOR kernel.
 pub asm fn chacha20_xor_avx2_8x(
@@ -94,9 +99,204 @@ pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [
 pub fn xchacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 24], data: &mut [u8])
     ensures { specs.IsXChaCha20Xor key.now counter nonce.now data.old data.new }
 {
-    let subkey = xchacha20_subkey(key, nonce);
+    let mut subkey = xchacha20_subkey(key, nonce);
     let subnonce = xchacha20_subnonce(nonce);
     chacha20_xor(&subkey, counter, &subnonce, data);
+    zeroize_key32(&mut subkey);
+}
+
+#[inline(always)]
+fn xor_ks_slice(ks: &[u8; 64], start: usize, dst: &mut [u8])
+    requires { start + length dst.old ≤ 64 }
+    ensures {
+        (length dst.new ≡ length dst.old)
+        × ((i : ℕ) → i < length dst.old
+            → get_or dst.new i 0
+              ≡ bit_xor (get_or dst.old i 0) (get_or ks.now (start + i) 0))
+    }
+{
+    let n = dst.len();
+    let mut j: usize = 0;
+    'xor_ks: while j < n {
+        dst[j] ^= ks[start + j];
+        j += 1;
+    }
+}
+
+#[inline(always)]
+fn stream_xor_aligned(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    counter: &mut u32,
+    ks: &mut [u8; 64],
+    ks_pos: &mut usize,
+    data: &mut [u8],
+)
+    requires { ks_pos.old ≡ 0 }
+    ensures {
+        (ks_pos.new < 64)
+        × (0 < ks_pos.new → ks.new ≡ specs.chacha20_block key.now counter.new nonce.now)
+        × specs.IsStreamXor
+            (specs.stream_of_state key.now counter.old nonce.now ks_pos.old)
+            data.old data.new
+            (specs.stream_of_state key.now counter.new nonce.now ks_pos.new)
+    }
+{
+    let len = data.len();
+    let rem = len % 64;
+    let bulk = len - rem;
+    if bulk > 0 {
+        chacha20_xor(key, *counter, nonce, &mut data[0..bulk]);
+        let blks = ((bulk / 64) & 0xffff_ffff) as u32;
+        *counter = counter.wrapping_add(blks);
+    }
+    if rem > 0 {
+        *ks = chacha20_block(key, *counter, nonce);
+        xor_ks_slice(ks, 0, &mut data[bulk..len]);
+        *ks_pos = rem;
+    } else {
+        *ks_pos = 0;
+    }
+}
+
+fn stream_xor_raw(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    counter: &mut u32,
+    ks: &mut [u8; 64],
+    ks_pos: &mut usize,
+    data: &mut [u8],
+)
+    requires {
+        (ks_pos.old < 64)
+        × (0 < ks_pos.old → ks.old ≡ specs.chacha20_block key.now counter.old nonce.now)
+    }
+    ensures {
+        (ks_pos.new < 64)
+        × (0 < ks_pos.new → ks.new ≡ specs.chacha20_block key.now counter.new nonce.now)
+        × specs.IsStreamXor
+            (specs.stream_of_state key.now counter.old nonce.now ks_pos.old)
+            data.old data.new
+            (specs.stream_of_state key.now counter.new nonce.now ks_pos.new)
+    }
+{
+    let cur = *ks_pos;
+    let len = data.len();
+    if cur == 0 {
+        stream_xor_aligned(key, nonce, counter, ks, ks_pos, data);
+    } else {
+        let need = 64 - cur;
+        if len < need {
+            xor_ks_slice(ks, cur, data);
+            *ks_pos = cur + len;
+        } else {
+            xor_ks_slice(ks, cur, &mut data[0..need]);
+            *counter = counter.wrapping_add(1);
+            *ks_pos = 0;
+            stream_xor_aligned(key, nonce, counter, ks, ks_pos, &mut data[need..len]);
+        }
+    }
+}
+
+/// Linear (`!Copy`, `!Drop`) arbitrary-chunk streaming ChaCha20 / XChaCha20 cipher.
+///
+/// - `!Copy`: cloning a live stream state (two-time pad reuse) is a compile-time error.
+/// - `!Drop`: forgetting [`ChaCha20Stream::zeroize`] is a compile-time error.
+/// - Bridges `< 64 B` partial blocks across [`ChaCha20Stream::xor`] calls while dispatching
+///   aligned bulk directly through the 4-tier AVX2 `8x -> 6x -> 2x -> scalar` pipeline.
+pub struct ChaCha20Stream {
+    key: [u8; 32],
+    nonce: [u8; 12],
+    counter: u32,
+    ks: [u8; 64],
+    ks_pos: usize,
+    ghost valid: {
+        (ks_pos < 64)
+        × (0 < ks_pos → ks ≡ specs.chacha20_block key counter nonce)
+    },
+}
+
+impl Model for ChaCha20Stream {
+    ghost Value = { specs.StreamModel };
+    ghost ChaCha20Stream = {
+        λ key nonce counter _ ks_pos. specs.stream_of_state key counter nonce ks_pos
+    };
+}
+
+impl ChaCha20Stream {
+    /// Create a streaming ChaCha20 cipher from a linear [`SecretKey`].
+    pub fn new(key: &SecretKey, counter: u32, nonce: &[u8; 12]) -> ChaCha20Stream
+        ensures { result ≡ specs.stream_of_state key.now counter nonce.now 0 }
+    {
+        ChaCha20Stream {
+            key: *key.as_bytes(),
+            nonce: *nonce,
+            counter,
+            ks: [0u8; 64],
+            ks_pos: 0,
+        }
+    }
+
+    /// Create a streaming ChaCha20 cipher from a 32-byte key reference.
+    pub fn from_key(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> ChaCha20Stream
+        ensures { result ≡ specs.stream_of_state key.now counter nonce.now 0 }
+    {
+        ChaCha20Stream {
+            key: *key,
+            nonce: *nonce,
+            counter,
+            ks: [0u8; 64],
+            ks_pos: 0,
+        }
+    }
+
+    /// Create a streaming IETF XChaCha20 cipher (192-bit / 24-byte nonce) from a [`SecretKey`].
+    pub fn new_xchacha20(key: &SecretKey, counter: u32, nonce: &[u8; 24]) -> ChaCha20Stream
+        ensures {
+            result ≡ specs.stream_of_state
+                (specs.hchacha20 key.now (take 16 nonce.now))
+                counter
+                (specs.xchacha20_subnonce nonce.now)
+                0
+        }
+    {
+        let subkey = xchacha20_subkey(key.as_bytes(), nonce);
+        let subnonce = xchacha20_subnonce(nonce);
+        ChaCha20Stream {
+            key: subkey,
+            nonce: subnonce,
+            counter,
+            ks: [0u8; 64],
+            ks_pos: 0,
+        }
+    }
+
+    /// XOR arbitrary-length `data` in place with the next bytes of the ChaCha20 keystream.
+    #[inline(always)]
+    pub fn xor(&mut self, data: &mut [u8])
+        ensures { specs.IsStreamXor self.old data.old data.new self.new }
+    {
+        stream_xor_raw(
+            &self.key,
+            &self.nonce,
+            &mut self.counter,
+            &mut self.ks,
+            &mut self.ks_pos,
+            data,
+        );
+    }
+
+    /// Consume this linear stream state and return the wiped `(key, keystream_buffer)` arrays.
+    pub fn zeroize(self) -> ([u8; 32], [u8; 64])
+        ensures { (result.0 ≡ replicate 32 0) × (result.1 ≡ replicate 64 0) }
+    {
+        let ChaCha20Stream { mut key, mut nonce, counter: _, mut ks, ks_pos: _ } = self;
+        zeroize_key32(&mut key);
+        nonce = [0u8; 12];
+        zeroize_block64(&mut ks);
+        let _ = nonce;
+        (key, ks)
+    }
 }
 
 #[test]
@@ -134,4 +334,39 @@ fn test_avx2_matches_scalar() {
         assert!(xa[i] == xb[i]);
         i += 1;
     }
+
+    // Linear arbitrary-chunk ChaCha20Stream across prime splits + u32 counter wraparound.
+    let mut raw_key = key;
+    let sk = SecretKey::take(&mut raw_key);
+    let mut s_stream = ChaCha20Stream::new(&sk, 0xffff_fff9, &nonce);
+    let mut streamed = [0x5au8; 1599];
+    s_stream.xor(&mut streamed[0..1]);
+    s_stream.xor(&mut streamed[1..63]);
+    s_stream.xor(&mut streamed[63..64]);
+    s_stream.xor(&mut streamed[64..65]);
+    s_stream.xor(&mut []);
+    s_stream.xor(&mut streamed[65..580]);
+    s_stream.xor(&mut streamed[580..1200]);
+    s_stream.xor(&mut streamed[1200..1599]);
+    let (wk, wks) = s_stream.zeroize();
+    i = 0;
+    while i < 1599 {
+        assert!(streamed[i] == a[i]);
+        i += 1;
+    }
+    assert!(wk[0] == 0 && wk[31] == 0 && wks[0] == 0 && wks[63] == 0);
+
+    let mut xs_stream = ChaCha20Stream::new_xchacha20(&sk, 0xffff_fff9, &xnonce);
+    let mut xstreamed = [0x3cu8; 1599];
+    xs_stream.xor(&mut xstreamed[0..17]);
+    xs_stream.xor(&mut xstreamed[17..700]);
+    xs_stream.xor(&mut xstreamed[700..1599]);
+    let (xwk, xwks) = xs_stream.zeroize();
+    let sk_wiped = sk.zeroize();
+    i = 0;
+    while i < 1599 {
+        assert!(xstreamed[i] == xa[i]);
+        i += 1;
+    }
+    assert!(xwk[0] == 0 && xwks[0] == 0 && sk_wiped[0] == 0);
 }

@@ -13,8 +13,9 @@ from Rattle.chacha20_avx2.specs.Kernel8xProof use
     vec_set_other
 from Rattle.chacha20_avx2.specs.Poly16Lemmas use
     PolyAccReg, PolyKeySlots, block16_bytes, block64_bytes, block_load_u64_at, block_poly16,
-    block_stitched_double_round, block_store_u64_at, canon_r64_ok, has_vert_of_vec,
-    store_u64_keeps_slot, store_u64_other, store_u64_same, take16_drop_eq, take64_drop_eq
+    block_stitched_double_round, block_store_u64_at, block_wipe_poly_frame_8x_at, canon_r64_ok,
+    has_vert_of_vec, store_u64_keeps_slot, store_u64_other, store_u64_same, take16_drop_eq,
+    take64_drop_eq
 from Rattle.chacha20_avx2.specs.Round8xLemmas use
     FrameAreaAt, FrameSlot, HasVert, block_double_round_8x_at, block_load_slot_at,
     block_store_slot_at, block_vpaddd_slot_at, store_frame_slot_other, store_frame_slot_same,
@@ -23,7 +24,7 @@ from Rattle.chacha20_avx2.specs.RoundLemmas use step_pure, v_add
 from Rattle.chacha20_avx2.specs.Stitched8x use
     canon_r64_code, epilogue_stitched_code, lbls_canon, lbls_outer, lbls_pure_round,
     lbls_stitch_round, lbls_tail_loop, lbls_tail_poly, poly16_code, stitched8x_body,
-    stitched8x_code, stitched_double_round_8x_code, store_512_stitched_code
+    stitched8x_code, stitched_double_round_8x_code, store_512_stitched_code, wipe_poly_frame_8x_code
 from Rattle.chacha20_avx2.specs.Transpose8xLemmas use
     bcast32_lt, inc8_val, inc8_val_lt, lane_const0, lane_const1, lane_const2, lane_const3
 from Rattle.chacha20_avx2.specs.VectorLemmas use lane_vpaddd
@@ -130,10 +131,12 @@ tail_restore_code =
     , mov m_r13 (at m_rsi 696)
     , mov m_r14 (at m_rsi 704)
     , mov m_r15 (at m_rsi 712)
-    , add m_rsp (imm 840)
-    , vzeroupper
-    , ret
     ]
+    ++ wipe_poly_frame_8x_code
+    ++ [ add m_rsp (imm 840)
+       , vzeroupper
+       , ret
+       ]
 
 abbrev tail_after_poly_code : List Instruction
 tail_after_poly_code =
@@ -567,8 +570,9 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce buf poly : List ℕ) where
               , mov m_rbx (at m_rsi 672), mov m_rbp (at m_rsi 680)
               , mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696)
               , mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-              , add m_rsp (imm 840), vzeroupper, ret
-              ] in
+              ]
+              ++ wipe_poly_frame_8x_code
+              ++ [ add m_rsp (imm 840), vzeroupper, ret ] in
         block_load_u64_at 4 this rsp0 base_idx 92 rax (entry.general r9) rest_after_rax s_can c
           hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.poly_s (
           let s_p = set_general rax (entry.general r9) s_can in
@@ -581,75 +585,81 @@ mod _ (key : List ℕ) (counter : ℕ) (nonce buf poly : List ℕ) where
           within 3 0 (omega only bounds.r9_fit, omega, refl) (
             within 3 1 (omega only bounds.r9_fit, omega, refl) (
               within 3 2 (omega only bounds.r9_fit, omega, refl) (
+                let after_r15 = wipe_poly_frame_8x_code ++ [ add m_rsp (imm 840), vzeroupper, ret ] in
                 let rest_after_rbx =
                       [ mov m_rbp (at m_rsi 680), mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696)
                       , mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-                      , add m_rsp (imm 840), vzeroupper, ret
-                      ] in
+                      ] ++ after_r15 in
                 block_load_u64_at 4 this rsp0 base_idx 84 rbx (entry.general rbx) rest_after_rbx s_p cp2
                   hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.rbx_s (
                   let s_1 = set_general rbx (entry.general rbx) s_p in
                   block_load_u64_at 4 this rsp0 base_idx 85 rbp (entry.general rbp)
-                    [ mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704)
-                    , mov m_r15 (at m_rsi 712), add m_rsp (imm 840), vzeroupper, ret ] s_1 cp2
+                    ([ mov m_r12 (at m_rsi 688), mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704)
+                     , mov m_r15 (at m_rsi 712) ] ++ after_r15) s_1 cp2
                     hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.rbp_s (
                     let s_2 = set_general rbp (entry.general rbp) s_1 in
                     block_load_u64_at 4 this rsp0 base_idx 86 r12 (entry.general r12)
-                      [ mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-                      , add m_rsp (imm 840), vzeroupper, ret ] s_2 cp2
+                      ([ mov m_r13 (at m_rsi 696), mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712) ] ++ after_r15) s_2 cp2
                       hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r12_s (
                       let s_3 = set_general r12 (entry.general r12) s_2 in
                       block_load_u64_at 4 this rsp0 base_idx 87 r13 (entry.general r13)
-                        [ mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712)
-                        , add m_rsp (imm 840), vzeroupper, ret ] s_3 cp2
+                        ([ mov m_r14 (at m_rsi 704), mov m_r15 (at m_rsi 712) ] ++ after_r15) s_3 cp2
                         hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r13_s (
                         let s_4 = set_general r13 (entry.general r13) s_3 in
                         block_load_u64_at 4 this rsp0 base_idx 88 r14 (entry.general r14)
-                          [ mov m_r15 (at m_rsi 712), add m_rsp (imm 840), vzeroupper, ret ] s_4 cp2
+                          (mov m_r15 (at m_rsi 712) ∷ after_r15) s_4 cp2
                           hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r14_s (
                           let s_5 = set_general r14 (entry.general r14) s_4 in
                           block_load_u64_at 4 this rsp0 base_idx 89 r15 (entry.general r15)
-                            [ add m_rsp (imm 840), vzeroupper, ret ] s_5 cp2
+                            after_r15 s_5 cp2
                             hf (omega only base_idx_ok.1) hrsi_can now.scal_ok.r15_s (
-                            let rsp_back : (s_5.general rsp + 840) % 2 ^ 64 ≡ rsp0 =
-                              rw hrsp_can (omega only (bounds.rsp_lo, bounds.rsp_hi)) in
-                            let poly_leaves : (k : ℕ) → k < 6 → cp2 3 k ≡ get_or poly_out k 0 = λ k hk.
-                              elim k as (λ j. j < 6 → cp2 3 j ≡ get_or poly_out j 0) [
-                                | zero ↦ λ _.
-                                    store_u64_other 2 0 _ p1 omega
-                                    ∙ store_u64_other 1 0 _ p0 omega
-                                    ∙ store_u64_same 0 (s_p.general r8) (c 3) (rw hr8_fin omega)
-                                    ∙ hr8_fin
-                                | suc zero ↦ λ _.
-                                    store_u64_other 2 1 _ p1 omega
-                                    ∙ store_u64_same 1 (s_p.general rbx) p0 (rw hrbx_fin omega)
-                                    ∙ hrbx_fin
-                                | suc (suc zero) ↦ λ _.
-                                    store_u64_same 2 (s_p.general rbp) p1 (rw hrbp_fin (omega only hacc_lt))
-                                    ∙ hrbp_fin
-                                | suc (suc (suc zero)) ↦ λ _.
-                                    store_u64_other 2 3 _ p1 omega
-                                    ∙ store_u64_other 1 3 _ p0 omega
-                                    ∙ store_u64_other 0 3 _ (c 3) omega
-                                    ∙ now.poly_ro 3 omega omega
-                                | suc (suc (suc (suc zero))) ↦ λ _.
-                                    store_u64_other 2 4 _ p1 omega
-                                    ∙ store_u64_other 1 4 _ p0 omega
-                                    ∙ store_u64_other 0 4 _ (c 3) omega
-                                    ∙ now.poly_ro 4 omega omega
-                                | suc (suc (suc (suc (suc zero)))) ↦ λ _.
-                                    store_u64_other 2 5 _ p1 omega
-                                    ∙ store_u64_other 1 5 _ p0 omega
-                                    ∙ store_u64_other 0 5 _ (c 3) omega
-                                    ∙ now.poly_ro 5 omega omega
-                                | suc (suc (suc (suc (suc (suc _))))) ↦ λ h. absurd (omega only h)
-                              ] hk in
-                            ( (λ t. [ rsp_back t, entry.general rbx, entry.general rbp,
-                                      entry.general r12, entry.general r13,
-                                      entry.general r14, entry.general r15 ])
-                            , tt
-                            , ( λ j hj. now.filled.below j hj ∙ sym (get_or-tabulated (length buf) wanted j hj)
-                              , (poly_leaves, tt) ) )))))))))))
+                            let s_6 = set_general r15 (entry.general r15) s_5 in
+                            block_wipe_poly_frame_8x_at 4 this rsp0 base_idx
+                              [ add m_rsp (imm 840), vzeroupper, ret ] s_6 cp2
+                              hf base_idx_ok.1 hrsi_can
+                              (λ s_w c_w hg_w hca_w.
+                                let rsp_back : (s_w.general rsp + 840) % 2 ^ 64 ≡ rsp0 =
+                                  rw (hg_w rsp omega, hrsp_can) (omega only (bounds.rsp_lo, bounds.rsp_hi)) in
+                                let poly_leaves : (k : ℕ) → k < 6 → c_w 3 k ≡ get_or poly_out k 0 = λ k hk.
+                                  ap (λ f. f k) (hca_w 3 omega)
+                                  ∙ elim k as (λ j. j < 6 → cp2 3 j ≡ get_or poly_out j 0) [
+                                    | zero ↦ λ _.
+                                        store_u64_other 2 0 _ p1 omega
+                                        ∙ store_u64_other 1 0 _ p0 omega
+                                        ∙ store_u64_same 0 (s_p.general r8) (c 3) (rw hr8_fin omega)
+                                        ∙ hr8_fin
+                                    | suc zero ↦ λ _.
+                                        store_u64_other 2 1 _ p1 omega
+                                        ∙ store_u64_same 1 (s_p.general rbx) p0 (rw hrbx_fin omega)
+                                        ∙ hrbx_fin
+                                    | suc (suc zero) ↦ λ _.
+                                        store_u64_same 2 (s_p.general rbp) p1 (rw hrbp_fin (omega only hacc_lt))
+                                        ∙ hrbp_fin
+                                    | suc (suc (suc zero)) ↦ λ _.
+                                        store_u64_other 2 3 _ p1 omega
+                                        ∙ store_u64_other 1 3 _ p0 omega
+                                        ∙ store_u64_other 0 3 _ (c 3) omega
+                                        ∙ now.poly_ro 3 omega omega
+                                    | suc (suc (suc (suc zero))) ↦ λ _.
+                                        store_u64_other 2 4 _ p1 omega
+                                        ∙ store_u64_other 1 4 _ p0 omega
+                                        ∙ store_u64_other 0 4 _ (c 3) omega
+                                        ∙ now.poly_ro 4 omega omega
+                                    | suc (suc (suc (suc (suc zero)))) ↦ λ _.
+                                        store_u64_other 2 5 _ p1 omega
+                                        ∙ store_u64_other 1 5 _ p0 omega
+                                        ∙ store_u64_other 0 5 _ (c 3) omega
+                                        ∙ now.poly_ro 5 omega omega
+                                    | suc (suc (suc (suc (suc (suc _))))) ↦ λ h. absurd (omega only h)
+                                  ] hk in
+                                ( (λ t. [ rsp_back t, hg_w rbx omega t, hg_w rbp omega t,
+                                          hg_w r12 omega t, hg_w r13 omega t,
+                                          hg_w r14 omega t, hg_w r15 omega t ])
+                                , tt
+                                , ( λ j hj. ap (λ f. f j) (hca_w 2 omega)
+                                            ∙ now.filled.below j hj
+                                            ∙ sym (get_or-tabulated (length buf) wanted j hj)
+                                  , (poly_leaves, tt) ) ))))))))))))
 
     state_of_dec : (i p : ℕ) (s : Registers) (c : Contents)
         → StitchState i p s c → StitchState i p (step_pure [ dec m_r10 ] s) c

@@ -1,13 +1,14 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from native.List use get_or, length
+from native.List use get_or, length, take
 from std.List use List
 from std.Path use ◌≡◌
 
 pub from Rattle.chacha20_spec.specs.ChaCha20 use
     little_endian, of_little_endian
 pub from Rattle.chacha20_spec.specs.Poly1305 use
-    CLAMP_HI, CLAMP_LO, CLAMP_MASK, MASK26, MASK40, MASK42, MASK44, POLY1305_P, clamp_r, eval3,
-    eval5, pad16, pad16_len, poly1305_acc, poly1305_block_val, poly1305_finish, poly1305_key_gen,
+    CLAMP_HI, CLAMP_LO, CLAMP_MASK, IsMacUpdate, MASK26, MASK40, MASK42, MASK44, MacModel,
+    POLY1305_P, clamp_r, eval3, eval5, is_mac_update_append, mac_eval, mac_finalize_eq_poly1305_mac,
+    pad16, pad16_len, poly1305_acc, poly1305_block_val, poly1305_finish, poly1305_key_gen,
     poly1305_mac, poly1305_step, read_s
 
 -- Model record for the 3-limb radix-2^44 streaming Poly1305 state.
@@ -42,6 +43,15 @@ ValidPoly st r s acc =
     × (eval3 st.r0 st.r1 st.r2 ≡ r)
     × (st.pad ≡ s)
     × (eval3 st.h0 st.h1 st.h2 % POLY1305_P ≡ acc % POLY1305_P)
+
+-- Arbitrary-chunk linear `OneTimeMac` model projection from `(st, buf, buf_len)`.
+abbrev pub mac_of_state : PolyState → List ℕ → ℕ → MacModel
+mac_of_state st buf buf_len = record {
+  r = eval3 st.r0 st.r1 st.r2;
+  s = st.pad;
+  acc = eval3 st.h0 st.h1 st.h2 % POLY1305_P;
+  pending = take buf_len buf;
+}
 
 -- 4-lane radix-2^26 SIMD accumulator record (each field is a 4-lane `u64x4`).
 pub record Vec5Val : Type 0 where

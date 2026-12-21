@@ -4,19 +4,22 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_avx2.specs.Stitched8xProof use IsPoly64Absorb, implements_stitched8x
 from Rattle.chacha20_avx2.specs.StitchedOpen8xProof use implements_stitched_open8x
+from Rattle.chacha20_avx2.specs.StitchedSealDetached8xProof use
+    implements_stitched_seal_detached8x
 from Rattle.chacha20_poly1305_aead.crate.assembly use
-    chacha20_poly1305_open_avx2_8x, chacha20_poly1305_seal_avx2_8x
+    chacha20_poly1305_open_avx2_8x, chacha20_poly1305_seal_avx2_8x,
+    chacha20_poly1305_seal_detached_avx2_8x
 from Rattle.chacha20_poly1305_aead.crate.needs use
     chacha20_poly1305_open_avx2_8x-returns-goal, chacha20_poly1305_seal_avx2_8x-returns-goal,
-    compute_aead_tag-returns-goal, copy_slice-returns-goal,
-    open_detached-chacha20_poly1305_open_avx2_8x-requires-goal,
+    chacha20_poly1305_seal_detached_avx2_8x-returns-goal, compute_aead_tag-returns-goal,
+    copy_slice-returns-goal, open_bulk_512-returns-goal,
+    open_bulk_512-unpack_poly64-requires-goal,
     open_detached-finalize_aead_tag-expected-requires-goal, open_detached-returns-goal,
-    open_detached-unpack_poly64-requires-goal, pack_poly64-returns-goal,
-    poly64_absorb_blocks-returns-goal,
-    seal_in_place-chacha20_poly1305_seal_avx2_8x-requires-goal,
-    seal_in_place-finalize_aead_tag-requires-goal, seal_in_place-returns-goal,
-    seal_in_place-unpack_poly64-requires-goal, unpack_poly64-returns-goal,
-    zeroize_slice-returns-goal
+    pack_poly64-returns-goal, poly64_absorb_blocks-returns-goal, seal_bulk_512-returns-goal,
+    seal_bulk_512-unpack_poly64-requires-goal, seal_detached-returns-goal,
+    seal_detached_bulk_512-returns-goal, seal_detached_bulk_512-unpack_poly64-requires-goal,
+    seal_in_place-finalize_aead_tag-tag-requires-goal, seal_in_place-returns-goal,
+    unpack_poly64-returns-goal, zeroize_32-returns-goal, zeroize_slice-returns-goal
 from Rattle.chacha20_spec.specs.Aead use
     IsAeadOpenDetached, aead_mac_data, aead_mac_stream_eq, aead_tag
 from Rattle.chacha20_spec.specs.ChaCha20 use
@@ -108,7 +111,15 @@ is_poly64_absorb_eval poly blocks poly_new hpoly =
     let e2 : get_or poly_new 2 0 ≡ acc / 2 ^ 128 = ap (λ xs. get_or xs 2 0) hpoly in
     (omega only (e0, e1, e2, hlt), hlt)
 
--- ## 2. Slice helpers (`copy_slice`, `zeroize_slice`)
+-- ## 2. Slice helpers (`zeroize_32`, `copy_slice`, `zeroize_slice`)
+
+pub zeroize_32-returns {𝓁} : zeroize_32-returns-goal {𝓁}
+zeroize_32-returns known =
+    known.end-buf
+    ∙ known.copy_to_slice.ensures.value
+    ∙ (λ t. known.splat.ensures.value t
+            ++ drop_of_length-le known.args.buf.old {i = 32} (omega only known.requires) t)
+    ∙ append-nil (replicate 32 0)
 
 pub copy_slice-returns {𝓁} : copy_slice-returns-goal {𝓁}
 copy_slice-returns known =
@@ -387,6 +398,155 @@ chacha20_poly1305_open_avx2_8x-returns known =
       rw (← known.copy_slice.ensures.value) known.chacha20_xor_avx2_8x.ensures.value in
     rw known.end-out (xor_ok, known.poly64_absorb_blocks.ensures.value)
 
+pub chacha20_poly1305_seal_detached_avx2_8x-asm-by_hand {𝓁} :
+    chacha20_poly1305_seal_detached_avx2_8x {𝓁}
+chacha20_poly1305_seal_detached_avx2_8x-asm-by_hand _ key counter nonce pt out poly valid req =
+    let (hmod, hlen, hh2, hr0, hr1, hr1m, hs1) = req in
+    implements_stitched_seal_detached8x key.now counter nonce.now pt.now out.old poly.old valid
+      hmod hlen hh2 hr0 hr1 hr1m hs1
+
+pub chacha20_poly1305_seal_detached_avx2_8x-returns {𝓁} :
+    chacha20_poly1305_seal_detached_avx2_8x-returns-goal {𝓁}
+chacha20_poly1305_seal_detached_avx2_8x-returns known =
+    let xor_ok : IsChaCha20Xor known.args.key.now known.args.counter known.args.nonce.now
+                   known.args.pt.now known.borrow-chacha20_xor_avx2_8x.new =
+      rw (← known.copy_slice.ensures.value) known.chacha20_xor_avx2_8x.ensures.value in
+    rw known.end-out (xor_ok, known.poly64_absorb_blocks.ensures.value)
+
+pub seal_bulk_512-unpack_poly64-requires {𝓁} : seal_bulk_512-unpack_poly64-requires-goal {𝓁}
+seal_bulk_512-unpack_poly64-requires known =
+    let (_, poly_abs) = known.chacha20_poly1305_seal_avx2_8x.ensures.value in
+    let (ev_poly, hacc_lt) =
+      is_poly64_absorb_eval known.pack_poly64-poly.result
+        known.borrow-chacha20_poly1305_seal_avx2_8x-then-len-gt0.new
+        known.borrow-chacha20_poly1305_seal_avx2_8x.new poly_abs in
+    (known.requires.1, omega only (ev_poly, hacc_lt))
+
+pub seal_bulk_512-returns {𝓁} : seal_bulk_512-returns-goal {𝓁}
+seal_bulk_512-returns known =
+    elim known.if-len-gt0.branch [
+      | inl w ↦
+          let (_, _, _, _, _, r64_eq_r, h64_eq_h3) = w.pack_poly64-poly.ensures.value in
+          let (xor_bulk, poly_abs) = w.chacha20_poly1305_seal_avx2_8x.ensures.value in
+          let blk_new = w.borrow-chacha20_poly1305_seal_avx2_8x-then-len-gt0.new in
+          let (ev_poly, hacc_lt) =
+            is_poly64_absorb_eval w.pack_poly64-poly.result blk_new
+              w.borrow-chacha20_poly1305_seal_avx2_8x.new poly_abs in
+          let (ulv, ur0, ur1, ur2, us1, us2, upad, uev) = w.unpack_poly64.ensures.value in
+          let acc_eq :
+                eval3 known.args.st.new.h0 known.args.st.new.h1 known.args.st.new.h2 % POLY1305_P
+                ≡ poly1305_acc (clamp_r known.args.otk.now)
+                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P)
+                    blk_new =
+            ap (λ v. v % POLY1305_P) (uev ∙ ev_poly)
+            ∙ mod-eq_of_lt hacc_lt
+            ∙ (λ t. poly1305_acc (r64_eq_r t) (ap (λ v. v % POLY1305_P) h64_eq_h3 t) blk_new) in
+          rw (known.end-bulk_data, w.bulk_data-is)
+            (xor_bulk, ulv, ur0, ur1, ur2, us1, us2, upad, acc_eq)
+      | inr w ↦
+          let hlen0 : length known.args.bulk_data.old ≡ 0 =
+            omega only (w.if-len-gt0.is, known.len.ensures.value) in
+          let nil_eq : [] ≡ known.args.bulk_data.old =
+            take_of_length-le known.args.bulk_data.old {i = 0} (omega only hlen0) in
+          rw (known.end-bulk_data, w.bulk_data-is, w.end-st)
+            ( (refl, λ _ hi. absurd (omega only (hi, hlen0)))
+            , known.requires.1
+            , refl, refl, refl, refl, refl, refl
+            , ap (poly1305_acc (clamp_r known.args.otk.now)
+                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P))
+                nil_eq )
+    ]
+
+pub seal_detached_bulk_512-unpack_poly64-requires {𝓁} :
+    seal_detached_bulk_512-unpack_poly64-requires-goal {𝓁}
+seal_detached_bulk_512-unpack_poly64-requires known =
+    let (_, poly_abs) = known.chacha20_poly1305_seal_detached_avx2_8x.ensures.value in
+    let (ev_poly, hacc_lt) =
+      is_poly64_absorb_eval known.pack_poly64-poly.result
+        known.borrow-chacha20_poly1305_seal_detached_avx2_8x-then-len-gt0.new
+        known.borrow-chacha20_poly1305_seal_detached_avx2_8x.new poly_abs in
+    (known.requires.2, omega only (ev_poly, hacc_lt))
+
+pub seal_detached_bulk_512-returns {𝓁} : seal_detached_bulk_512-returns-goal {𝓁}
+seal_detached_bulk_512-returns known =
+    elim known.if-len-gt0.branch [
+      | inl w ↦
+          let (_, _, _, _, _, r64_eq_r, h64_eq_h3) = w.pack_poly64-poly.ensures.value in
+          let (xor_bulk, poly_abs) = w.chacha20_poly1305_seal_detached_avx2_8x.ensures.value in
+          let blk_new = w.borrow-chacha20_poly1305_seal_detached_avx2_8x-then-len-gt0.new in
+          let (ev_poly, hacc_lt) =
+            is_poly64_absorb_eval w.pack_poly64-poly.result blk_new
+              w.borrow-chacha20_poly1305_seal_detached_avx2_8x.new poly_abs in
+          let (ulv, ur0, ur1, ur2, us1, us2, upad, uev) = w.unpack_poly64.ensures.value in
+          let acc_eq :
+                eval3 known.args.st.new.h0 known.args.st.new.h1 known.args.st.new.h2 % POLY1305_P
+                ≡ poly1305_acc (clamp_r known.args.otk.now)
+                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P)
+                    blk_new =
+            ap (λ v. v % POLY1305_P) (uev ∙ ev_poly)
+            ∙ mod-eq_of_lt hacc_lt
+            ∙ (λ t. poly1305_acc (r64_eq_r t) (ap (λ v. v % POLY1305_P) h64_eq_h3 t) blk_new) in
+          rw (known.end-bulk_out, w.bulk_out-is)
+            (xor_bulk, ulv, ur0, ur1, ur2, us1, us2, upad, acc_eq)
+      | inr w ↦
+          let hlen0 : length known.args.bulk_pt.now ≡ 0 =
+            omega only (w.if-len-gt0.is, known.len.ensures.value) in
+          let out0 : length known.args.bulk_out.old ≡ 0 = known.requires.1 ∙ hlen0 in
+          let nil_out : [] ≡ known.args.bulk_out.old =
+            take_of_length-le known.args.bulk_out.old {i = 0} (omega only out0) in
+          rw (known.end-bulk_out, w.bulk_out-is, w.end-st)
+            ( (known.requires.1, λ _ hi. absurd (omega only (hi, hlen0)))
+            , known.requires.2
+            , refl, refl, refl, refl, refl, refl
+            , ap (poly1305_acc (clamp_r known.args.otk.now)
+                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P))
+                nil_out )
+    ]
+
+pub open_bulk_512-unpack_poly64-requires {𝓁} : open_bulk_512-unpack_poly64-requires-goal {𝓁}
+open_bulk_512-unpack_poly64-requires known =
+    let (_, poly_abs) = known.chacha20_poly1305_open_avx2_8x.ensures.value in
+    let (ev_poly, hacc_lt) =
+      is_poly64_absorb_eval known.pack_poly64-poly.result
+        known.args.bulk_ct.now
+        known.borrow-chacha20_poly1305_open_avx2_8x.new poly_abs in
+    (known.requires.2, omega only (ev_poly, hacc_lt))
+
+pub open_bulk_512-returns {𝓁} : open_bulk_512-returns-goal {𝓁}
+open_bulk_512-returns known =
+    elim known.if-len-gt0.branch [
+      | inl w ↦
+          let (_, _, _, _, _, r64_eq_r, h64_eq_h3) = w.pack_poly64-poly.ensures.value in
+          let (xor_bulk, poly_abs) = w.chacha20_poly1305_open_avx2_8x.ensures.value in
+          let (ev_poly, hacc_lt) =
+            is_poly64_absorb_eval w.pack_poly64-poly.result known.args.bulk_ct.now
+              w.borrow-chacha20_poly1305_open_avx2_8x.new poly_abs in
+          let (ulv, ur0, ur1, ur2, us1, us2, upad, uev) = w.unpack_poly64.ensures.value in
+          let acc_eq :
+                eval3 known.args.st.new.h0 known.args.st.new.h1 known.args.st.new.h2 % POLY1305_P
+                ≡ poly1305_acc (clamp_r known.args.otk.now)
+                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P)
+                    known.args.bulk_ct.now =
+            ap (λ v. v % POLY1305_P) (uev ∙ ev_poly)
+            ∙ mod-eq_of_lt hacc_lt
+            ∙ (λ t. poly1305_acc (r64_eq_r t) (ap (λ v. v % POLY1305_P) h64_eq_h3 t)
+                      known.args.bulk_ct.now) in
+          rw (known.end-bulk_out, w.bulk_out-is)
+            (xor_bulk, ulv, ur0, ur1, ur2, us1, us2, upad, acc_eq)
+      | inr w ↦
+          let hlen0 : length known.args.bulk_ct.now ≡ 0 =
+            omega only (w.if-len-gt0.is, known.len.ensures.value) in
+          let nil_ct : [] ≡ known.args.bulk_ct.now =
+            take_of_length-le known.args.bulk_ct.now {i = 0} (omega only hlen0) in
+          rw (known.end-bulk_out, w.bulk_out-is, w.end-st)
+            ( (known.requires.1, λ _ hi. absurd (omega only (hi, hlen0)))
+            , known.requires.2
+            , refl, refl, refl, refl, refl, refl
+            , ap (poly1305_acc (clamp_r known.args.otk.now)
+                    (eval3 known.args.st.old.h0 known.args.st.old.h1 known.args.st.old.h2 % POLY1305_P))
+                nil_ct )
+    ]
+
 -- ## 5. Standalone AEAD tag computation (`compute_aead_tag`)
 
 pub compute_aead_tag-returns {𝓁} : compute_aead_tag-returns-goal {𝓁}
@@ -545,35 +705,15 @@ xor_join_bulk_tail {orig} {mid} {part1_old} {part1_new} {part2_old} {bulk}
       ∙ drop_left part1_new (drop bulk orig) in
     xor_join_detached refl hle h64 hsub hl1.0 hl1 hx1 p2_eq hl2 hx2
 
--- ## 7. In-place AEAD seal (`seal_in_place`) and detached AEAD open (`open_detached`)
+-- ## 7. In-place AEAD seal (`seal_in_place`), detached seal (`seal_detached`), and detached open (`open_detached`)
 
-pub seal_in_place-chacha20_poly1305_seal_avx2_8x-requires {𝓁} :
-    seal_in_place-chacha20_poly1305_seal_avx2_8x-requires-goal {𝓁}
-seal_in_place-chacha20_poly1305_seal_avx2_8x-requires known =
-    let len_eq : known.len-len.result ≡ length known.args.data.old = known.len-len.ensures.value in
-    let hbulk : known.bulk.result ≡ length known.args.data.old - length known.args.data.old % 512 =
-      omega only (known.bulk.is, len_eq) in
-    let h_old_len : length known.index.result.old ≡ known.bulk.result =
-      ap length known.index.ensures.value.0
-      ∙ length-take_of_le known.bulk.result known.args.data.old (omega only hbulk) in
-    let (hh2, hr0, hr1, hr1m, hs1, _, _) = known.pack_poly64-poly.ensures.value in
-    (omega only (h_old_len, hbulk), hh2, hr0, hr1, hr1m, hs1)
-
-pub seal_in_place-unpack_poly64-requires {𝓁} :
-    seal_in_place-unpack_poly64-requires-goal {𝓁}
-seal_in_place-unpack_poly64-requires known =
-    let (ev, hlt) =
-      is_poly64_absorb_eval known.pack_poly64-poly.result known.borrow.new
-        known.borrow-chacha20_poly1305_seal_avx2_8x.new
-        known.chacha20_poly1305_seal_avx2_8x.ensures.value.1 in
-    (known.poly1305_update_padded.ensures.value.0, rw ev hlt)
-
-pub seal_in_place-finalize_aead_tag-requires {𝓁} :
-    seal_in_place-finalize_aead_tag-requires-goal {𝓁}
-seal_in_place-finalize_aead_tag-requires known =
+pub seal_in_place-finalize_aead_tag-tag-requires {𝓁} :
+    seal_in_place-finalize_aead_tag-tag-requires-goal {𝓁}
+seal_in_place-finalize_aead_tag-tag-requires known =
+    let (_, lv_bulk, _, _, _, _, _, _, _) = known.seal_bulk_512.ensures.value in
     elim known.if-bulk-len.branch [
       | inl way ↦ rw way.st-is way.poly1305_update_padded-then-bulk-len.ensures.value.0
-      | inr way ↦ rw way.st-is known.unpack_poly64.ensures.value.0
+      | inr way ↦ rw way.st-is lv_bulk
     ]
 
 pub seal_in_place-returns {𝓁} : seal_in_place-returns-goal {𝓁}
@@ -593,16 +733,11 @@ seal_in_place-returns known =
     let hbulk_16 : bulk % 16 ≡ 0 = omega only hbulk in
     let (_, init_r, init_s, init_h) = known.poly1305_init-st.ensures.value in
     let (_, r0_1, r1_1, r2_1, _, _, pad_1, acc_1) = known.poly1305_update_padded.ensures.value in
-    let (_, _, _, _, _, r64_eq_r, h64_eq_h3) = known.pack_poly64-poly.ensures.value in
-    let (xor_bulk, poly_abs) = known.chacha20_poly1305_seal_avx2_8x.ensures.value in
-    let (ev_poly, hacc_lt) =
-      is_poly64_absorb_eval known.pack_poly64-poly.result known.borrow.new
-        known.borrow-chacha20_poly1305_seal_avx2_8x.new poly_abs in
-    let (_, ur0, ur1, ur2, _, _, upad, uev) = known.unpack_poly64.ensures.value in
-    let r_mid : eval3 known.borrow-unpack_poly64.new.r0 known.borrow-unpack_poly64.new.r1
-                  known.borrow-unpack_poly64.new.r2 ≡ r =
+    let (xor_bulk, _, ur0, ur1, ur2, _, _, upad, mid_acc_raw) = known.seal_bulk_512.ensures.value in
+    let r_mid : eval3 known.borrow-seal_bulk_512.new.r0 known.borrow-seal_bulk_512.new.r1
+                  known.borrow-seal_bulk_512.new.r2 ≡ r =
       (λ t. eval3 (ur0 t) (ur1 t) (ur2 t)) ∙ (λ t. eval3 (r0_1 t) (r1_1 t) (r2_1 t)) ∙ init_r in
-    let pad_mid : known.borrow-unpack_poly64.new.pad ≡ s = upad ∙ pad_1 ∙ init_s in
+    let pad_mid : known.borrow-seal_bulk_512.new.pad ≡ s = upad ∙ pad_1 ∙ init_s in
     let h_after_aad :
           eval3 known.borrow-poly1305_update_padded.new.h0
             known.borrow-poly1305_update_padded.new.h1
@@ -610,13 +745,10 @@ seal_in_place-returns known =
           ≡ poly1305_acc r 0 (aad ++ pad16 aad) =
       acc_1 ∙ (λ t. poly1305_acc (init_r t) (init_h t) (aad ++ pad16 aad)) in
     let mid_acc_mod :
-          eval3 known.borrow-unpack_poly64.new.h0 known.borrow-unpack_poly64.new.h1
-            known.borrow-unpack_poly64.new.h2 % POLY1305_P
+          eval3 known.borrow-seal_bulk_512.new.h0 known.borrow-seal_bulk_512.new.h1
+            known.borrow-seal_bulk_512.new.h2 % POLY1305_P
           ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad)) known.borrow.new =
-      ap (λ v. v % POLY1305_P) (uev ∙ ev_poly)
-      ∙ mod-eq_of_lt hacc_lt
-      ∙ (λ t. poly1305_acc (r64_eq_r t)
-                ((ap (λ v. v % POLY1305_P) h64_eq_h3 ∙ h_after_aad) t) known.borrow.new) in
+      mid_acc_raw ∙ ap (λ a. poly1305_acc r a known.borrow.new) h_after_aad in
     let hl1 : LendsBetween (record { old = orig; new = known.borrow-index.new }) 0 bulk
                 (record { old = known.index.result.old; new = known.borrow.new }) =
       rw (← known.end-value) known.index.ensures.value in
@@ -704,8 +836,8 @@ seal_in_place-returns known =
               ap (λ p. known.borrow.new ++ p) (pad16_empty_of_mod16 known.borrow.new (omega only (len_p1n, hbulk_16)))
               ∙ append-nil known.borrow.new in
             let acc_fin :
-                  eval3 known.borrow-unpack_poly64.new.h0 known.borrow-unpack_poly64.new.h1
-                    known.borrow-unpack_poly64.new.h2 % POLY1305_P
+                  eval3 known.borrow-seal_bulk_512.new.h0 known.borrow-seal_bulk_512.new.h1
+                    known.borrow-seal_bulk_512.new.h2 % POLY1305_P
                   ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad))
                       (known.borrow-index.new ++ pad16 known.borrow-index.new) =
               mid_acc_mod ∙ ap (poly1305_acc r _) (sym pad_eq ∙ ap (λ xs. xs ++ pad16 xs) (sym mid_eq)) in
@@ -717,9 +849,9 @@ seal_in_place-returns known =
           ≡ little_endian 8 (length aad) ++ little_endian 8 (length known.if-bulk-len.data) =
       λ t. little_endian 8 (known.len.ensures.value t)
            ++ little_endian 8 ((len_eq ∙ sym xor_done.0) t) in
-    let tag_eq : known.finalize_aead_tag.result
+    let tag_eq : known.finalize_aead_tag-tag.result
                  ≡ poly1305_mac otk (aead_mac_data aad known.if-bulk-len.data) =
-      known.finalize_aead_tag.ensures.value
+      known.finalize_aead_tag-tag.ensures.value
       ∙ (λ t. poly1305_finish (poly1305_step (r_done t) (acc_done t) (len_blk_eq t)) (pad_done t))
       ∙ ap (λ a. poly1305_finish a s) (aead_mac_stream_eq r aad known.if-bulk-len.data) in
     rw known.end-data
@@ -727,36 +859,171 @@ seal_in_place-returns known =
       , tag_eq ∙ ap (λ k. poly1305_mac k (aead_mac_data aad known.if-bulk-len.data))
                    known.poly1305_key_gen-otk.ensures.value )
 
-pub open_detached-chacha20_poly1305_open_avx2_8x-requires {𝓁} :
-    open_detached-chacha20_poly1305_open_avx2_8x-requires-goal {𝓁}
-open_detached-chacha20_poly1305_open_avx2_8x-requires known =
-    let len_eq : known.len-len.result ≡ length known.args.ct.now = known.len-len.ensures.value in
-    let hbulk : known.bulk.result ≡ length known.args.ct.now - length known.args.ct.now % 512 =
-      omega only (known.bulk.is, len_eq) in
-    let h_ct_len : length known.index.result.now ≡ known.bulk.result =
-      ap length known.index.ensures.value
-      ∙ length-take_of_le known.bulk.result known.args.ct.now (omega only hbulk) in
-    let h_out_len : length known.index-2.result.old ≡ known.bulk.result =
-      ap length known.index-2.ensures.value.0
-      ∙ length-take_of_le known.bulk.result known.args.out.old (omega only (hbulk, known.requires)) in
-    let (hh2, hr0, hr1, hr1m, hs1, _, _) = known.pack_poly64-poly.ensures.value in
-    (omega only (h_ct_len, hbulk), h_out_len ∙ sym h_ct_len, hh2, hr0, hr1, hr1m, hs1)
-
-pub open_detached-unpack_poly64-requires {𝓁} :
-    open_detached-unpack_poly64-requires-goal {𝓁}
-open_detached-unpack_poly64-requires known =
-    let (ev, hlt) =
-      is_poly64_absorb_eval known.pack_poly64-poly.result known.index.result.now
-        known.borrow-chacha20_poly1305_open_avx2_8x.new
-        known.chacha20_poly1305_open_avx2_8x.ensures.value.1 in
-    (known.poly1305_update_padded.ensures.value.0, rw ev hlt)
+pub seal_detached-returns {𝓁} : seal_detached-returns-goal {𝓁}
+seal_detached-returns known =
+    let key = known.args.key.now in
+    let nonce = known.args.nonce.now in
+    let aad = known.args.aad.now in
+    let pt = known.args.pt.now in
+    let out_old = known.args.out.old in
+    let hlen_out : length out_old ≡ length pt = known.requires in
+    let otk = known.poly1305_key_gen-otk.result in
+    let r = clamp_r otk in
+    let s = read_s otk in
+    let len_eq : known.len-len.result ≡ length pt = known.len-len.ensures.value in
+    let out_len_eq : known.len-len.result ≡ length out_old = len_eq ∙ sym hlen_out in
+    let bulk = known.bulk.result in
+    let hbulk : bulk ≡ length pt - length pt % 512 = omega only (known.bulk.is, len_eq) in
+    let hbulk_le : bulk ≤ length pt = omega only hbulk in
+    let hbulk_le_out : bulk ≤ length out_old = omega only (hbulk_le, hlen_out) in
+    let hbulk_64 : bulk % 64 ≡ 0 = omega only hbulk in
+    let hbulk_16 : bulk % 16 ≡ 0 = omega only hbulk in
+    let (_, init_r, init_s, init_h) = known.poly1305_init-st.ensures.value in
+    let (_, r0_1, r1_1, r2_1, _, _, pad_1, acc_1) = known.poly1305_update_padded.ensures.value in
+    let hpt_bulk : known.index.result.now ≡ take bulk pt = known.index.ensures.value in
+    let (xor_bulk, _, ur0, ur1, ur2, _, _, upad, mid_acc_raw) =
+      known.seal_detached_bulk_512.ensures.value in
+    let r_mid : eval3 known.borrow-seal_detached_bulk_512.new.r0
+                  known.borrow-seal_detached_bulk_512.new.r1
+                  known.borrow-seal_detached_bulk_512.new.r2 ≡ r =
+      (λ t. eval3 (ur0 t) (ur1 t) (ur2 t)) ∙ (λ t. eval3 (r0_1 t) (r1_1 t) (r2_1 t)) ∙ init_r in
+    let pad_mid : known.borrow-seal_detached_bulk_512.new.pad ≡ s = upad ∙ pad_1 ∙ init_s in
+    let h_after_aad :
+          eval3 known.borrow-poly1305_update_padded.new.h0
+            known.borrow-poly1305_update_padded.new.h1
+            known.borrow-poly1305_update_padded.new.h2 % POLY1305_P
+          ≡ poly1305_acc r 0 (aad ++ pad16 aad) =
+      acc_1 ∙ (λ t. poly1305_acc (init_r t) (init_h t) (aad ++ pad16 aad)) in
+    let mid_acc_mod :
+          eval3 known.borrow-seal_detached_bulk_512.new.h0
+            known.borrow-seal_detached_bulk_512.new.h1
+            known.borrow-seal_detached_bulk_512.new.h2 % POLY1305_P
+          ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad)) known.borrow.new =
+      mid_acc_raw ∙ ap (λ a. poly1305_acc r a known.borrow.new) h_after_aad in
+    let hl1 : LendsBetween (record { old = out_old; new = known.borrow-index.new }) 0 bulk
+                (record { old = known.index-2.result.old; new = known.borrow.new }) =
+      rw (← known.end-value) known.index-2.ensures.value in
+    let len_p1n : length known.borrow.new ≡ bulk =
+      xor_bulk.0 ∙ ap length hpt_bulk ∙ length-take_of_le bulk pt hbulk_le in
+    let len_mid : length known.borrow-index.new ≡ length out_old =
+      ap length hl1.1
+      ∙ length-append known.borrow.new (drop bulk out_old)
+      ∙ ap (λ n. n + length (drop bulk out_old)) len_p1n
+      ∙ ap (λ m. bulk + m) (length-drop bulk out_old)
+      ∙ omega only hbulk_le_out in
+    let both :
+          IsChaCha20Xor key 1 nonce pt known.if-bulk-len.out
+          × (eval3 known.if-bulk-len.st.r0 known.if-bulk-len.st.r1 known.if-bulk-len.st.r2 ≡ r)
+          × (known.if-bulk-len.st.pad ≡ s)
+          × (eval3 known.if-bulk-len.st.h0 known.if-bulk-len.st.h1 known.if-bulk-len.st.h2 % POLY1305_P
+             ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad))
+                 (known.if-bulk-len.out ++ pad16 known.if-bulk-len.out)) =
+      elim known.if-bulk-len.branch [
+        | inl way ↦
+            let bd_eq : way.blocks_done.result ≡ (bulk / 64) % 2 ^ 32 =
+              way.blocks_done.is ∙ bit_and-two-pow-sub-one 32 (bulk / 64) in
+            let sub_eq : way.wrapping_add.result ≡ (1 + bulk / 64) % 2 ^ 32 =
+              omega only (way.wrapping_add.ensures.low_bits, way.wrapping_add.range, bd_eq) in
+            let hpt_tail : way.index-then-bulk-len.result.now ≡ drop bulk pt =
+              way.index-then-bulk-len.ensures.value
+              ∙ ap (λ n. drop bulk (take n pt)) len_eq
+              ∙ ap (drop bulk) (take_of_length-le pt (omega only)) in
+            let hl2 : LendsBetween (record { old = known.borrow-index.new; new = way.borrow-index-then-bulk-len.new })
+                        bulk (length out_old)
+                        (record { old = way.index-then-bulk-len-2.result.old; new = way.borrow-2.new }) =
+              rw (← out_len_eq, ← way.end-value-2) way.index-then-bulk-len-2.ensures.value in
+            let xor_all : IsChaCha20Xor key 1 nonce pt way.borrow-index-then-bulk-len.new =
+              xor_join_detached hlen_out hbulk_le hbulk_64 sub_eq hpt_bulk hl1 xor_bulk
+                hpt_tail hl2 way.xor_copy_slice.ensures.value in
+            let fin = way.borrow-index-then-bulk-len.new in
+            let len_fin : length fin ≡ length pt = xor_all.0 in
+            let take_mid : take bulk (take (length out_old) known.borrow-index.new) ≡ known.borrow.new =
+              ap (take bulk) (take_of_length-le known.borrow-index.new (omega only len_mid) ∙ hl1.1)
+              ∙ ap (λ n. take n (known.borrow.new ++ drop bulk out_old)) (sym len_p1n)
+              ∙ take_left known.borrow.new (drop bulk out_old) in
+            let take_fin : take bulk fin ≡ known.borrow.new =
+              ap (take bulk)
+                (hl2.1
+                 ∙ ap (λ p. (p ++ way.borrow-2.new) ++ drop (length out_old) known.borrow-index.new) take_mid
+                 ∙ append_assoc known.borrow.new way.borrow-2.new (drop (length out_old) known.borrow-index.new))
+              ∙ ap (λ n. take n (known.borrow.new ++ (way.borrow-2.new ++ drop (length out_old) known.borrow-index.new)))
+                  (sym len_p1n)
+              ∙ take_left known.borrow.new (way.borrow-2.new ++ drop (length out_old) known.borrow-index.new) in
+            let drop_fin : way.index-then-bulk-len-3.result.now ≡ drop bulk fin =
+              way.index-then-bulk-len-3.ensures.value
+              ∙ ap (λ n. drop bulk (take n fin)) len_eq
+              ∙ ap (drop bulk) (take_of_length-le fin (omega only len_fin)) in
+            let (_, tr0, tr1, tr2, _, _, tpad, tacc) = way.poly1305_update_padded-then-bulk-len.ensures.value in
+            let r_fin : eval3 way.borrow-poly1305_update_padded-then-bulk-len.new.r0
+                          way.borrow-poly1305_update_padded-then-bulk-len.new.r1
+                          way.borrow-poly1305_update_padded-then-bulk-len.new.r2 ≡ r =
+              (λ t. eval3 (tr0 t) (tr1 t) (tr2 t)) ∙ r_mid in
+            let pad_fin : way.borrow-poly1305_update_padded-then-bulk-len.new.pad ≡ s =
+              tpad ∙ pad_mid in
+            let split_pad :
+                  known.borrow.new ++ (drop bulk fin ++ pad16 (drop bulk fin))
+                  ≡ fin ++ pad16 fin =
+              sym (append_assoc known.borrow.new (drop bulk fin) (pad16 (drop bulk fin)))
+              ∙ (λ t. (sym take_fin t ++ drop bulk fin)
+                      ++ sym (pad16_of_drop fin bulk (omega only (len_fin, hbulk_le)) hbulk_16) t)
+              ∙ ap (λ xs. xs ++ pad16 fin) (take-append-drop bulk fin) in
+            let acc_fin :
+                  eval3 way.borrow-poly1305_update_padded-then-bulk-len.new.h0
+                    way.borrow-poly1305_update_padded-then-bulk-len.new.h1
+                    way.borrow-poly1305_update_padded-then-bulk-len.new.h2 % POLY1305_P
+                  ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad)) (fin ++ pad16 fin) =
+              tacc
+              ∙ (λ t. poly1305_acc (r_mid t) (mid_acc_mod t) (drop_fin t ++ pad16 (drop_fin t)))
+              ∙ sym (poly1305_acc_append r (poly1305_acc r 0 (aad ++ pad16 aad))
+                      known.borrow.new (drop bulk fin ++ pad16 (drop bulk fin))
+                      (omega only (len_p1n, hbulk_16)))
+              ∙ ap (poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad))) split_pad in
+            rw (way.out-is, way.st-is) (xor_all, r_fin, pad_fin, acc_fin)
+        | inr way ↦
+            let eq_bl : bulk ≡ length pt = omega only (way.if-bulk-len.is, len_eq, hbulk_le) in
+            let eq_bl_out : bulk ≡ length out_old = eq_bl ∙ sym hlen_out in
+            let pt_bulk_eq : known.index.result.now ≡ pt =
+              hpt_bulk ∙ ap (λ n. take n pt) eq_bl ∙ take_of_length-le pt (omega only) in
+            let mid_eq : known.borrow-index.new ≡ known.borrow.new =
+              hl1.1 ∙ ap (λ d. known.borrow.new ++ d) (drop_of_length-le out_old (omega only eq_bl_out))
+              ∙ append-nil known.borrow.new in
+            let xor_all : IsChaCha20Xor key 1 nonce pt known.borrow-index.new =
+              rw (mid_eq, ← pt_bulk_eq) xor_bulk in
+            let pad_eq : known.borrow.new ++ pad16 known.borrow.new ≡ known.borrow.new =
+              ap (λ p. known.borrow.new ++ p) (pad16_empty_of_mod16 known.borrow.new (omega only (len_p1n, hbulk_16)))
+              ∙ append-nil known.borrow.new in
+            let acc_fin :
+                  eval3 known.borrow-seal_detached_bulk_512.new.h0
+                    known.borrow-seal_detached_bulk_512.new.h1
+                    known.borrow-seal_detached_bulk_512.new.h2 % POLY1305_P
+                  ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad))
+                      (known.borrow-index.new ++ pad16 known.borrow-index.new) =
+              mid_acc_mod ∙ ap (poly1305_acc r _) (sym pad_eq ∙ ap (λ xs. xs ++ pad16 xs) (sym mid_eq)) in
+            rw (way.out-is, way.st-is) (xor_all, r_mid, pad_mid, acc_fin)
+      ] in
+    let (xor_done, r_done, pad_done, acc_done) = both in
+    let len_blk_eq :
+          little_endian 8 known.len.result ++ little_endian 8 known.len-len.result
+          ≡ little_endian 8 (length aad) ++ little_endian 8 (length known.if-bulk-len.out) =
+      λ t. little_endian 8 (known.len.ensures.value t)
+           ++ little_endian 8 ((len_eq ∙ sym xor_done.0) t) in
+    let tag_eq : known.finalize_aead_tag-tag.result
+                 ≡ poly1305_mac otk (aead_mac_data aad known.if-bulk-len.out) =
+      known.finalize_aead_tag-tag.ensures.value
+      ∙ (λ t. poly1305_finish (poly1305_step (r_done t) (acc_done t) (len_blk_eq t)) (pad_done t))
+      ∙ ap (λ a. poly1305_finish a s) (aead_mac_stream_eq r aad known.if-bulk-len.out) in
+    rw known.end-out
+      ( xor_done
+      , tag_eq ∙ ap (λ k. poly1305_mac k (aead_mac_data aad known.if-bulk-len.out))
+                   known.poly1305_key_gen-otk.ensures.value )
 
 pub open_detached-finalize_aead_tag-expected-requires {𝓁} :
     open_detached-finalize_aead_tag-expected-requires-goal {𝓁}
 open_detached-finalize_aead_tag-expected-requires known =
+    let (_, lv_bulk, _, _, _, _, _, _, _) = known.open_bulk_512.ensures.value in
     elim known.if-bulk-len.branch [
       | inl way ↦ rw way.st-is way.poly1305_update_padded-then-bulk-len.ensures.value.0
-      | inr way ↦ rw way.st-is known.unpack_poly64.ensures.value.0
+      | inr way ↦ rw way.st-is lv_bulk
     ]
 
 pub open_detached-returns {𝓁} : open_detached-returns-goal {𝓁}
@@ -780,20 +1047,16 @@ open_detached-returns known =
     let hbulk_16 : bulk % 16 ≡ 0 = omega only hbulk in
     let (_, init_r, init_s, init_h) = known.poly1305_init-st.ensures.value in
     let (_, r0_1, r1_1, r2_1, _, _, pad_1, acc_1) = known.poly1305_update_padded.ensures.value in
-    let (_, _, _, _, _, r64_eq_r, h64_eq_h3) = known.pack_poly64-poly.ensures.value in
     let ct_bulk = known.index.result.now in
     let hct_bulk : ct_bulk ≡ take bulk ct = known.index.ensures.value in
     let len_ct_bulk : length ct_bulk ≡ bulk =
       ap length hct_bulk ∙ length-take_of_le bulk ct hbulk_le in
-    let (xor_bulk, poly_abs) = known.chacha20_poly1305_open_avx2_8x.ensures.value in
-    let (ev_poly, hacc_lt) =
-      is_poly64_absorb_eval known.pack_poly64-poly.result ct_bulk
-        known.borrow-chacha20_poly1305_open_avx2_8x.new poly_abs in
-    let (_, ur0, ur1, ur2, _, _, upad, uev) = known.unpack_poly64.ensures.value in
-    let r_mid : eval3 known.borrow-unpack_poly64.new.r0 known.borrow-unpack_poly64.new.r1
-                  known.borrow-unpack_poly64.new.r2 ≡ r =
+    let (xor_bulk, _, ur0, ur1, ur2, _, _, upad, mid_acc_raw) =
+      known.open_bulk_512.ensures.value in
+    let r_mid : eval3 known.borrow-open_bulk_512.new.r0 known.borrow-open_bulk_512.new.r1
+                  known.borrow-open_bulk_512.new.r2 ≡ r =
       (λ t. eval3 (ur0 t) (ur1 t) (ur2 t)) ∙ (λ t. eval3 (r0_1 t) (r1_1 t) (r2_1 t)) ∙ init_r in
-    let pad_mid : known.borrow-unpack_poly64.new.pad ≡ s = upad ∙ pad_1 ∙ init_s in
+    let pad_mid : known.borrow-open_bulk_512.new.pad ≡ s = upad ∙ pad_1 ∙ init_s in
     let h_after_aad :
           eval3 known.borrow-poly1305_update_padded.new.h0
             known.borrow-poly1305_update_padded.new.h1
@@ -801,13 +1064,10 @@ open_detached-returns known =
           ≡ poly1305_acc r 0 (aad ++ pad16 aad) =
       acc_1 ∙ (λ t. poly1305_acc (init_r t) (init_h t) (aad ++ pad16 aad)) in
     let mid_acc_mod :
-          eval3 known.borrow-unpack_poly64.new.h0 known.borrow-unpack_poly64.new.h1
-            known.borrow-unpack_poly64.new.h2 % POLY1305_P
+          eval3 known.borrow-open_bulk_512.new.h0 known.borrow-open_bulk_512.new.h1
+            known.borrow-open_bulk_512.new.h2 % POLY1305_P
           ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad)) ct_bulk =
-      ap (λ v. v % POLY1305_P) (uev ∙ ev_poly)
-      ∙ mod-eq_of_lt hacc_lt
-      ∙ (λ t. poly1305_acc (r64_eq_r t)
-                ((ap (λ v. v % POLY1305_P) h64_eq_h3 ∙ h_after_aad) t) ct_bulk) in
+      mid_acc_raw ∙ ap (λ a. poly1305_acc r a ct_bulk) h_after_aad in
     let hl1 : LendsBetween (record { old = out_old; new = known.borrow-index.new }) 0 bulk
                 (record { old = known.index-2.result.old; new = known.borrow.new }) =
       rw (← known.end-value) known.index-2.ensures.value in
@@ -878,8 +1138,8 @@ open_detached-returns known =
               ap (λ p. ct ++ p) (pad16_empty_of_mod16 ct (omega only (eq_bl, hbulk_16)))
               ∙ append-nil ct in
             let acc_fin :
-                  eval3 known.borrow-unpack_poly64.new.h0 known.borrow-unpack_poly64.new.h1
-                    known.borrow-unpack_poly64.new.h2 % POLY1305_P
+                  eval3 known.borrow-open_bulk_512.new.h0 known.borrow-open_bulk_512.new.h1
+                    known.borrow-open_bulk_512.new.h2 % POLY1305_P
                   ≡ poly1305_acc r (poly1305_acc r 0 (aad ++ pad16 aad)) (ct ++ pad16 ct) =
               mid_acc_mod ∙ ap (poly1305_acc r _) (ct_bulk_eq ∙ sym pad_eq) in
             rw (way.out-is, way.st-is) (xor_all, r_mid, pad_mid, acc_fin)

@@ -1,24 +1,29 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.chacha20_avx2.crate.assembly use
     chacha20_xor_avx2_6x, chacha20_xor_avx2_8x, chacha20_xor_avx2_blocks
-from Rattle.chacha20_avx2.crate.needs use chacha20_xor-returns-goal
+from Rattle.chacha20_avx2.crate.needs use
+    chacha20_xor-returns-goal, stream_xor_aligned-returns-goal, stream_xor_raw-returns-goal
+from Rattle.chacha20_avx2.specs use stream_of_state
 from Rattle.chacha20_avx2.specs.Kernel6xProof use implements6x
 from Rattle.chacha20_avx2.specs.Kernel8xProof use implements8x
 from Rattle.chacha20_avx2.specs.KernelProof use implements
-from Rattle.chacha20_spec.specs.ChaCha20 use IsChaCha20Xor, chacha20_block, keystream_byte
+from Rattle.chacha20_spec.specs.ChaCha20 use
+    IsChaCha20Xor, IsStreamXor, StreamModel, chacha20_block, is_stream_xor_append, keystream_byte,
+    keystream_byte_shift, stream_byte
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements
 from Rattle.core.specs.Sequences.Slice use LendsBetween
 from native.Bits use bit_and-two-pow-sub-one
 from native.Decide use dec_lt
 from native.List use
-    drop, elements, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length,
-    length-append, length-drop, length-take_of_le, lengths, take
-from std.List use List, ◌++◌
+    drop, drop_left, drop_of_length-le, elements, get_or, get_or-append, get_or-append_right,
+    get_or-drop, get_or-take, length, length-append, length-drop, length-take_of_le, lengths, take,
+    take-append-drop, take_left, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌
 from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic = (auto, with_elements, elements, lengths)
 
@@ -237,3 +242,316 @@ chacha20_xor-returns known =
     ( ap length known.end-data ∙ st4.len_eq
     , λ i hi. ap (λ l. get_or l i 0) known.end-data ∙ st4.done i (omega only (hi, len_eq))
     )
+
+-- ## Linear streaming `ChaCha20Stream` proofs
+
+stream_xor_congr :
+    {s0 s0' s1 s1' : StreamModel} {a a' b b' : List ℕ}
+    → s0 ≡ s0' → a ≡ a' → b ≡ b' → s1 ≡ s1'
+    → IsStreamXor s0 a b s1
+    → IsStreamXor s0' a' b' s1'
+stream_xor_congr {s0'} {s1} {s1'} {a} {a'} {b} {b'} es0 ea eb es1 h =
+    let h1 : IsStreamXor s0' a b s1 = subst (λ s. IsStreamXor s a b s1) es0 h in
+    let h2 : IsStreamXor s0' a' b s1 = subst (λ x. IsStreamXor s0' x b s1) ea h1 in
+    let h3 : IsStreamXor s0' a' b' s1 = subst (λ y. IsStreamXor s0' a' y s1) eb h2 in
+    subst (λ s. IsStreamXor s0' a' b' s) es1 h3
+
+xor_ks_congr :
+    {ks d0 d0' d1 : List ℕ} {start : ℕ}
+    → d0 ≡ d0'
+    → (length d1 ≡ length d0)
+      × ((i : ℕ) → i < length d0
+          → get_or d1 i 0 ≡ bit_xor (get_or d0 i 0) (get_or ks (start + i) 0))
+    → (length d1 ≡ length d0')
+      × ((i : ℕ) → i < length d0'
+          → get_or d1 i 0 ≡ bit_xor (get_or d0' i 0) (get_or ks (start + i) 0))
+xor_ks_congr {ks} {d1 = d1} {start} eq h =
+    subst (λ d. (length d1 ≡ length d)
+                × ((i : ℕ) → i < length d
+                    → get_or d1 i 0 ≡ bit_xor (get_or d i 0) (get_or ks (start + i) 0)))
+      eq h
+
+is_stream_xor_ks_stay :
+    (key nonce ks src dst : List ℕ) (ctr cur : ℕ)
+    → ctr < 2 ^ 32
+    → cur + length src < 64
+    → ks ≡ chacha20_block key ctr nonce
+    → length dst ≡ length src
+    → ((i : ℕ) → i < length src → get_or dst i 0 ≡ bit_xor (get_or src i 0) (get_or ks (cur + i) 0))
+    → IsStreamXor (stream_of_state key ctr nonce cur) src dst
+        (stream_of_state key ctr nonce (cur + length src))
+is_stream_xor_ks_stay key nonce ks src dst ctr cur hctr hfit hks hlen hxor =
+    ( hlen
+    , λ i hi.
+        let ci_lt : cur + i < 64 = omega only (hi, hfit) in
+        let ctr_eq : ctr ≡ (ctr + (cur + i) / 64) % 2 ^ 32 = omega only (hctr, ci_lt) in
+        let mod_eq : cur + i ≡ (cur + i) % 64 = omega only ci_lt in
+        hxor i hi
+        ∙ ap (λ b. bit_xor (get_or src i 0) (get_or b (cur + i) 0)) hks
+        ∙ (λ t. bit_xor (get_or src i 0) (get_or (chacha20_block key (ctr_eq t) nonce) (mod_eq t) 0))
+    , λ j.
+        let sh : (cur + length src) + j ≡ cur + (length src + j) = omega only in
+        ap (keystream_byte key ctr nonce) sh )
+
+is_stream_xor_ks_wrap :
+    (key nonce ks src dst : List ℕ) (ctr cur ctr_next : ℕ)
+    → ctr < 2 ^ 32
+    → cur + length src ≡ 64
+    → ctr_next ≡ (ctr + 1) % 2 ^ 32
+    → ks ≡ chacha20_block key ctr nonce
+    → length dst ≡ length src
+    → ((i : ℕ) → i < length src → get_or dst i 0 ≡ bit_xor (get_or src i 0) (get_or ks (cur + i) 0))
+    → IsStreamXor (stream_of_state key ctr nonce cur) src dst
+        (stream_of_state key ctr_next nonce 0)
+is_stream_xor_ks_wrap key nonce ks src dst ctr cur ctr_next hctr h64 hnext hks hlen hxor =
+    ( hlen
+    , λ i hi.
+        let ci_lt : cur + i < 64 = omega only (hi, h64) in
+        let ctr_eq : ctr ≡ (ctr + (cur + i) / 64) % 2 ^ 32 = omega only (hctr, ci_lt) in
+        let mod_eq : cur + i ≡ (cur + i) % 64 = omega only ci_lt in
+        hxor i hi
+        ∙ ap (λ b. bit_xor (get_or src i 0) (get_or b (cur + i) 0)) hks
+        ∙ (λ t. bit_xor (get_or src i 0) (get_or (chacha20_block key (ctr_eq t) nonce) (mod_eq t) 0))
+    , λ j.
+        let z0 : 0 + j ≡ j = omega only in
+        let sh : 64 * 1 + j ≡ cur + (length src + j) = omega only h64 in
+        (λ t. keystream_byte key (hnext t) nonce (z0 t))
+        ∙ keystream_byte_shift key ctr 1 j nonce
+        ∙ ap (keystream_byte key ctr nonce) sh )
+
+is_stream_xor_bulk :
+    (key nonce src dst : List ℕ) (ctr ctr_next : ℕ)
+    → length src % 64 ≡ 0
+    → ctr_next ≡ (ctr + length src / 64) % 2 ^ 32
+    → IsChaCha20Xor key ctr nonce src dst
+    → IsStreamXor (stream_of_state key ctr nonce 0) src dst
+        (stream_of_state key ctr_next nonce 0)
+is_stream_xor_bulk key nonce src dst ctr ctr_next hmod hnext (hlen, hxor) =
+    ( hlen
+    , λ i hi.
+        let z : i ≡ 0 + i = omega only in
+        hxor i hi ∙ ap (λ p. bit_xor (get_or src i 0) (keystream_byte key ctr nonce p)) z
+    , λ j.
+        let z0 : 0 + j ≡ j = omega only in
+        let sh : 64 * (length src / 64) + j ≡ 0 + (length src + j) = omega only hmod in
+        (λ t. keystream_byte key (hnext t) nonce (z0 t))
+        ∙ keystream_byte_shift key ctr (length src / 64) j nonce
+        ∙ ap (keystream_byte key ctr nonce) sh )
+
+lends_tail_after_prefix :
+    {orig mid_data fin_data p1_new p2_old p2_new : List ℕ} {split len : ℕ}
+    → len ≡ length orig
+    → split ≤ length orig
+    → mid_data ≡ p1_new ++ drop split orig
+    → length p1_new ≡ split
+    → LendsBetween (record { old = mid_data; new = fin_data }) split len
+        (record { old = p2_old; new = p2_new })
+    → (p2_old ≡ drop split orig) × (fin_data ≡ p1_new ++ p2_new)
+lends_tail_after_prefix {orig} {mid_data} {p1_new} {p2_new} {split} {len}
+    hlen hle hmid hp1 hl2 =
+    let len_mid : length mid_data ≡ len =
+      ap length hmid
+      ∙ length-append p1_new (drop split orig)
+      ∙ ap (λ n. n + length (drop split orig)) hp1
+      ∙ ap (λ m. split + m) (length-drop split orig)
+      ∙ omega only (hle, hlen) in
+    let tm_eq : take len mid_data ≡ p1_new ++ drop split orig =
+      take_of_length-le mid_data (omega only len_mid) ∙ hmid in
+    let p2_eq : _ ≡ drop split orig =
+      hl2.0
+      ∙ ap (drop split) tm_eq
+      ∙ ap (λ n. drop n (p1_new ++ drop split orig)) (sym hp1)
+      ∙ drop_left p1_new (drop split orig) in
+    let ts_eq : take split (take len mid_data) ≡ p1_new =
+      ap (take split) tm_eq
+      ∙ ap (λ n. take n (p1_new ++ drop split orig)) (sym hp1)
+      ∙ take_left p1_new (drop split orig) in
+    let fin_eq : _ ≡ p1_new ++ p2_new =
+      hl2.1
+      ∙ (λ t. (ts_eq t ++ p2_new) ++ drop_of_length-le mid_data {i = len} (omega only len_mid) t)
+      ∙ append-nil (p1_new ++ p2_new) in
+    (p2_eq, fin_eq)
+
+pub stream_xor_aligned-returns {𝓁} : stream_xor_aligned-returns-goal {𝓁}
+stream_xor_aligned-returns known =
+    let key = known.args.key.now in
+    let nonce = known.args.nonce.now in
+    let ctr0 = known.args.counter.old in
+    let orig = known.args.data.old in
+    let len = known.len-len.result in
+    let len_eq : len ≡ length orig = known.len-len.ensures.value in
+    let rem = known.rem.result in
+    let bulk = known.bulk.result in
+    let hbulk_le : bulk ≤ length orig = omega only (known.bulk.is, known.rem.is, len_eq) in
+    let len_tb : length (take bulk orig) ≡ bulk = length-take_of_le bulk orig hbulk_le in
+    let s0 = stream_of_state key ctr0 nonce 0 in
+    let s1 = stream_of_state key known.if-bulk-gt0.counter nonce 0 in
+    let step1 :
+          (p1_new : List ℕ)
+          × (length p1_new ≡ bulk)
+          × (known.if-bulk-gt0.data ≡ p1_new ++ drop bulk orig)
+          × IsStreamXor s0 (take bulk orig) p1_new s1 =
+      elim known.if-bulk-gt0.branch [
+        | inl w ↦
+            let hl1 : LendsBetween (record { old = orig; new = w.borrow-index.new }) 0 bulk
+                        (record { old = w.index.result.old; new = w.borrow.new }) =
+              rw (← w.end-value) w.index.ensures.value in
+            let xor1 : IsChaCha20Xor key ctr0 nonce (take bulk orig) w.borrow.new =
+              subst (λ x. IsChaCha20Xor key ctr0 nonce x w.borrow.new) hl1.0
+                w.chacha20_xor.ensures.value in
+            let blks_eq : w.blks.result ≡ (bulk / 64) % 2 ^ 32 =
+              w.blks.is ∙ bit_and-two-pow-sub-one 32 (bulk / 64) in
+            let ctr1_eq : known.if-bulk-gt0.counter ≡ (ctr0 + (length (take bulk orig)) / 64) % 2 ^ 32 =
+              w.counter-is
+              ∙ omega only (w.wrapping_add-counter.ensures.low_bits,
+                            w.wrapping_add-counter.range, blks_eq, len_tb) in
+            ( w.borrow.new
+            , xor1.0 ∙ len_tb
+            , w.data-is ∙ hl1.1
+            , is_stream_xor_bulk key nonce (take bulk orig) w.borrow.new ctr0
+                known.if-bulk-gt0.counter (omega only (len_tb, known.bulk.is, known.rem.is))
+                ctr1_eq xor1 )
+        | inr w ↦
+            let b0 : bulk ≡ 0 = omega only w.if-bulk-gt0.is in
+            let tb_nil : take bulk orig ≡ [] = ap (λ n. take n orig) b0 in
+            let db_eq : orig ≡ [] ++ drop bulk orig =
+              ap (λ n. drop n orig) (sym b0) in
+            let s1_eq : s1 ≡ s0 = ap (λ c. stream_of_state key c nonce 0) w.counter-is in
+            let empty_xor : IsStreamXor s0 [] [] s0 =
+              ( refl
+              , λ _ hi. absurd (omega only hi)
+              , λ j.
+                  let z : j ≡ 0 + j = omega only in
+                  ap (stream_byte s0) z ) in
+            ( []
+            , sym b0
+            , w.data-is ∙ db_eq
+            , stream_xor_congr {b = []} {b' = []} refl (sym tb_nil) refl (sym s1_eq) empty_xor )
+      ] in
+    let (p1_new, hp1_len, hmid_eq, hstream1) = step1 in
+    let s0_orig = stream_of_state key ctr0 nonce known.args.ks_pos.old in
+    let s0_eq : s0_orig ≡ s0 = ap (stream_of_state key ctr0 nonce) known.requires in
+    elim known.if-rem-gt0.branch [
+      | inl w ↦
+          let hl2 : LendsBetween
+                      (record { old = known.if-bulk-gt0.data; new = w.borrow-index-then-rem-gt0.new })
+                      bulk len
+                      (record { old = w.index-then-rem-gt0.result.old; new = w.borrow.new }) =
+            rw (← w.end-value) w.index-then-rem-gt0.ensures.value in
+          let (p2_eq, fin_eq) =
+            lends_tail_after_prefix len_eq hbulk_le hmid_eq hp1_len hl2 in
+          let len_db : length (drop bulk orig) ≡ rem =
+            length-drop bulk orig ∙ omega only (known.bulk.is, known.rem.is, len_eq) in
+          let (xlen, xbytes) = xor_ks_congr p2_eq w.xor_ks_slice.ensures.value in
+          let hstream2 =
+            is_stream_xor_ks_stay key nonce w.chacha20_block-ks.result (drop bulk orig) w.borrow.new
+              known.if-bulk-gt0.counter 0 known.ranges-if-bulk-gt0.counter
+              (omega only (len_db, known.rem.is)) w.chacha20_block-ks.ensures.value xlen xbytes in
+          let s2 = stream_of_state key known.if-bulk-gt0.counter nonce (0 + length (drop bulk orig)) in
+          let s_end = stream_of_state key known.args.counter.new nonce known.args.ks_pos.new in
+          let pos2_eq : 0 + length (drop bulk orig) ≡ known.args.ks_pos.new =
+            omega only (len_db, known.end-ks_pos, w.ks_pos-is) in
+          let s2_eq : s2 ≡ s_end =
+            λ t. stream_of_state key (sym known.end-counter t) nonce (pos2_eq t) in
+          let joined =
+            is_stream_xor_append s0 s1 s2 (take bulk orig) p1_new (drop bulk orig) w.borrow.new
+              hstream1 hstream2 in
+          let data_eq : known.args.data.new ≡ p1_new ++ w.borrow.new =
+            known.end-data ∙ w.data-is ∙ fin_eq in
+          ( omega only (known.end-ks_pos, w.ks_pos-is, known.rem.is)
+          , λ _. known.end-ks ∙ w.ks-is ∙ w.chacha20_block-ks.ensures.value
+                 ∙ ap (λ c. chacha20_block key c nonce) (sym known.end-counter)
+          , stream_xor_congr (sym s0_eq) (take-append-drop bulk orig) (sym data_eq) s2_eq joined )
+      | inr w ↦
+          let rem0 : rem ≡ 0 = omega only w.if-rem-gt0.is in
+          let tb_all : take bulk orig ≡ orig =
+            take_of_length-le orig {i = bulk} (omega only (rem0, known.bulk.is, len_eq)) in
+          let db_nil : drop bulk orig ≡ [] =
+            drop_of_length-le orig {i = bulk} (omega only (rem0, known.bulk.is, len_eq)) in
+          let data_eq : known.args.data.new ≡ p1_new =
+            known.end-data ∙ w.data-is ∙ hmid_eq ∙ ap (λ d. p1_new ++ d) db_nil ∙ append-nil p1_new in
+          let s_end = stream_of_state key known.args.counter.new nonce known.args.ks_pos.new in
+          let s1_eq : s1 ≡ s_end =
+            λ t. stream_of_state key (sym known.end-counter t) nonce
+                   (sym (known.end-ks_pos ∙ w.ks_pos-is) t) in
+          ( omega only (known.end-ks_pos, w.ks_pos-is)
+          , λ hpos. absurd (omega only (hpos, known.end-ks_pos, w.ks_pos-is))
+          , stream_xor_congr (sym s0_eq) tb_all (sym data_eq) s1_eq hstream1 )
+    ]
+
+pub stream_xor_raw-returns {𝓁} : stream_xor_raw-returns-goal {𝓁}
+stream_xor_raw-returns known =
+    let key = known.args.key.now in
+    let nonce = known.args.nonce.now in
+    let ctr0 = known.args.counter.old in
+    let cur = known.args.ks_pos.old in
+    let orig = known.args.data.old in
+    let len = known.len-len.result in
+    let len_eq : len ≡ length orig = known.len-len.ensures.value in
+    elim known.if-cur-eq0.branch [
+      | inl w ↦
+          let (hp, hk, hs) = w.stream_xor_aligned.ensures.value in
+          ( hp
+          , hk
+          , stream_xor_congr refl refl (sym (known.end-data ∙ w.data-is)) refl hs )
+      | inr w ↦
+          let hks0 : known.args.ks.old ≡ chacha20_block key ctr0 nonce =
+            known.requires.1 (omega only w.if-cur-eq0.is) in
+          let need = w.need.result in
+          elim w.if-len-need.branch [
+            | inl w2 ↦
+                let (xlen, xbytes) = w2.xor_ks_slice.ensures.value in
+                let hstay =
+                  is_stream_xor_ks_stay key nonce known.args.ks.old orig w2.borrow-xor_ks_slice.new
+                    ctr0 cur known.ranges.counter
+                    (omega only (w2.if-len-need.is, len_eq, w.need.is, known.requires.0))
+                    hks0 xlen xbytes in
+                let data_eq : known.args.data.new ≡ w2.borrow-xor_ks_slice.new =
+                  known.end-data ∙ w.data-is ∙ w2.data-is in
+                let pos_eq : known.args.ks_pos.new ≡ cur + length orig =
+                  w2.end-ks_pos ∙ ap (λ n. cur + n) len_eq in
+                let s_end_eq :
+                      stream_of_state key ctr0 nonce (cur + length orig)
+                      ≡ stream_of_state key known.args.counter.new nonce known.args.ks_pos.new =
+                  λ t. stream_of_state key (sym w2.end-counter t) nonce (sym pos_eq t) in
+                ( omega only (pos_eq, w2.if-len-need.is, len_eq, w.need.is, known.requires.0)
+                , λ _. w2.end-ks ∙ hks0 ∙ ap (λ c. chacha20_block key c nonce) (sym w2.end-counter)
+                , stream_xor_congr refl refl (sym data_eq) s_end_eq hstay )
+            | inr w2 ↦
+                let hneed_le : need ≤ length orig = omega only (w2.if-len-need.is, len_eq) in
+                let len_tn : length (take need orig) ≡ need = length-take_of_le need orig hneed_le in
+                let hl1 : LendsBetween (record { old = orig; new = w2.borrow-index.new }) 0 need
+                            (record { old = w2.index.result.old; new = w2.borrow.new }) =
+                  rw (← w2.end-value) w2.index.ensures.value in
+                let (xlen1, xbytes1) =
+                  xor_ks_congr hl1.0 w2.xor_ks_slice-else-len-need.ensures.value in
+                let ctr1 = w2.wrapping_add-counter.result in
+                let ctr1_eq : ctr1 ≡ (ctr0 + 1) % 2 ^ 32 =
+                  omega only (w2.wrapping_add-counter.ensures.low_bits, w2.wrapping_add-counter.range) in
+                let hwrap =
+                  is_stream_xor_ks_wrap key nonce known.args.ks.old (take need orig) w2.borrow.new
+                    ctr0 cur ctr1 known.ranges.counter
+                    (omega only (len_tn, w.need.is, known.requires.0))
+                    ctr1_eq hks0 xlen1 xbytes1 in
+                let hl2 : LendsBetween
+                            (record { old = w2.borrow-index.new; new = w2.borrow-index-else-len-need.new })
+                            need len
+                            (record { old = w2.index-else-len-need.result.old; new = w2.borrow-2.new }) =
+                  rw (← w2.end-value-2) w2.index-else-len-need.ensures.value in
+                let (p2_eq, fin_eq) =
+                  lends_tail_after_prefix len_eq hneed_le hl1.1 (xlen1 ∙ len_tn) hl2 in
+                let (hpos_lt, hks_end, hrest_raw) = w2.stream_xor_aligned-else-len-need.ensures.value in
+                let hrest = stream_xor_congr refl p2_eq refl refl hrest_raw in
+                let s0 = stream_of_state key ctr0 nonce cur in
+                let s1 = stream_of_state key ctr1 nonce 0 in
+                let s2 = stream_of_state key known.args.counter.new nonce known.args.ks_pos.new in
+                let joined =
+                  is_stream_xor_append s0 s1 s2 (take need orig) w2.borrow.new
+                    (drop need orig) w2.borrow-2.new hwrap hrest in
+                let data_eq : known.args.data.new ≡ w2.borrow.new ++ w2.borrow-2.new =
+                  known.end-data ∙ w.data-is ∙ w2.data-is ∙ fin_eq in
+                ( hpos_lt
+                , hks_end
+                , stream_xor_congr refl (take-append-drop need orig) (sym data_eq) refl joined )
+          ]
+    ]

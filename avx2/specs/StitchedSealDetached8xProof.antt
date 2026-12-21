@@ -1,0 +1,764 @@
+-- End-to-end `RattleAssembly.Body.Implements` proof that the AVX2 stitched 8-block vertical
+-- ChaCha20 encrypt + radix-2^64 `mulx`/`adc` Poly1305 seal kernel
+-- (`stitched_seal_detached8x_body`) satisfies both RFC 8439 `IsChaCha20Xor` (writing mutable `out`
+-- from immutable `pt`) and canonical `poly1305_acc` (over `out.new`) on every buffer whose length
+-- is a multiple of 512 (including 0), with zero out-of-bounds accesses, zeroized stack/YMM
+-- secrets, and preserved callee-saved registers.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha20_avx2.specs.Kernel8x use double_round_8x_code, load_state_8x_code
+from Rattle.chacha20_avx2.specs.Kernel8xProof use
+    block_load_state_8x_at, ks_byte_lt, preserve_init_frame
+from Rattle.chacha20_avx2.specs.Poly16Lemmas use
+    block16_bytes, block64_bytes, block_load_u64_at, block_poly16_at,
+    block_stitched_double_round_at, has_vert_of_vec, take16_drop_eq, take64_drop_eq
+from Rattle.chacha20_avx2.specs.Round8xLemmas use FrameAreaAt, HasVert, block_double_round_8x_at
+from Rattle.chacha20_avx2.specs.RoundLemmas use step_pure
+from Rattle.chacha20_avx2.specs.Stitched8x use
+    canon_r64_code, poly16_code, stitched_double_round_8x_code
+from Rattle.chacha20_avx2.specs.Stitched8xProof use IsStitchedSeal8x
+from Rattle.chacha20_avx2.specs.StitchedOpen8x use restore_open_code, store_512_open_code
+from Rattle.chacha20_avx2.specs.StitchedOpen8xProof use
+    DetachedValid, EntryBoundsOpen, StitchOpenState, block_prologue_detached, block_store_512_open,
+    detached_arguments, detached_base_idx, detached_base_idx_ok, detached_call,
+    detached_finish_epilogue, detached_hf, detached_job, detached_poly_out,
+    detached_poly_out_valid, detached_state_of_dec, detached_wanted, detached_wanted_list,
+    preserve_scalar_frame_open
+from Rattle.chacha20_avx2.specs.StitchedSealDetached8x use
+    epilogue_seal_detached_code, lbld_canon, lbld_outer, lbld_pure_round, lbld_stitch_round,
+    lbld_tail_loop, lbld_tail_poly, stitched_seal_detached8x_body, stitched_seal_detached8x_code
+from Rattle.chacha20_spec.specs.ChaCha20 use Words, double_round, init_state, rounds
+from Rattle.chacha20_spec.specs.Poly1305 use
+    POLY1305_P, eval_r64, poly1305_acc, poly1305_acc_append, poly1305_acc_mod, poly1305_acc_single,
+    poly1305_step
+from RattleAssembly.Body use AreValid, Argument, Implements
+from RattleAssembly.Calls use Entry, Passed, found_in, word_at
+from RattleAssembly.Machine use Instruction
+from RattleAssembly.Mnemonics use
+    add, at, cmp, dec, imm, jae, jmp, jnz, label, mov, r10 as m_r10, r11 as m_r11, r9 as m_r9,
+    rax as m_rax, rsi as m_rsi, sub
+from RattleAssembly.Proofs.Filling use
+    IsFilled, get_or-tabulated, is_tabulated, length-tabulated, unfilled
+from RattleAssembly.Proofs.Running use Block, Contents, From, Job, begin, run
+from RattleAssembly.State use
+    Registers, r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rsi, rsp, set_general
+from native.Bits use bit_xor-lt-two-pow
+from native.List use drop, get_or, length, length-drop, length-take, take, take-add
+from native.Nat use mod-mod
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Shared instruction suffixes matching `stitched_seal_detached8x_code` definitionally
+
+abbrev tail_detached_after_poly_code : List Instruction
+tail_detached_after_poly_code =
+    [ add m_r11 (imm 16)
+    , dec m_r10
+    , jnz lbld_tail_loop
+    , label lbld_canon
+    ]
+    ++ canon_r64_code
+    ++ restore_open_code
+
+abbrev outer_detached_after_store_code : List Instruction
+outer_detached_after_store_code = jmp lbld_outer ∷ epilogue_seal_detached_code
+
+abbrev outer_detached_after_pure_code : List Instruction
+outer_detached_after_pure_code =
+    [ dec m_r10
+    , jnz lbld_pure_round
+    ]
+    ++ store_512_open_code
+    ++ outer_detached_after_store_code
+
+abbrev outer_detached_after_stitch_code : List Instruction
+outer_detached_after_stitch_code =
+    [ add m_r11 (imm 64)
+    , dec m_r10
+    , jnz lbld_stitch_round
+    , mov m_r10 (imm 2)
+    , label lbld_pure_round
+    ]
+    ++ double_round_8x_code
+    ++ outer_detached_after_pure_code
+
+abbrev outer_detached_after_load_code : List Instruction
+outer_detached_after_load_code =
+    [ mov m_r11 (at m_rsi 768)
+    , add m_r11 m_r9
+    , sub m_r11 (imm 512)
+    , mov m_r10 (imm 8)
+    , label lbld_stitch_round
+    ]
+    ++ stitched_double_round_8x_code
+    ++ outer_detached_after_stitch_code
+
+abbrev outer_detached_from_load_code : List Instruction
+outer_detached_from_load_code = load_state_8x_code ++ outer_detached_after_load_code
+
+abbrev outer_detached_entry_code : List Instruction
+outer_detached_entry_code =
+    [ label lbld_outer
+    , mov m_rax (at m_rsi 728)
+    , cmp m_r9 m_rax
+    , jae lbld_tail_poly
+    ]
+    ++ outer_detached_from_load_code
+
+abbrev chunk0_detached_dispatch_code : List Instruction
+chunk0_detached_dispatch_code =
+    [ mov m_rax (at m_rsi 728)
+    , cmp m_r9 m_rax
+    , jae lbld_canon
+    ]
+    ++ load_state_8x_code
+    ++ [ mov m_r10 (imm 10)
+       , jmp lbld_pure_round
+       ]
+    ++ outer_detached_entry_code
+
+-- ## 2. Proof module parameterized by the call arguments
+
+mod _ (key : List ℕ) (counter : ℕ) (nonce pt out poly : List ℕ) where
+  abbrev arguments : List Argument
+  arguments = detached_arguments key counter nonce pt out poly
+
+  abbrev pt_orig : ℕ → ℕ
+  pt_orig i = get_or pt i 0
+
+  abbrev out_orig : ℕ → ℕ
+  out_orig i = get_or out i 0
+
+  abbrev wanted : ℕ → ℕ
+  wanted = detached_wanted key counter nonce pt
+
+  abbrev wanted_list : List ℕ
+  wanted_list = detached_wanted_list key counter nonce pt
+
+  abbrev h0_in : ℕ
+  h0_in = get_or poly 0 0
+
+  abbrev h1_in : ℕ
+  h1_in = get_or poly 1 0
+
+  abbrev h2_in : ℕ
+  h2_in = get_or poly 2 0
+
+  abbrev r0_in : ℕ
+  r0_in = get_or poly 3 0
+
+  abbrev r1_in : ℕ
+  r1_in = get_or poly 4 0
+
+  abbrev s1_in : ℕ
+  s1_in = get_or poly 5 0
+
+  abbrev r_val : ℕ
+  r_val = r0_in + 2 ^ 64 * r1_in
+
+  abbrev acc0 : ℕ
+  acc0 = eval_r64 h0_in h1_in h2_in % POLY1305_P
+
+  abbrev poly_out : List ℕ
+  poly_out = detached_poly_out poly wanted_list
+
+  abbrev call : List Passed
+  call = detached_call key counter nonce pt out poly wanted_list
+
+  mod _ (entry : Entry)
+      (dv : DetachedValid key counter nonce pt out poly)
+      (bounds : EntryBoundsOpen pt out entry) where
+
+    abbrev this : Job
+    this = detached_job key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry
+
+    abbrev rsp0 : ℕ
+    rsp0 = entry.general rsp
+
+    abbrev poly_ptr : ℕ
+    poly_ptr = word_at entry 7
+
+    abbrev base_idx : ℕ
+    base_idx = detached_base_idx entry
+
+    abbrev hf : FrameAreaAt 5 this rsp0 base_idx
+    hf = detached_hf key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds
+
+    abbrev State : ℕ → ℕ → Registers → Contents → Type 0
+    State = StitchOpenState key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds
+
+    wanted_lt : (i : ℕ) → i < length pt → wanted i < 256
+    wanted_lt i hi = bit_xor-lt-two-pow 8 _ _ (dv.valid.1.1.1.0.1 i hi) (ks_byte_lt key counter nonce i)
+
+    acc_step16 : (pos : ℕ) (f : ℕ → ℕ)
+        → pos % 16 ≡ 0 → pos + 16 ≤ length pt
+        → IsFilled (length pt) out_orig wanted f
+        → poly1305_step r_val
+            (poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P)
+            (block16_bytes (λ k. f (pos + k)))
+          ≡ poly1305_acc r_val acc0 (take (pos + 16) wanted_list)
+    acc_step16 pos f h16 hfit hfill =
+        let hw_len : length wanted_list ≡ length pt = length-tabulated (length pt) wanted in
+        let blk_eq : block16_bytes (λ k. f (pos + k)) ≡ take 16 (drop pos wanted_list) =
+          take16_drop_eq wanted_list pos (λ k. f (pos + k)) (omega only (hw_len, hfit))
+            (λ k hk. hfill.below (pos + k) omega ∙ sym (get_or-tabulated (length pt) wanted (pos + k) omega)) in
+        let acc_mod : poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P
+                      ≡ poly1305_acc r_val acc0 (take pos wanted_list) =
+          poly1305_acc_mod r_val acc0 (take pos wanted_list) (mod-mod _ POLY1305_P) in
+        let take_len : length (take pos wanted_list) ≡ pos =
+          length-take pos wanted_list ∙ omega only (hw_len, hfit) in
+        let take_mod16 : length (take pos wanted_list) % 16 ≡ 0 =
+          ap (λ n. n % 16) take_len ∙ h16 in
+        let blk_len : length (take 16 (drop pos wanted_list)) ≡ 16 =
+          length-take 16 (drop pos wanted_list)
+          ∙ ap (λ d. min 16 d) (length-drop pos wanted_list)
+          ∙ omega only (hw_len, hfit) in
+        (λ t. poly1305_step r_val (acc_mod t) (blk_eq t))
+        ∙ sym (poly1305_acc_single r_val (poly1305_acc r_val acc0 (take pos wanted_list))
+                 (take 16 (drop pos wanted_list)) (omega only blk_len) (omega only blk_len))
+        ∙ sym (poly1305_acc_append r_val acc0 (take pos wanted_list) (take 16 (drop pos wanted_list)) take_mod16)
+        ∙ ap (poly1305_acc r_val acc0) (sym (take-add pos 16 wanted_list))
+
+    acc_step64 : (i pos : ℕ) (f : ℕ → ℕ)
+        → pos % 16 ≡ 0 → pos + 64 ≤ i → i ≤ length pt
+        → IsFilled i out_orig wanted f
+        → poly1305_acc r_val
+            (poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P)
+            (block64_bytes (λ k. f (pos + k)))
+          ≡ poly1305_acc r_val acc0 (take (pos + 64) wanted_list)
+    acc_step64 i pos f h16 hfit hle hfill =
+        let hw_len : length wanted_list ≡ length pt = length-tabulated (length pt) wanted in
+        let blk_eq : block64_bytes (λ k. f (pos + k)) ≡ take 64 (drop pos wanted_list) =
+          take64_drop_eq wanted_list pos (λ k. f (pos + k)) (omega only (hw_len, hfit, hle))
+            (λ k hk. hfill.below (pos + k) omega ∙ sym (get_or-tabulated (length pt) wanted (pos + k) omega)) in
+        let acc_mod : poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P
+                      ≡ poly1305_acc r_val acc0 (take pos wanted_list) =
+          poly1305_acc_mod r_val acc0 (take pos wanted_list) (mod-mod _ POLY1305_P) in
+        let take_len : length (take pos wanted_list) ≡ pos =
+          length-take pos wanted_list ∙ omega only (hw_len, hfit, hle) in
+        let take_mod16 : length (take pos wanted_list) % 16 ≡ 0 =
+          ap (λ n. n % 16) take_len ∙ h16 in
+        (λ t. poly1305_acc r_val (acc_mod t) (blk_eq t))
+        ∙ sym (poly1305_acc_append r_val acc0 (take pos wanted_list) (take 64 (drop pos wanted_list)) take_mod16)
+        ∙ ap (poly1305_acc r_val acc0) (sym (take-add pos 64 wanted_list))
+
+    tail_step_ok : (left pos : ℕ) (s : Registers) (c : Contents)
+        → State (length pt) pos s c
+        → s.general r11 ≡ entry.general r9 + pos
+        → s.general r10 ≡ suc left
+        → pos + 16 ≤ length pt
+        → pos % 16 ≡ 0
+        → ((s_add : Registers)
+            → State (length pt) (pos + 16) s_add c
+            → s_add.general r11 ≡ entry.general r9 + (pos + 16)
+            → s_add.general r10 ≡ suc left
+            → Block this
+                (dec m_r10 ∷ jnz lbld_tail_loop ∷ label lbld_canon ∷ (canon_r64_code ++ restore_open_code))
+                s_add c)
+        → From this lbld_tail_loop s c
+    unfolding block16_bytes
+    tail_step_ok left pos s c now hr11 hr10 hfit h16 cont =
+        let b_ok = detached_base_idx_ok key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds in
+        let hlen_eq = dv.hlen_eq in
+        run (
+          block_poly16_at 5 3 true this rsp0 base_idx (entry.general r9) (length out) pos 0 r0_in r1_in
+            (poly1305_acc r_val acc0 (take pos wanted_list))
+            tail_detached_after_poly_code s c
+            hf (omega only b_ok.1) refl bounds.r9_fit now.rsi_eq hr11 (omega only (hfit, hlen_eq))
+            (λ k hk.
+              let eq_i : pos + 0 + k ≡ pos + k = omega in
+              rw (now.filled.below (pos + 0 + k) omega, eq_i) (wanted_lt (pos + k) omega))
+            now.scal_ok.key_s now.acc_ok
+            (λ s1 hacc1 _ hrsi1 _ hr9_1 hr10_1 hr11_1 hrsp1.
+              let s_add = step_pure [ add m_r11 (imm 16) ] s1 in
+              let hr11_next : s_add.general r11 ≡ entry.general r9 + (pos + 16) =
+                rw (hr11_1 ∙ hr11) (omega only (hfit, hlen_eq, bounds.r9_fit)) in
+              let hr10_1' : s_add.general r10 ≡ suc left = hr10_1 ∙ hr10 in
+              let eq_blk : block16_bytes (λ k. c 3 (pos + 0 + k)) ≡ block16_bytes (λ k. c 3 (pos + k)) =
+                let ptk = λ (k : ℕ).
+                      let e : pos + 0 + k ≡ pos + k = omega in
+                      ap (c 3) e in
+                λ t. [ ptk 0 t, ptk 1 t, ptk 2 t, ptk 3 t, ptk 4 t, ptk 5 t, ptk 6 t, ptk 7 t,
+                       ptk 8 t, ptk 9 t, ptk 10 t, ptk 11 t, ptk 12 t, ptk 13 t, ptk 14 t, ptk 15 t ] in
+              let acc_next_eq :
+                    poly1305_step r_val
+                      (poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P)
+                      (block16_bytes (λ k. c 3 (pos + 0 + k)))
+                    ≡ poly1305_acc r_val acc0 (take (pos + 16) wanted_list) =
+                ap (poly1305_step r_val (poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P)) eq_blk
+                ∙ acc_step16 pos (c 3) h16 hfit now.filled in
+              let now1 : State (length pt) (pos + 16) s_add c = record {
+                rsp_eq   = hrsp1 ∙ now.rsp_eq;
+                rsi_eq   = hrsi1 ∙ now.rsi_eq;
+                r9_eq    = hr9_1 ∙ now.r9_eq;
+                frame_ok = now.frame_ok;
+                scal_ok  = now.scal_ok;
+                ct_ro    = now.ct_ro;
+                poly_ro  = now.poly_ro;
+                filled   = now.filled;
+                acc_ok   = record {
+                  h0_lt  = hacc1.h0_lt;
+                  h1_lt  = hacc1.h1_lt;
+                  h2_le  = hacc1.h2_le;
+                  acc_eq = hacc1.acc_eq ∙ ap (λ a. a % POLY1305_P) acc_next_eq;
+                };
+              } in
+              cont s_add now1 hr11_next hr10_1'))
+
+    by_tail_loop : (left pos : ℕ) (s : Registers) (c : Contents)
+        → left < 64
+        → State (length pt) pos s c
+        → s.general r11 ≡ entry.general r9 + pos
+        → s.general r10 ≡ suc left
+        → pos + 16 * suc left ≡ length pt
+        → pos % 16 ≡ 0
+        → From this lbld_tail_loop s c
+    by_tail_loop zero pos s c _ now hr11 hr10 hpos h16 =
+        tail_step_ok zero pos s c now hr11 hr10 (omega only hpos) h16 (λ s_add now1 _ hr10_1.
+          let eq_p : pos + 16 ≡ length pt = omega only hpos in
+          let s_dec = step_pure [ dec m_r10 ] s_add in
+          let cast_p : (a b : ℕ) → a ≡ b → State (length pt) a s_dec c → State (length pt) b s_dec c =
+            λ a b e x. rw (← e) x in
+          ( λ taken. absurd (grind_qf only (taken, hr10_1))
+          , λ _. run (detached_finish_epilogue key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds
+                        (length-tabulated (length pt) wanted) s_dec c
+                        (cast_p (pos + 16) (length pt) eq_p
+                           (detached_state_of_dec key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds _ _ _ _ now1))) ))
+    by_tail_loop (suc rem') pos s c hleft now hr11 hr10 hpos h16 =
+        tail_step_ok (suc rem') pos s c now hr11 hr10 (omega only hpos) h16 (λ s_add now1 hr11_next hr10_1.
+          let s_dec = step_pure [ dec m_r10 ] s_add in
+          let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
+          ( λ _. by_tail_loop rem' (pos + 16) s_dec c (omega only hleft)
+                   (detached_state_of_dec key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds _ _ _ _ now1)
+                   hr11_next hr_s (omega only hpos) (omega only h16)
+          , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
+
+    pure_round_step : (left i : ℕ) (ws : ℕ → Words) (s : Registers) (c : Contents)
+        → State i i s c
+        → s.general r10 ≡ suc left
+        → HasVert s ws
+        → ((s1 : Registers) (c1 : Contents)
+            → State i i s1 c1
+            → s1.general r10 ≡ suc left
+            → HasVert s1 (λ k. double_round (ws k))
+            → Block this
+                (dec m_r10 ∷ jnz lbld_pure_round ∷ (store_512_open_code ++ outer_detached_after_store_code))
+                s1 c1)
+        → From this lbld_pure_round s c
+    pure_round_step left i ws s c now hr10 hv cont =
+        run (
+          block_double_round_8x_at 5 this rsp0 base_idx outer_detached_after_pure_code s c ws
+            hf now.rsi_eq now.frame_ok.m16 now.frame_ok.m8 hv
+            (λ s1 c1 hv1 hg1 _ hca1 hfs1 hsc1.
+              let hr10_1 : s1.general r10 ≡ suc left = ap (λ g. g r10) hg1 ∙ hr10 in
+              let now1 : State i i s1 c1 = record {
+                rsp_eq   = ap (λ g. g rsp) hg1 ∙ now.rsp_eq;
+                rsi_eq   = ap (λ g. g rsi) hg1 ∙ now.rsi_eq;
+                r9_eq    = ap (λ g. g r9) hg1 ∙ now.r9_eq;
+                frame_ok = preserve_init_frame base_idx (c 5) (c1 5) key nonce (counter + i / 64) hfs1 now.frame_ok;
+                scal_ok  = preserve_scalar_frame_open base_idx (c 5) (c1 5) entry (length pt) poly_ptr r0_in r1_in hsc1 now.scal_ok;
+                ct_ro    = hca1 2 omega ∙ now.ct_ro;
+                poly_ro  = λ k h3 h6. ap (λ f. f k) (hca1 4 omega) ∙ now.poly_ro k h3 h6;
+                filled   = rw (hca1 3 omega) now.filled;
+                acc_ok   = record {
+                  h0_lt  = rw (ap (λ g. g r8) hg1) now.acc_ok.h0_lt;
+                  h1_lt  = rw (ap (λ g. g rbx) hg1) now.acc_ok.h1_lt;
+                  h2_le  = rw (ap (λ g. g rbp) hg1) now.acc_ok.h2_le;
+                  acc_eq = rw (ap (λ g. g r8) hg1, ap (λ g. g rbx) hg1, ap (λ g. g rbp) hg1) now.acc_ok.acc_eq;
+                };
+              } in
+              cont s1 c1 now1 hr10_1 hv1))
+
+    by_pure_rounds : (left i : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
+        → left < 64
+        → i % 512 ≡ 0 → i + 512 ≤ length pt
+        → State i i s c
+        → s.general r10 ≡ suc left
+        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+        → ((k : ℕ) → k < 8 → rounds (suc left) (ws k) ≡ rounds 10 (ws0 k))
+        → HasVert s ws
+        → ((s' : Registers) (c' : Contents)
+            → State i i s' c'
+            → HasVert s' (λ k. rounds 10 (ws0 k))
+            → Block this (store_512_open_code ++ outer_detached_after_store_code) s' c')
+        → From this lbld_pure_round s c
+    by_pure_rounds zero i ws0 ws s c _ _ _ now hr10 _ hdone hv cont =
+        pure_round_step zero i ws s c now hr10 hv (λ s1 c1 now1 hr10_1 hv1.
+          let s_dec = step_pure [ dec m_r10 ] s1 in
+          let hv_fin : HasVert s_dec (λ k. rounds 10 (ws0 k)) = record {
+            v0  = λ k hk. hv1.v0 k hk ∙ ap (λ w. w.w0) (hdone k hk);
+            v1  = λ k hk. hv1.v1 k hk ∙ ap (λ w. w.w1) (hdone k hk);
+            v2  = λ k hk. hv1.v2 k hk ∙ ap (λ w. w.w2) (hdone k hk);
+            v3  = λ k hk. hv1.v3 k hk ∙ ap (λ w. w.w3) (hdone k hk);
+            v4  = λ k hk. hv1.v4 k hk ∙ ap (λ w. w.w4) (hdone k hk);
+            v5  = λ k hk. hv1.v5 k hk ∙ ap (λ w. w.w5) (hdone k hk);
+            v6  = λ k hk. hv1.v6 k hk ∙ ap (λ w. w.w6) (hdone k hk);
+            v7  = λ k hk. hv1.v7 k hk ∙ ap (λ w. w.w7) (hdone k hk);
+            v8  = λ k hk. hv1.v8 k hk ∙ ap (λ w. w.w8) (hdone k hk);
+            v9  = λ k hk. hv1.v9 k hk ∙ ap (λ w. w.w9) (hdone k hk);
+            v10 = λ k hk. hv1.v10 k hk ∙ ap (λ w. w.w10) (hdone k hk);
+            v11 = λ k hk. hv1.v11 k hk ∙ ap (λ w. w.w11) (hdone k hk);
+            v12 = λ k hk. hv1.v12 k hk ∙ ap (λ w. w.w12) (hdone k hk);
+            v13 = λ k hk. hv1.v13 k hk ∙ ap (λ w. w.w13) (hdone k hk);
+            v14 = λ k hk. hv1.v14 k hk ∙ ap (λ w. w.w14) (hdone k hk);
+            v15 = λ k hk. hv1.v15 k hk ∙ ap (λ w. w.w15) (hdone k hk);
+            b8 = hv1.b8; b9 = hv1.b9;
+          } in
+          ( λ taken. absurd (grind_qf only (taken, hr10_1))
+          , λ _. cont s_dec c1
+                   (detached_state_of_dec key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds _ _ _ _ now1)
+                   hv_fin ))
+    by_pure_rounds (suc rem') i ws0 ws s c hleft h512 hfit now hr10 hws0 hdone hv cont =
+        pure_round_step (suc rem') i ws s c now hr10 hv (λ s1 c1 now1 hr10_1 hv1.
+          let s_dec = step_pure [ dec m_r10 ] s1 in
+          let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
+          ( λ _. by_pure_rounds rem' i ws0 (λ k. double_round (ws k)) s_dec c1 (omega only hleft) h512 hfit
+                   (detached_state_of_dec key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds _ _ _ _ now1)
+                   hr_s hws0 hdone (has_vert_of_vec s1 s_dec _ refl hv1) cont
+          , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
+
+    stitch_round_step : (left i pos : ℕ) (ws : ℕ → Words) (s : Registers) (c : Contents)
+        → i + 512 ≤ length pt
+        → pos % 16 ≡ 0 → pos + 64 ≤ i
+        → State i pos s c
+        → s.general r11 ≡ entry.general r9 + pos
+        → s.general r10 ≡ suc left
+        → HasVert s ws
+        → ((s_add : Registers) (c1 : Contents)
+            → State i (pos + 64) s_add c1
+            → s_add.general r11 ≡ entry.general r9 + (pos + 64)
+            → s_add.general r10 ≡ suc left
+            → HasVert s_add (λ k. double_round (ws k))
+            → Block this
+                (dec m_r10 ∷ jnz lbld_stitch_round ∷ mov m_r10 (imm 2) ∷ label lbld_pure_round
+                 ∷ double_round_8x_code ++ outer_detached_after_pure_code)
+                s_add c1)
+        → From this lbld_stitch_round s c
+    stitch_round_step left i pos ws s c hfit h16 hpos64 now hr11 hr10 hv cont =
+        let b_ok = detached_base_idx_ok key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds in
+        let hlen_eq = dv.hlen_eq in
+        run (
+          block_stitched_double_round_at 5 3 true this rsp0 base_idx (entry.general r9) (length out) pos r0_in r1_in
+            (poly1305_acc r_val acc0 (take pos wanted_list))
+            outer_detached_after_stitch_code s c ws
+            omega hf (omega only b_ok.1) refl bounds.r9_fit now.rsi_eq hr11 (omega only (hfit, hpos64, hlen_eq))
+            (λ k hk. rw (now.filled.below (pos + k) omega) (wanted_lt (pos + k) omega))
+            now.frame_ok.m16 now.frame_ok.m8 now.scal_ok.key_s hv now.acc_ok
+            (λ s1 c1 hv1 hacc1 hrsi1 _ hr9_1 hr10_1 hr11_1 hrsp1 hca1 hfs1 hsc1.
+              let s_add = step_pure [ add m_r11 (imm 64) ] s1 in
+              let hr11_next : s_add.general r11 ≡ entry.general r9 + (pos + 64) =
+                rw (hr11_1 ∙ hr11) (omega only (hfit, hpos64, hlen_eq, bounds.r9_fit)) in
+              let hr10_1' : s_add.general r10 ≡ suc left = hr10_1 ∙ hr10 in
+              let acc_next_eq :
+                    poly1305_acc r_val
+                      (poly1305_acc r_val acc0 (take pos wanted_list) % POLY1305_P)
+                      (block64_bytes (λ k. c 3 (pos + k)))
+                    ≡ poly1305_acc r_val acc0 (take (pos + 64) wanted_list) =
+                acc_step64 i pos (c 3) h16 hpos64 omega now.filled in
+              let now1 : State i (pos + 64) s_add c1 = record {
+                rsp_eq   = hrsp1 ∙ now.rsp_eq;
+                rsi_eq   = hrsi1 ∙ now.rsi_eq;
+                r9_eq    = hr9_1 ∙ now.r9_eq;
+                frame_ok = preserve_init_frame base_idx (c 5) (c1 5) key nonce (counter + i / 64) hfs1 now.frame_ok;
+                scal_ok  = preserve_scalar_frame_open base_idx (c 5) (c1 5) entry (length pt) poly_ptr r0_in r1_in hsc1 now.scal_ok;
+                ct_ro    = hca1 2 omega ∙ now.ct_ro;
+                poly_ro  = λ k h3 h6. ap (λ f. f k) (hca1 4 omega) ∙ now.poly_ro k h3 h6;
+                filled   = rw (hca1 3 omega) now.filled;
+                acc_ok   = record {
+                  h0_lt  = hacc1.h0_lt;
+                  h1_lt  = hacc1.h1_lt;
+                  h2_le  = hacc1.h2_le;
+                  acc_eq = hacc1.acc_eq ∙ ap (λ a. a % POLY1305_P) acc_next_eq;
+                };
+              } in
+              cont s_add c1 now1 hr11_next hr10_1' (has_vert_of_vec s1 s_add _ refl hv1)))
+
+    by_stitch_then_store : (left i pos : ℕ) (ws0 ws : ℕ → Words) (s : Registers) (c : Contents)
+        → left < 64
+        → i % 512 ≡ 0 → i + 512 ≤ length pt
+        → pos % 16 ≡ 0 → pos + 64 * suc left ≡ i
+        → State i pos s c
+        → s.general r11 ≡ entry.general r9 + pos
+        → s.general r10 ≡ suc left
+        → ((k : ℕ) → k < 8 → ws0 k ≡ init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce)
+        → ((k : ℕ) → k < 8 → rounds (suc (suc (suc left))) (ws k) ≡ rounds 10 (ws0 k))
+        → HasVert s ws
+        → ((s' : Registers) (c' : Contents)
+            → State (i + 512) i s' c'
+            → From this lbld_outer s' c')
+        → From this lbld_stitch_round s c
+    by_stitch_then_store zero i pos ws0 ws s c _ h512 hfit h16 hpos now hr11 hr10 hws0 hdone hv cont =
+        stitch_round_step zero i pos ws s c hfit h16 (omega only hpos) now hr11 hr10 hv
+          (λ s_add c1 now1 _ hr10_1 hv1.
+            let eq_i : pos + 64 ≡ i = omega only hpos in
+            let s_dec = step_pure [ dec m_r10 ] s_add in
+            ( λ taken. absurd (grind_qf only (taken, hr10_1))
+            , λ _.
+                let s_r10 = step_pure [ mov m_r10 (imm 2) ] s_dec in
+                let now_r10 : State i (pos + 64) s_r10 c1 = record {
+                  rsp_eq   = now1.rsp_eq;
+                  rsi_eq   = now1.rsi_eq;
+                  r9_eq    = now1.r9_eq;
+                  frame_ok = now1.frame_ok;
+                  scal_ok  = now1.scal_ok;
+                  ct_ro    = now1.ct_ro;
+                  poly_ro  = now1.poly_ro;
+                  filled   = now1.filled;
+                  acc_ok   = record {
+                    h0_lt  = now1.acc_ok.h0_lt;
+                    h1_lt  = now1.acc_ok.h1_lt;
+                    h2_le  = now1.acc_ok.h2_le;
+                    acc_eq = now1.acc_ok.acc_eq;
+                  };
+                } in
+                let cast_p : (a b : ℕ) → a ≡ b → State i a s_r10 c1 → State i b s_r10 c1 =
+                  λ a b e x. rw (← e) x in
+                let now_p : State i i s_r10 c1 = cast_p (pos + 64) i eq_i now_r10 in
+                by_pure_rounds 1 i ws0 (λ k. double_round (ws k)) s_r10 c1 omega h512 hfit now_p
+                  refl hws0 hdone (has_vert_of_vec s_add s_r10 _ refl hv1)
+                  (λ s_e c_e now_e hv_e.
+                    block_store_512_open key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds
+                      i i outer_detached_after_store_code s_e c_e ws0
+                      (λ k. rounds 10 (ws0 k)) h512 hfit now_e hws0 (λ _ _. refl) hv_e cont) ))
+    by_stitch_then_store (suc rem') i pos ws0 ws s c hleft h512 hfit h16 hpos now hr11 hr10 hws0 hdone hv cont =
+        stitch_round_step (suc rem') i pos ws s c hfit h16 (omega only hpos) now hr11 hr10 hv
+          (λ s_add c1 now1 hr11_next hr10_1 hv1.
+            let s_dec = step_pure [ dec m_r10 ] s_add in
+            let hr_s : s_dec.general r10 ≡ suc rem' = rw hr10_1 (omega only hleft) in
+            ( λ _. by_stitch_then_store rem' i (pos + 64) ws0 (λ k. double_round (ws k)) s_dec c1
+                     (omega only hleft) h512 hfit (omega only h16) (omega only hpos)
+                     (detached_state_of_dec key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds _ _ _ _ now1)
+                     hr11_next hr_s hws0 hdone
+                     (has_vert_of_vec s_add s_dec _ refl hv1) cont
+            , λ not_taken. absurd (grind_qf only (not_taken, hr10_1, hleft)) ))
+
+    by_outer : (fuel i : ℕ) (s : Registers) (c : Contents)
+        → length pt - i < fuel
+        → 512 ≤ i → i % 512 ≡ 0 → i ≤ length pt
+        → State i (i - 512) s c
+        → From this lbld_outer s c
+    by_outer zero _ _ _ hfuel _ _ _ _ = absurd omega
+    by_outer (suc left) i s c hfuel h512_lo h512 hle now =
+        let b_ok = detached_base_idx_ok key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds in
+        let aligned = dv.aligned in
+        let hlen_eq = dv.hlen_eq in
+        run (
+          block_load_u64_at 5 this rsp0 base_idx 91 rax (length pt)
+            (cmp m_r9 m_rax ∷ jae lbld_tail_poly ∷ outer_detached_from_load_code) s c
+            hf (omega only b_ok.1) now.rsi_eq now.scal_ok.len_s (
+            let s_cmp = step_pure [ cmp m_r9 m_rax ] (set_general rax (length pt) s) in
+            let now_cmp : State i (i - 512) s_cmp c = record {
+              rsp_eq   = now.rsp_eq;
+              rsi_eq   = now.rsi_eq;
+              r9_eq    = now.r9_eq;
+              frame_ok = now.frame_ok;
+              scal_ok  = now.scal_ok;
+              ct_ro    = now.ct_ro;
+              poly_ro  = now.poly_ro;
+              filled   = now.filled;
+              acc_ok   = record {
+                h0_lt  = now.acc_ok.h0_lt;
+                h1_lt  = now.acc_ok.h1_lt;
+                h2_le  = now.acc_ok.h2_le;
+                acc_eq = now.acc_ok.acc_eq;
+              };
+            } in
+            ( λ is_done.
+                let eq_len : i ≡ length pt = grind_qf only (is_done, now.r9_eq, hle) in
+                let nonempty_len : 512 ≤ length pt = omega only (h512_lo, eq_len) in
+                let cast_len : (a b : ℕ) → a ≡ b → State a (a - 512) s_cmp c → State b (b - 512) s_cmp c =
+                  λ a b e x. rw (← e) x in
+                let now_len : State (length pt) (length pt - 512) s_cmp c =
+                  cast_len i (length pt) eq_len now_cmp in
+                run (
+                  block_load_u64_at 5 this rsp0 base_idx 96 r11 (entry.general r9)
+                    (add m_r11 m_r9 ∷ sub m_r11 (imm 512) ∷ mov m_r10 (imm 32)
+                     ∷ label lbld_tail_loop ∷ poly16_code 0 ++ tail_detached_after_poly_code)
+                    s_cmp c hf (omega only b_ok.1) now_len.rsi_eq now_len.scal_ok.out_s (
+                    let s_t0 = step_pure [ add m_r11 m_r9, sub m_r11 (imm 512), mov m_r10 (imm 32) ]
+                                 (set_general r11 (entry.general r9) s_cmp) in
+                    let hr11_t : s_t0.general r11 ≡ entry.general r9 + (length pt - 512) =
+                      rw now_len.r9_eq (omega only (nonempty_len, hlen_eq, bounds.r9_fit)) in
+                    let now_t0 : State (length pt) (length pt - 512) s_t0 c = record {
+                      rsp_eq   = now_len.rsp_eq;
+                      rsi_eq   = now_len.rsi_eq;
+                      r9_eq    = now_len.r9_eq;
+                      frame_ok = now_len.frame_ok;
+                      scal_ok  = now_len.scal_ok;
+                      ct_ro    = now_len.ct_ro;
+                      poly_ro  = now_len.poly_ro;
+                      filled   = now_len.filled;
+                      acc_ok   = record {
+                        h0_lt  = now_len.acc_ok.h0_lt;
+                        h1_lt  = now_len.acc_ok.h1_lt;
+                        h2_le  = now_len.acc_ok.h2_le;
+                        acc_eq = now_len.acc_ok.acc_eq;
+                      };
+                    } in
+                    by_tail_loop 31 (length pt - 512) s_t0 c omega now_t0 hr11_t refl
+                      (omega only nonempty_len) (omega only (nonempty_len, aligned)) ))
+            , λ has_more.
+                let fit : i + 512 ≤ length pt =
+                  grind_qf only (has_more, now.r9_eq, aligned, h512) in
+                block_load_state_8x_at 5 this rsp0 base_idx counter i key nonce outer_detached_after_load_code s_cmp c
+                  hf dv.valid.0.0 dv.valid.0.1 dv.valid.1.1.0.0 dv.valid.1.1.0.1 now_cmp.rsi_eq now_cmp.frame_ok
+                  (λ s_ld hg_ld hv_ld.
+                    block_load_u64_at 5 this rsp0 base_idx 96 r11 (entry.general r9)
+                      (add m_r11 m_r9 ∷ sub m_r11 (imm 512) ∷ mov m_r10 (imm 8)
+                       ∷ label lbld_stitch_round ∷ stitched_double_round_8x_code ++ outer_detached_after_stitch_code)
+                      s_ld c hf (omega only b_ok.1) (ap (λ g. g rsi) hg_ld ∙ now.rsi_eq) now.scal_ok.out_s (
+                      let s_st0 = step_pure [ add m_r11 m_r9, sub m_r11 (imm 512), mov m_r10 (imm 8) ]
+                                    (set_general r11 (entry.general r9) s_ld) in
+                      let hr11_st : s_st0.general r11 ≡ entry.general r9 + (i - 512) =
+                        rw (ap (λ g. g r9) hg_ld, now.r9_eq) (omega only (h512_lo, hle, hlen_eq, bounds.r9_fit)) in
+                      let ws0 = λ (k : ℕ). init_state key ((counter + i / 64 + k) % 2 ^ 32) nonce in
+                      let now_st0 : State i (i - 512) s_st0 c = record {
+                        rsp_eq   = ap (λ g. g rsp) hg_ld ∙ now.rsp_eq;
+                        rsi_eq   = ap (λ g. g rsi) hg_ld ∙ now.rsi_eq;
+                        r9_eq    = ap (λ g. g r9) hg_ld ∙ now.r9_eq;
+                        frame_ok = now.frame_ok;
+                        scal_ok  = now.scal_ok;
+                        ct_ro    = now.ct_ro;
+                        poly_ro  = now.poly_ro;
+                        filled   = now.filled;
+                        acc_ok   = record {
+                          h0_lt  = rw (ap (λ g. g r8) hg_ld) now.acc_ok.h0_lt;
+                          h1_lt  = rw (ap (λ g. g rbx) hg_ld) now.acc_ok.h1_lt;
+                          h2_le  = rw (ap (λ g. g rbp) hg_ld) now.acc_ok.h2_le;
+                          acc_eq = rw (ap (λ g. g r8) hg_ld, ap (λ g. g rbx) hg_ld, ap (λ g. g rbp) hg_ld) now.acc_ok.acc_eq;
+                        };
+                      } in
+                      by_stitch_then_store 7 i (i - 512) ws0 ws0 s_st0 c omega h512 fit
+                        (omega only (h512_lo, h512)) (omega only h512_lo)
+                        now_st0 hr11_st refl (λ _ _. refl) (λ _ _. refl)
+                        (has_vert_of_vec s_ld s_st0 _ refl hv_ld)
+                        (λ s_o c_o now_o.
+                          let eq_sub : i + 512 - 512 ≡ i = omega in
+                          by_outer left (i + 512) s_o c_o omega omega omega fit
+                            (rw eq_sub now_o)))) )))
+
+    chunk0_dispatch_ok : (s_enter : Registers) (c_enter : Contents)
+        → State 0 0 s_enter c_enter
+        → Block this chunk0_detached_dispatch_code s_enter c_enter
+    chunk0_dispatch_ok s_enter c_enter now0 =
+        let b_ok = detached_base_idx_ok key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds in
+        let aligned = dv.aligned in
+        block_load_u64_at 5 this rsp0 base_idx 91 rax (length pt)
+          (cmp m_r9 m_rax ∷ jae lbld_canon ∷ load_state_8x_code
+           ++ [ mov m_r10 (imm 10), jmp lbld_pure_round ] ++ outer_detached_entry_code)
+          s_enter c_enter hf (omega only b_ok.1) now0.rsi_eq now0.scal_ok.len_s (
+          let s_cmp0 = step_pure [ cmp m_r9 m_rax ] (set_general rax (length pt) s_enter) in
+          let now_cmp0 : State 0 0 s_cmp0 c_enter = record {
+            rsp_eq   = now0.rsp_eq;
+            rsi_eq   = now0.rsi_eq;
+            r9_eq    = now0.r9_eq;
+            frame_ok = now0.frame_ok;
+            scal_ok  = now0.scal_ok;
+            ct_ro    = now0.ct_ro;
+            poly_ro  = now0.poly_ro;
+            filled   = now0.filled;
+            acc_ok   = record {
+              h0_lt  = now0.acc_ok.h0_lt;
+              h1_lt  = now0.acc_ok.h1_lt;
+              h2_le  = now0.acc_ok.h2_le;
+              acc_eq = now0.acc_ok.acc_eq;
+            };
+          } in
+          ( λ is_empty.
+              let eq0 : 0 ≡ length pt = grind_qf only (is_empty, now0.r9_eq) in
+              let cast0 : (a b : ℕ) → a ≡ b → State a a s_cmp0 c_enter → State b b s_cmp0 c_enter =
+                λ a b e x. rw (← e) x in
+              run (detached_finish_epilogue key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds
+                     (length-tabulated (length pt) wanted) s_cmp0 c_enter
+                     (cast0 0 (length pt) eq0 now_cmp0))
+          , λ has_chunk0.
+              let fit0 : 512 ≤ length pt = grind_qf only (has_chunk0, now0.r9_eq, aligned) in
+              block_load_state_8x_at 5 this rsp0 base_idx counter 0 key nonce
+                ([ mov m_r10 (imm 10), jmp lbld_pure_round ] ++ outer_detached_entry_code)
+                s_cmp0 c_enter hf dv.valid.0.0 dv.valid.0.1 dv.valid.1.1.0.0 dv.valid.1.1.0.1 now_cmp0.rsi_eq now_cmp0.frame_ok
+                (λ s_ld0 hg_ld0 hv_ld0.
+                  let s_r10 = step_pure [ mov m_r10 (imm 10) ] s_ld0 in
+                  let ws0 = λ (k : ℕ). init_state key ((counter + 0 / 64 + k) % 2 ^ 32) nonce in
+                  let now_r0 : State 0 0 s_r10 c_enter = record {
+                    rsp_eq   = ap (λ g. g rsp) hg_ld0 ∙ now0.rsp_eq;
+                    rsi_eq   = ap (λ g. g rsi) hg_ld0 ∙ now0.rsi_eq;
+                    r9_eq    = ap (λ g. g r9) hg_ld0 ∙ now0.r9_eq;
+                    frame_ok = now0.frame_ok;
+                    scal_ok  = now0.scal_ok;
+                    ct_ro    = now0.ct_ro;
+                    poly_ro  = now0.poly_ro;
+                    filled   = now0.filled;
+                    acc_ok   = record {
+                      h0_lt  = rw (ap (λ g. g r8) hg_ld0) now0.acc_ok.h0_lt;
+                      h1_lt  = rw (ap (λ g. g rbx) hg_ld0) now0.acc_ok.h1_lt;
+                      h2_le  = rw (ap (λ g. g rbp) hg_ld0) now0.acc_ok.h2_le;
+                      acc_eq = rw (ap (λ g. g r8) hg_ld0, ap (λ g. g rbx) hg_ld0, ap (λ g. g rbp) hg_ld0) now0.acc_ok.acc_eq;
+                    };
+                  } in
+                  by_pure_rounds 9 0 ws0 ws0 s_r10 c_enter omega refl (omega only fit0)
+                    now_r0 refl (λ _ _. refl) (λ _ _. refl)
+                    (has_vert_of_vec s_ld0 s_r10 _ refl hv_ld0)
+                    (λ s_e0 c_e0 now_e0 hv_e0.
+                      block_store_512_open key counter nonce pt out poly wanted_list stitched_seal_detached8x_code entry dv bounds
+                        0 0 outer_detached_after_store_code s_e0 c_e0 ws0
+                        (λ k. rounds 10 (ws0 k)) refl (omega only fit0) now_e0
+                        (λ _ _. refl) (λ _ _. refl) hv_e0
+                        (λ s_o0 c_o0 now_o0.
+                          by_outer (suc (length pt)) 512 s_o0 c_o0 omega omega refl fit0 now_o0))) ))
+
+  pub implements_stitched_seal_detached8x :
+      AreValid arguments
+      → length pt % 512 ≡ 0
+      → length out ≡ length pt
+      → h2_in ≤ 4
+      → r0_in < 2 ^ 60
+      → r1_in < 2 ^ 60
+      → r1_in % 4 ≡ 0
+      → s1_in ≡ r1_in + r1_in / 4
+      → Implements stitched_seal_detached8x_body arguments none
+          λ _ left. IsStitchedSeal8x key counter nonce pt poly left.0 left.1.0
+  implements_stitched_seal_detached8x valid aligned hlen_eq hh2_le hr0_lt hr1_lt hr1_mod4 hs1_eq =
+      let dv : DetachedValid key counter nonce pt out poly = record {
+        valid = valid; aligned = aligned; hlen_eq = hlen_eq; hh2_le = hh2_le;
+        hr0_lt = hr0_lt; hr1_lt = hr1_lt; hr1_mod4 = hr1_mod4; hs1_eq = hs1_eq;
+      } in
+      record {
+        result = tt;
+        left = (wanted_list, (poly_out, tt));
+        is_valid =
+            ( tt
+            , ( ( length-tabulated (length pt) wanted ∙ sym hlen_eq
+                , λ i hi.
+                    let hi_pt : i < length pt = omega only (hi, hlen_eq) in
+                    rw (get_or-tabulated (length pt) wanted i hi_pt)
+                      (bit_xor-lt-two-pow 8 _ _ (valid.1.1.1.0.1 i hi_pt) (ks_byte_lt key counter nonce i)) )
+              , ( (refl, detached_poly_out_valid poly wanted_list hr0_lt hr1_lt hs1_eq), tt ) ) );
+        is_allowed = ( (length-tabulated _ _, get_or-tabulated _ wanted), refl );
+        is_only = λ _ others _ allow.
+            let same_out : others.0 ≡ wanted_list =
+              is_tabulated _ wanted others.0 allow.0.0 allow.0.1 in
+            let same_poly : others.1.0 ≡ poly_out =
+              allow.1
+              ∙ ap (λ xs.
+                  let af = poly1305_acc r_val acc0 xs in
+                  [ af % 2 ^ 64, (af / 2 ^ 64) % 2 ^ 64, af / 2 ^ 128, r0_in, r1_in, s1_in ])
+                  same_out in
+            (refl, λ t. (same_out t, (same_poly t, tt)));
+        computes = begin omega λ entry known.
+            let passes = known.passes in
+            let bounds : EntryBoundsOpen pt out entry = record {
+              rdi_fit = omega; rdx_fit = omega; rcx_fit = omega; r9_fit = omega;
+              poly_fit = omega; stack_fit = omega;
+              rsp_mod = omega; rsp_lo = omega; rsp_hi = known.are_words rsp;
+              rbx_lt = known.are_words rbx; rbp_lt = known.are_words rbp;
+              r12_lt = known.are_words r12; r13_lt = known.are_words r13;
+              r14_lt = known.are_words r14; r15_lt = known.are_words r15;
+              rcx_lt = known.are_words rcx; r9_lt = known.are_words r9;
+            } in
+            block_prologue_detached key counter nonce pt out poly wanted_list stitched_seal_detached8x_code
+              entry dv bounds chunk0_detached_dispatch_code
+              passes.1.0 omega (found_in entry call) refl refl refl refl refl unfilled
+              (chunk0_dispatch_ok entry dv bounds);
+      }

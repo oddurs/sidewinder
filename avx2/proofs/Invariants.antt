@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.chacha20_avx2.crate.given use xor_ks_slice-given
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub xor_ks_slice {𝓁} : xor_ks_slice-given {𝓁, _}
+xor_ks_slice = record {
+  xor_ks = λ now.
+      (length now.dst.old ≡ length now.args.dst.old)
+      × (now.n ≡ length now.args.dst.old)
+      × (now.j ≤ now.n)
+      × ((i : ℕ) → i < now.j
+          → get_or now.dst.old i 0
+            ≡ bit_xor (get_or now.args.dst.old i 0) (get_or now.args.ks.now (now.args.start + i) 0))
+      × ((i : ℕ) → now.j ≤ i → i < now.n
+          → get_or now.dst.old i 0 ≡ get_or now.args.dst.old i 0);
+  xor_ks-measure = λ now. now.n - now.j;
+}
