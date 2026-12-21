@@ -1,14 +1,17 @@
 #![targets("x86_64-linux")]
 
-//! RFC 8439 verification & throughput benchmark across ChaCha20 (Scalar, Simd<u32, 8>, AVX2),
-//! radix-2^26 4-lane SIMD Poly1305, and AEAD_CHACHA20_POLY1305 (in-place and detached seal/open).
+//! RFC 8439 & IETF XChaCha20 verification and throughput benchmark across ChaCha20 / XChaCha20
+//! (Scalar, Simd<u32, 8>, AVX2), radix-2^26 4-lane SIMD Poly1305, and AEAD_CHACHA20_POLY1305 /
+//! AEAD_XCHACHA20_POLY1305 (in-place and detached seal/open).
 
-use chacha20_avx2::chacha20_xor as avx2_xor;
+use chacha20_avx2::{chacha20_xor as avx2_xor, xchacha20_xor as avx2_xchacha_xor};
 use chacha20_poly1305_aead::{
     compute_aead_tag, open_detached, open_in_place, poly1305_key_gen, seal_detached, seal_in_place,
+    xchacha20_open_detached, xchacha20_open_in_place, xchacha20_seal_detached,
+    xchacha20_seal_in_place,
 };
-use chacha20_scalar::chacha20_xor as scalar_xor;
-use chacha20_simd8::chacha20_xor as simd8_xor;
+use chacha20_scalar::{chacha20_xor as scalar_xor, xchacha20_xor as scalar_xchacha_xor};
+use chacha20_simd8::{chacha20_xor as simd8_xor, xchacha20_xor as simd8_xchacha_xor};
 use poly1305::{ct_eq_16, poly1305_mac};
 use std::time::Instant;
 
@@ -163,6 +166,61 @@ fn bench_aead(
 }
 
 #[unconfined]
+fn bench_xchacha_aead(
+    key: &[u8; 32],
+    xnonce: &[u8; 24],
+    aad: &[u8],
+    buf: &mut [u8],
+    ct_buf: &mut [u8],
+    out_buf: &mut [u8],
+    iters: usize,
+) -> u8 {
+    if ct_buf.len() != buf.len() || out_buf.len() != buf.len() {
+        return 0;
+    }
+    let total_bytes = (buf.len() as u128) * (iters as u128);
+    let mut sink: u8 = 0;
+
+    let start_x = Instant::now();
+    let mut i: usize = 0;
+    while i < iters {
+        avx2_xchacha_xor(key, 1, xnonce, buf);
+        i += 1;
+    }
+    let x_us = start_x.elapsed().as_micros();
+    print_rate("Rattle AVX2 XChaCha20", total_bytes, x_us);
+
+    let start_seal = Instant::now();
+    i = 0;
+    while i < iters {
+        let tag = xchacha20_seal_in_place(key, xnonce, aad, buf);
+        sink ^= tag[0];
+        i += 1;
+    }
+    let seal_us = start_seal.elapsed().as_micros();
+    print_rate("Rattle XChaCha20-Poly1305 seal", total_bytes, seal_us);
+
+    let det_tag = xchacha20_seal_detached(key, xnonce, aad, buf, ct_buf);
+    let start_open_det = Instant::now();
+    i = 0;
+    while i < iters {
+        let ok = xchacha20_open_detached(key, xnonce, aad, ct_buf, &det_tag, out_buf);
+        if !ok {
+            println!("XChaCha20-Poly1305 open_detached failed at iter {}", i);
+            return sink;
+        }
+        if out_buf.len() > 0 {
+            sink ^= out_buf[0];
+        }
+        i += 1;
+    }
+    let open_det_us = start_open_det.elapsed().as_micros();
+    print_rate("Rattle XChaCha20-Poly1305 open (detached)", total_bytes, open_det_us);
+
+    sink
+}
+
+#[unconfined]
 fn main() {
     let key: [u8; 32] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
@@ -249,7 +307,69 @@ fn main() {
         println!("CT_EQ_16 FAILED");
         return;
     }
-    println!("All ChaCha20 tiers and AEAD round-trip checks passed.");
+
+    // Cross-check all three XChaCha20 tiers and XChaCha20-Poly1305 (in-place + detached + forgery zeroize).
+    let xnonce: [u8; 24] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+    ];
+    let mut xa = a;
+    let mut xb = a;
+    let mut xc = a;
+    scalar_xchacha_xor(&key, 0xffff_fff9, &xnonce, &mut xa);
+    simd8_xchacha_xor(&key, 0xffff_fff9, &xnonce, &mut xb);
+    avx2_xchacha_xor(&key, 0xffff_fff9, &xnonce, &mut xc);
+    check = 0;
+    while check < 1599 {
+        if xa[check] != xb[check] || xa[check] != xc[check] {
+            println!("XCHACHA20 MISMATCH at byte {}", check);
+            return;
+        }
+        check += 1;
+    }
+    let mut xaead_buf = a;
+    let xtag = xchacha20_seal_in_place(&key, &xnonce, &aad, &mut xaead_buf);
+    let mut xdet_ct = [0u8; 1599];
+    let xdet_tag = xchacha20_seal_detached(&key, &xnonce, &aad, &a, &mut xdet_ct);
+    if !ct_eq_16(&xtag, &xdet_tag) {
+        println!("XCHACHA20 AEAD DETACHED TAG MISMATCH");
+        return;
+    }
+    let mut bad_xtag = xtag;
+    bad_xtag[15] ^= 1;
+    if xchacha20_open_in_place(&key, &xnonce, &aad, &mut xaead_buf, &bad_xtag) {
+        println!("XCHACHA20 AEAD ACCEPTED FORGED TAG");
+        return;
+    }
+    let mut xdet_out = [0xffu8; 1599];
+    if xchacha20_open_detached(&key, &xnonce, &aad, &xdet_ct, &bad_xtag, &mut xdet_out) {
+        println!("XCHACHA20 AEAD DETACHED ACCEPTED FORGED TAG");
+        return;
+    }
+    check = 0;
+    while check < 1599 {
+        if xdet_out[check] != 0 {
+            println!("XCHACHA20 AEAD DETACHED FAILED TO ZEROIZE at byte {}", check);
+            return;
+        }
+        check += 1;
+    }
+    if !xchacha20_open_in_place(&key, &xnonce, &aad, &mut xaead_buf, &xtag)
+        || !xchacha20_open_detached(&key, &xnonce, &aad, &xdet_ct, &xdet_tag, &mut xdet_out)
+    {
+        println!("XCHACHA20 AEAD REJECTED VALID TAG");
+        return;
+    }
+    check = 0;
+    while check < 1599 {
+        if xaead_buf[check] != a[check] || xdet_out[check] != a[check] {
+            println!("XCHACHA20 AEAD ROUND-TRIP MISMATCH at byte {}", check);
+            return;
+        }
+        check += 1;
+    }
+    println!("All ChaCha20/XChaCha20 tiers and AEAD round-trip checks passed.");
 
     // Benchmark 200 MiB (200 x 1 MiB) per tier.
     let mut buf = Vec::new();
@@ -267,5 +387,6 @@ fn main() {
     bench_tier("Rattle AVX2 asm fn", &key, &nonce, &mut buf, 200, 2);
     let s1 = bench_poly1305(&key, &buf, 200);
     let s2 = bench_aead(&key, &nonce, &aad, &mut buf, &mut ct_buf, &mut out_buf, 200);
-    println!("Benchmark sink: {}", s1 ^ s2);
+    let s3 = bench_xchacha_aead(&key, &xnonce, &aad, &mut buf, &mut ct_buf, &mut out_buf, 200);
+    println!("Benchmark sink: {}", s1 ^ s2 ^ s3);
 }

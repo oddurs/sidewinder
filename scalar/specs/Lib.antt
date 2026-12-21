@@ -3,3 +3,6 @@ pub from Rattle.chacha20_spec.specs.ChaCha20 use
     chacha20_xor, column_round, diagonal_round, double_round, init_state, keystream_byte,
     little_endian, of_little_endian, quarter_round, read_le_u32, rotl32, rounds, u32_add,
     words_to_bytes, words_to_list
+pub from Rattle.chacha20_spec.specs.XChaCha20 use
+    IsXChaCha20Xor, hchacha20, hchacha20_serialize, hchacha20_words, init_hchacha20,
+    xchacha20_subnonce, xchacha20_xor

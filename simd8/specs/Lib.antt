@@ -2,6 +2,7 @@ from Prim.Native.Nat use suc, zero, ℕ
 pub from Rattle.chacha20_spec.specs.ChaCha20 use
     IsChaCha20Xor, Words, add_words, chacha20_block, chacha20_block_words, double_round, init_state,
     keystream_byte, little_endian, quarter_round, rotl32, rounds, words_to_bytes
+pub from Rattle.chacha20_spec.specs.XChaCha20 use IsXChaCha20Xor
 from native.List use get_or
 from std.List use List
 

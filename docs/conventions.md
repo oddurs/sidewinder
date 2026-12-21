@@ -2,7 +2,7 @@
 
 ## RFC 8439 Specification Rules
 
-- All ChaCha20 implementations prove `IsChaCha20Xor` from `spec/specs/ChaCha20.antt`. Poly1305 proves `poly1305_mac` from `spec/specs/Poly1305.antt`. AEAD proves `IsAeadSeal`, `IsAeadOpen` (in-place verify-before-decrypt with buffer preservation on forged tags), and `IsAeadOpenDetached` (out-of-place single-pass decrypt with explicit output zeroization on forged tags) from `spec/specs/Aead.antt`.
+- All ChaCha20 implementations prove `IsChaCha20Xor` from `spec/specs/ChaCha20.antt`, and all 192-bit-nonce XChaCha20 implementations (`scalar`, `simd8`, `avx2`) prove `IsXChaCha20Xor` from `spec/specs/XChaCha20.antt` via `hchacha20`. Poly1305 proves `poly1305_mac` from `spec/specs/Poly1305.antt`. AEAD proves `IsAeadSeal`, `IsAeadOpen` (in-place verify-before-decrypt with buffer preservation on forged tags), and `IsAeadOpenDetached` (out-of-place single-pass decrypt with explicit output zeroization on forged tags) from `spec/specs/Aead.antt`, plus `IsXChaCha20AeadSeal`, `IsXChaCha20AeadOpen`, and `IsXChaCha20AeadOpenDetached` from `spec/specs/XChaCha20.antt`.
 - The 32-bit block counter (word 12) wraps modulo `2^32` per RFC 8439 §2.3. Differential checks against OpenSSL `EVP_chacha20` only apply to non-wrapping counter ranges because OpenSSL carries counter overflow into word 13.
 - Every bug fix must include a machine-checked proof or test vector that fails before the fix.
 

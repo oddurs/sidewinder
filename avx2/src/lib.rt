@@ -1,9 +1,12 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Tier 3: verified AVX2 ("x86-64-v3") `asm fn` ChaCha20 implementation.
+//! Tier 3: verified AVX2 ("x86-64-v3") `asm fn` ChaCha20 and XChaCha20 implementation.
 
-use chacha20_scalar::chacha20_xor as scalar_xor;
+use chacha20_scalar::{
+    chacha20_xor as scalar_xor, xchacha20_subkey, xchacha20_subnonce,
+    xchacha20_xor as scalar_xchacha20_xor,
+};
 
 /// Verified 8-block (512-byte) vertical AVX2 ChaCha20 XOR kernel.
 pub asm fn chacha20_xor_avx2_8x(
@@ -87,6 +90,15 @@ pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [
     }
 }
 
+/// IETF `draft-irtf-cfrg-xchacha` §2.3 AVX2 XChaCha20 stream cipher (192-bit / 24-byte nonce).
+pub fn xchacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 24], data: &mut [u8])
+    ensures { specs.IsXChaCha20Xor key.now counter nonce.now data.old data.new }
+{
+    let subkey = xchacha20_subkey(key, nonce);
+    let subnonce = xchacha20_subnonce(nonce);
+    chacha20_xor(&subkey, counter, &subnonce, data);
+}
+
 #[test]
 #[partial]
 fn test_avx2_matches_scalar() {
@@ -105,6 +117,21 @@ fn test_avx2_matches_scalar() {
     let mut i: usize = 0;
     while i < 1599 {
         assert!(a[i] == b[i]);
+        i += 1;
+    }
+
+    let xnonce: [u8; 24] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+    ];
+    let mut xa = [0x3cu8; 1599];
+    let mut xb = [0x3cu8; 1599];
+    xchacha20_xor(&key, 0xffff_fff9, &xnonce, &mut xa);
+    scalar_xchacha20_xor(&key, 0xffff_fff9, &xnonce, &mut xb);
+    i = 0;
+    while i < 1599 {
+        assert!(xa[i] == xb[i]);
         i += 1;
     }
 }
